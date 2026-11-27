@@ -633,8 +633,8 @@ fn exe_of(pid: i32) -> Option<String> {
     (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
 }
 #[cfg(not(target_os = "macos"))]
-fn exe_of(_pid: i32) -> Option<String> {
-    None
+fn exe_of(pid: i32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned())
 }
 
 /// A folder Xcode names `<Name>-<hash>` in DerivedData: 28 lowercase letters after the dash.

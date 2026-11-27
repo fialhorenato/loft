@@ -38,6 +38,14 @@ function connect() {
   source = new EventSource("/api/events");
   source.onopen = () => setConnected(true);
   source.onerror = () => setConnected(false);
+  // A hosted machine sleeps when no one is using it, and an open stream would keep it awake: after a quiet spell
+  // its proxy sends `rest` and ends the stream. Close instead of letting the browser retry, and reopen on the next
+  // sign of a person (rejoin below).
+  source.addEventListener("rest", () => {
+    source?.close();
+    source = null;
+    setConnected(false);
+  });
   source.onmessage = (m) => {
     try {
       const ev = JSON.parse(m.data) as ServerEvent;
@@ -46,6 +54,18 @@ function connect() {
       /* ignore malformed */
     }
   };
+}
+
+/** Reopens a stream closed by `rest` when someone comes back to the page. */
+function rejoin() {
+  if (!source && (listeners.size > 0 || statusListeners.size > 0)) connect();
+}
+
+if (typeof window !== "undefined") {
+  for (const ev of ["focus", "pointerdown", "keydown"]) window.addEventListener(ev, rejoin, { passive: true });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") rejoin();
+  });
 }
 
 /** Subscribe to the backend's live event stream. */

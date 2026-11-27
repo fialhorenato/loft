@@ -130,6 +130,8 @@ async fn refresh(state: &AppState) -> anyhow::Result<()> {
 /// Refreshes the list every few minutes. One request per poll, so it stays far from rate limits.
 pub async fn poller(state: AppState) {
     let mut tick = tokio::time::interval(POLL_EVERY);
+    // A hosted machine wakes from sleep with ticks missed: one poll then, not one per missed tick.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     crate::github::as_source("inbox", async {
         loop {
             tick.tick().await;
