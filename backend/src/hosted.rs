@@ -1,6 +1,6 @@
 //! Hosted mode (`LOFT_MODE=hosted`): Loft on a machine we run for a customer, which sleeps when idle.
 //!
-//! Loft keeps owning every schedule. It tells the machine's supervisor (`loft-agent`) two things through
+//! Loft keeps owning every schedule. It tells the machine's supervisor (`loft-gate`, in loft-hosted) two things through
 //! `GET /api/hosted/idle`: whether anything is in flight that sleeping would cut short, and the earliest time it
 //! must be awake again. The supervisor holds the machine awake while Loft is busy and hands `wake_at` to the
 //! orchestrator, which wakes the machine in time. Overdue work runs on wake: the schedulers already catch up on
