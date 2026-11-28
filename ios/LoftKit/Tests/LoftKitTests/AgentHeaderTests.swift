@@ -33,6 +33,9 @@ final class AgentHeaderTests: XCTestCase {
         XCTAssertNil(AgentHeader.quietHours(agent()))
         XCTAssertEqual(AgentHeader.quietHours(agent(quiet: [QuietWindow(days: [], start: "00:00", end: "00:00")])), "Never wakes on its own")
         XCTAssertEqual(AgentHeader.days([0, 2, 3, 4]), "Mon, Wed–Fri")
+        XCTAssertEqual(AgentHeader.days([0, 1, 2, 3, 4, 5, 6]), "Every day")
+        XCTAssertEqual(AgentHeader.workingHours(agent(quiet: [QuietWindow(days: [0, 1, 2, 3, 4, 5, 6], start: "09:00", end: "17:00")])), "Every day 09:00–17:00")
+        XCTAssertEqual(AgentHeader.quietHours(agent(quiet: [QuietWindow(days: [0, 1, 2, 3, 4, 5, 6], start: "09:00", end: "17:00")])), "Works every day 09:00–17:00")
         XCTAssertEqual(AgentHeader.workingHours(a), "Mon–Fri 22:00–07:00; Sat, Sun all day")
         XCTAssertNil(AgentHeader.workingHours(agent()))
         XCTAssertNil(AgentHeader.workingHours(agent(interval: 0, quiet: [QuietWindow(days: [0], start: "09:00", end: "17:00")])))
@@ -53,14 +56,14 @@ final class AgentHeaderTests: XCTestCase {
         func at(_ day: Int, _ hour: Int) -> Date { cal.date(from: DateComponents(year: 2026, month: day < 27 ? 12 : 11, day: day, hour: hour))! }
         func wake(_ d: Date) -> String { AgentHeader.nextWake(d, now: fri, calendar: cal, locale: locale) }
         XCTAssertEqual(wake(at(27, 22)), "22:00")
-        XCTAssertEqual(wake(at(28, 9)), "Tomorrow 9:00")
-        XCTAssertEqual(wake(at(30, 9)), "Mon 9:00")
+        XCTAssertEqual(wake(at(28, 9)), "Tomorrow 09:00")
+        XCTAssertEqual(wake(at(30, 9)), "Mon 09:00")
         XCTAssertEqual(wake(at(4, 22)), "4 Dec 22:00")
         // Overdue: yesterday's wake-up shows its date, not "Tomorrow" or a weekday.
-        XCTAssertEqual(wake(cal.date(from: DateComponents(year: 2026, month: 11, day: 26, hour: 9))!), "26 Nov 9:00")
+        XCTAssertEqual(wake(cal.date(from: DateComponents(year: 2026, month: 11, day: 26, hour: 9))!), "26 Nov 09:00")
         // Six days out is still this week's weekday; seven days out is the same weekday next week, so a date.
-        XCTAssertEqual(wake(at(3, 9)), "Thu 9:00")
-        XCTAssertEqual(wake(at(4, 9)), "4 Dec 9:00")
+        XCTAssertEqual(wake(at(3, 9)), "Thu 09:00")
+        XCTAssertEqual(wake(at(4, 9)), "4 Dec 09:00")
     }
 
     func testNextWakeUsesTheCalendarsTimeZone() {
@@ -72,7 +75,7 @@ final class AgentHeaderTests: XCTestCase {
         let tonight = cal.date(from: DateComponents(year: 2026, month: 11, day: 27, hour: 23, minute: 30))!
         let tomorrow = cal.date(from: DateComponents(year: 2026, month: 11, day: 28, hour: 1))!
         XCTAssertEqual(AgentHeader.nextWake(tonight, now: now, calendar: cal, locale: locale), "23:30")
-        XCTAssertEqual(AgentHeader.nextWake(tomorrow, now: now, calendar: cal, locale: locale), "Tomorrow 1:00")
+        XCTAssertEqual(AgentHeader.nextWake(tomorrow, now: now, calendar: cal, locale: locale), "Tomorrow 01:00")
     }
 
     func testContextSize() {

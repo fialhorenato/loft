@@ -19,7 +19,7 @@ public enum AgentHeader {
     public static func quietHours(_ a: Agent) -> String? {
         guard (a.intervalMinutes ?? 0) > 0 else { return nil }
         if neverWakes(a) { return "Never wakes on its own" }
-        return workingHours(a).map { "Works \($0)" }
+        return workingHours(a).map { "Works \($0.replacingOccurrences(of: "Every day", with: "every day"))" }
     }
 
     /// "Mon–Fri 22:00–07:00": just its working hours; nil without any, when it never wakes, or with no interval.
@@ -34,11 +34,15 @@ public enum AgentHeader {
         return q.allSatisfy { $0.days.isEmpty }
     }
 
-    /// "9:00" today, "Tomorrow 9:00", "Mon 9:00" within the week, "4 Dec 22:00" later or past: a wake-up time that names its day.
+    /// "09:00" today, "Tomorrow 09:00", "Mon 09:00" within the week, "4 Dec 22:00" later or past: a wake-up time that names its day.
     public static func nextWake(_ date: Date, now: Date = Date(), calendar: Calendar = .current, locale: Locale = .current) -> String {
-        var time = Date.FormatStyle(date: .omitted, time: .shortened, locale: locale, calendar: calendar)
+        // 24-hour "09:00", like the working hours beside it.
+        let time = DateFormatter()
+        time.locale = Locale(identifier: "en_US_POSIX")
+        time.calendar = calendar
         time.timeZone = calendar.timeZone
-        let t = date.formatted(time)
+        time.dateFormat = "HH:mm"
+        let t = time.string(from: date)
         if calendar.isDate(date, inSameDayAs: now) { return t }
         let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: now), to: calendar.startOfDay(for: date)).day ?? 0
         if days == 1 { return "Tomorrow \(t)" }
@@ -89,8 +93,9 @@ public enum AgentHeader {
 
     private static let dayNames = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
-    /// The web's `fmtDays`: "Mon–Fri", "Sat, Sun", "Mon, Wed–Fri".
+    /// The web's `fmtDays`: "Mon–Fri", "Sat, Sun", "Mon, Wed–Fri"; "Every day" for all seven.
     static func days(_ days: [Int]) -> String {
+        if Set(days) == Set(0...6) { return "Every day" }
         var parts: [String] = []
         var i = 0
         while i < days.count {
