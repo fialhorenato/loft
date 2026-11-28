@@ -372,6 +372,20 @@ const STATUS_REUSE: Duration = Duration::from_secs(3);
 
 /// The status, or the last one when it is younger than `reuse`. Kept per helper path: one in Loft, one per test.
 async fn status_within(state: &AppState, reuse: Duration) -> Value {
+    let mut v = cached_status(state, reuse).await;
+    // Windows and Linux: the Whisper model's state changes with every download, cancel and choice, and costs no
+    // process to read, so it is never from the cache.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let w = crate::whisper::status(&crate::whisper::dir(state));
+        let (ready, text) = crate::whisper::summary(&w);
+        v["speech"] = json!({ "ready": ready, "text": text });
+        v["whisper"] = w;
+    }
+    v
+}
+
+async fn cached_status(state: &AppState, reuse: Duration) -> Value {
     type Last = std::collections::HashMap<std::path::PathBuf, (std::time::Instant, Value)>;
     static LAST: std::sync::LazyLock<tokio::sync::Mutex<Last>> = std::sync::LazyLock::new(Default::default);
     let mut last = LAST.lock().await;
@@ -382,14 +396,10 @@ async fn status_within(state: &AppState, reuse: Duration) -> Value {
         return v.clone();
     }
     let (speech, cleanup) = tokio::join!(speech_status(state), cleanup_status());
-    let mut v = json!({
+    let v = json!({
         "speech": { "ready": speech.is_ok(), "text": speech.unwrap_or_else(|e| e) },
         "cleanup": { "on_device": cleanup.is_ok(), "text": cleanup.unwrap_or_else(|e| e) },
     });
-    // Windows and Linux: the Whisper model's state, with progress while it downloads.
-    if !cfg!(target_os = "macos") {
-        v["whisper"] = crate::whisper::status(&crate::whisper::dir(state));
-    }
     last.insert(helper, (std::time::Instant::now(), v.clone()));
     v
 }
@@ -772,5 +782,18 @@ esac
             assert_eq!(talk(&st, bad_id, &[0, 0], false).await.unwrap_err().0, StatusCode::BAD_REQUEST, "{bad_id}");
         }
         assert_eq!(talk(&st, "ok-1", &[0, 0, 0], false).await.unwrap_err().0, StatusCode::BAD_REQUEST, "half a sample");
+    }
+
+    /// The Whisper state is read fresh: a choice shows at once, not after the status cache's few seconds.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn the_whisper_state_is_never_from_the_cache() {
+        let st = fake_state();
+        let first = status_within(&st, Duration::from_secs(60)).await;
+        assert_eq!((first["whisper"]["model"].as_str(), first["speech"]["ready"].as_bool()), (Some("large-v3-turbo"), Some(false)));
+        std::fs::create_dir_all(crate::whisper::dir(&st)).unwrap();
+        std::fs::write(crate::whisper::dir(&st).join("model"), "small").unwrap();
+        let second = status_within(&st, Duration::from_secs(60)).await;
+        assert_eq!(second["whisper"]["model"], "small");
     }
 }
