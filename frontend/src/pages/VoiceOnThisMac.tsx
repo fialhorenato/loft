@@ -7,11 +7,13 @@ import { CheckButton, SettingsCard } from "../components/SettingsCard";
 import { ActionButton, DANGER } from "../components/ActionButton";
 import { ConfirmDialog } from "../components/Dialog";
 import { fmtBytes } from "../lib/format";
-import { announced, isDownloading, MODEL_NAME, modelSize, openVoiceSetup, sentence, VOICE_CHANGED } from "../lib/voiceSetup";
+import { onVoiceChanged, announced, isDownloading, MODEL_NAME, modelSize, openVoiceSetup, sentence, VOICE_CHANGED } from "../lib/voiceSetup";
 
 /** Settings → Voice on this Mac: whether Talk in the browser can be transcribed here, and where its cleanup runs. */
 export function VoiceOnThisMac() {
   const { data: status, busy, err, run, loading } = useCheck(api.voiceStatus);
+  // "Set up voice" started a download, or finished one, from the dialog.
+  useEffect(() => onVoiceChanged(run), [run]);
   const downloading = isDownloading(status?.whisper);
   useEffect(() => {
     if (!downloading) return;

@@ -52,3 +52,9 @@ export function isDownloading(w: Whisper | null | undefined): boolean {
 export function announced(progress: number | undefined): number {
   return Math.min(100, Math.floor(Math.max(0, progress ?? 0) * 4) * 25);
 }
+
+/** Runs `fn` whenever the voice model changes (VOICE_CHANGED); returns how to stop. */
+export function onVoiceChanged(fn: () => void): () => void {
+  window.addEventListener(VOICE_CHANGED, fn);
+  return () => window.removeEventListener(VOICE_CHANGED, fn);
+}
