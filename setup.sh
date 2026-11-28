@@ -372,5 +372,6 @@ else
   ok "loft is ready ${D}($ROOT)${N}"
   tip "Start it with: ${HERE}start.sh   then open http://localhost:$PORT"
 fi
+[ "$MACOS" = 0 ] && tip "Voice: press Talk in Loft to set it up (it downloads nothing until you do)."
 tip "Notifications, auto-update and the rest are under Settings (gear icon, top right)."
 printf '\n'

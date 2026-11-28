@@ -178,6 +178,9 @@ fn start(dir: PathBuf, m: &'static Model, base: String) -> Result<(), ApiError> 
         let r = fetch(&format!("{base}/{}", m.file), &dir, m.file, m.sha256, m.bytes, &done, &cancel).await;
         with_voice(&dir, |v| {
             v.download = None;
+            if r.is_ok() {
+                let _ = save_choice(&dir, m);
+            }
             // A cancel leaves the part to resume, and no failure to show.
             if let Err(e) = r
                 && e != "cancelled"
@@ -421,7 +424,7 @@ fn mac() -> ApiError {
     ApiError(StatusCode::SERVICE_UNAVAILABLE, "A Mac transcribes with Apple's on-device model: there is no model to download.".into())
 }
 
-/// `POST /api/voice/model/download { model? }`: starts downloading a model (the chosen one by default) and chooses it.
+/// `POST /api/voice/model/download { model? }`: starts downloading a model (the chosen one by default); it is chosen once installed.
 pub async fn download(State(state): State<AppState>, p: Option<Json<Pick>>) -> Result<Json<Value>, ApiError> {
     let p = p.map(|Json(p)| p).unwrap_or(Pick { model: None });
     if cfg!(target_os = "macos") {
@@ -429,8 +432,34 @@ pub async fn download(State(state): State<AppState>, p: Option<Json<Pick>>) -> R
     }
     let dir = dir(&state);
     let m = pick(&p, &dir)?;
-    save_choice(&dir, m)?;
-    start(dir.clone(), m, MODEL_BASE.to_string())?;
+    // A model already here is chosen at once. One still to come is chosen when it is installed (`start`), so
+    // the one that works keeps transcribing meanwhile.
+    if installed(&dir, m) {
+        save_choice(&dir, m)?;
+        with_voice(&dir, |v| v.failed = None);
+    } else {
+        start(dir.clone(), m, MODEL_BASE.to_string())?;
+    }
+    Ok(Json(status(&dir)))
+}
+
+/// `DELETE /api/voice/model`: removes the chosen model's file and its part. Not while it downloads.
+pub async fn remove(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    if cfg!(target_os = "macos") {
+        return Err(mac());
+    }
+    let dir = dir(&state);
+    let m = chosen(&dir);
+    if with_voice(&dir, |v| v.download.is_some()) {
+        return Err(ApiError(StatusCode::CONFLICT, "A voice model is downloading: cancel it first.".into()));
+    }
+    for f in [m.file.to_string(), format!("{}.part", m.file)] {
+        match std::fs::remove_file(dir.join(f)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(anyhow::Error::from(e).into()),
+            _ => {}
+        }
+    }
+    with_voice(&dir, |v| v.failed = None);
     Ok(Json(status(&dir)))
 }
 

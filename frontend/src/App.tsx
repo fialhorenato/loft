@@ -25,6 +25,7 @@ import { TempMeter } from "./components/TempMeter";
 import { Shortcuts } from "./components/Shortcuts";
 import { Toaster } from "./components/FloatingBar";
 import { Talk } from "./components/Talk";
+import { VoiceSetup } from "./components/VoiceSetup";
 import { HelpMenu } from "./components/HelpMenu";
 import { Tip } from "./components/HoverTip";
 import { goKeys } from "./lib/shortcuts";
@@ -277,6 +278,7 @@ export default function App() {
       <Shortcuts />
       <Toaster />
       <Talk />
+      <VoiceSetup />
       <main className="min-h-0 flex-1">
         <Routes>
           <Route path="/" element={<Navigate to="/repos" replace />} />
