@@ -7,7 +7,7 @@ import { CheckButton, SettingsCard } from "../components/SettingsCard";
 import { ActionButton, DANGER } from "../components/ActionButton";
 import { ConfirmDialog } from "../components/Dialog";
 import { fmtBytes } from "../lib/format";
-import { isDownloading, MODEL_NAME, modelSize, openVoiceSetup, sentence, VOICE_CHANGED } from "../lib/voiceSetup";
+import { announced, isDownloading, MODEL_NAME, modelSize, openVoiceSetup, sentence, VOICE_CHANGED } from "../lib/voiceSetup";
 
 /** Settings → Voice on this Mac: whether Talk in the browser can be transcribed here, and where its cleanup runs. */
 export function VoiceOnThisMac() {
@@ -83,7 +83,7 @@ function OnThisMachine({ w, run, busy }: { w: Whisper; run: () => void; busy: bo
       {dl && (
         <div className="space-y-2">
           {w.state === "ready" && <p className="text-[13px] text-fg-2">Downloading the {MODEL_NAME[dl.model]} model. {MODEL_NAME[w.model]} keeps working until it is ready.</p>}
-          <div role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round((dl.progress ?? 0) * 100)} className="h-2 overflow-hidden rounded-full bg-white/[0.08]">
+          <div role="progressbar" aria-label="Download" aria-valuemin={0} aria-valuemax={100} aria-valuenow={announced(dl.progress)} className="h-2 overflow-hidden rounded-full bg-white/[0.08]">
             <div className="h-full rounded-full bg-accent transition-[width] duration-500" style={{ width: `${Math.round((dl.progress ?? 0) * 100)}%` }} />
           </div>
           <p className="font-mono text-[11.5px] text-fg-3">{fmtBytes(dl.downloaded_bytes ?? 0)} of {modelSize(w, dl.model)}</p>

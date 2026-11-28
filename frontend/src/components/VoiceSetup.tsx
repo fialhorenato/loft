@@ -8,7 +8,7 @@ import { Bars, record, type Recorder } from "./Talk";
 import { cx, fmtBytes } from "../lib/format";
 import { errorText, useAction } from "../lib/useAction";
 import { micBlocked, openTalk, talkSession, type TalkSession } from "../lib/talk";
-import { isSlow, sentence, MODEL_NAME, modelSize, OPEN_VOICE_SETUP, timeLeft, VOICE_CHANGED } from "../lib/voiceSetup";
+import { announced, isSlow, sentence, MODEL_NAME, modelSize, OPEN_VOICE_SETUP, timeLeft, VOICE_CHANGED } from "../lib/voiceSetup";
 
 /** One dialog for the whole page, opened by `openVoiceSetup`: Talk's mic and Settings. */
 export function VoiceSetup() {
@@ -74,12 +74,27 @@ function Choose({ w, model, setModel, pending, error, start, close }: { w: Whisp
         <h2 className="text-[18px] font-medium tracking-tight">Talk to your agents</h2>
         <p className="text-[13.5px] text-fg-2">Voice runs on this machine. Nothing you say leaves it.</p>
       </div>
-      <div role="radiogroup" aria-label="Voice model" className="space-y-2">
+      <div
+        role="radiogroup"
+        aria-label="Voice model"
+        className="space-y-2"
+        onKeyDown={(e) => {
+          // Roving tabindex: the arrows move the choice, and focus with it.
+          const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
+          if (!step) return;
+          e.preventDefault();
+          const at = w.models.findIndex((m) => m.id === model);
+          const next = w.models[(at + step + w.models.length) % w.models.length];
+          setModel(next.id);
+          e.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]')[w.models.indexOf(next)]?.focus();
+        }}
+      >
         {w.models.map((m) => (
           <button
             key={m.id}
             role="radio"
             aria-checked={model === m.id}
+            tabIndex={model === m.id ? 0 : -1}
             onClick={() => setModel(m.id)}
             className={cx("flex w-full items-center gap-3 rounded-xl border p-3 text-left", model === m.id ? "border-accent/60 bg-accent/10" : "border-line-strong hover:bg-white/5")}
           >
@@ -118,10 +133,10 @@ function Download({ w, model, start, pending, error, close, refresh, back }: { w
     <>
       <div className="space-y-1.5">
         <h2 className="text-[18px] font-medium tracking-tight">{failed ? "The download didn't finish" : "Downloading the voice model"}</h2>
-        <p className="text-[13.5px] text-fg-2">{failed ? sentence(w.reason) : "Closing this doesn't stop it. Come back to see it finish."}</p>
+        <p className="text-[13.5px] text-fg-2">{failed ? `${sentence(w.reason)} Try again picks up where it stopped.` : "Closing this doesn't stop it. Come back to see it finish."}</p>
       </div>
       <div className="space-y-2">
-        <div role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round((w.progress ?? 0) * 100)} className="h-2.5 overflow-hidden rounded-full bg-white/[0.08]">
+        <div role="progressbar" aria-label="Download" aria-valuemin={0} aria-valuemax={100} aria-valuenow={announced(w.progress)} className="h-2.5 overflow-hidden rounded-full bg-white/[0.08]">
           <div className={cx("h-full rounded-full transition-[width] duration-500", failed ? "bg-bad" : slow ? "bg-warn" : "bg-accent")} style={{ width: `${Math.round((w.progress ?? 0) * 100)}%` }} />
         </div>
         <p className="flex justify-between font-mono text-[11.5px] text-fg-3">
@@ -256,7 +271,7 @@ export function Try({ close, agent }: { close: () => void; agent: string | null 
           <MicOff className="mx-auto size-9 text-fg-3" />
           <p className="text-[15px] font-medium">{s.kind === "blocked" ? "Loft can't use the microphone" : s.kind === "nothing" ? "Loft heard nothing" : "Voice stopped"}</p>
           <p className="text-[13px] text-fg-2">{s.kind === "nothing" ? "Check that the right microphone is selected, then try again." : s.message}</p>
-          {s.kind !== "nothing" && s.kind === "blocked" && <p className="text-[12.5px] text-fg-3">The voice model is already installed.</p>}
+          {s.kind === "blocked" && <p className="text-[12.5px] text-good">The voice model is already installed.</p>}
         </div>
       ) : (
         <div className="space-y-3">
