@@ -241,8 +241,7 @@ async fn serve() -> anyhow::Result<()> {
     let root = std::env::var("LOFT_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf());
-    let data_dir = root.join(".loft");
-    std::fs::create_dir_all(&data_dir)?;
+    let data_dir = settings::data_dir(&root)?;
     let db = db::Db::open(&data_dir.join("loft.db"))?;
     // Agents' workspaces live outside any repo (ADR 0005); an older install's move out of the checkout, before any run.
     let chosen = storage::chosen(&root, &data_dir, storage::data_home)?;

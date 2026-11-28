@@ -17,6 +17,7 @@ TASK=Loft
 BIN=$ROOT/backend/target/release/loft
 MACOS=$([ "$(uname)" = Darwin ] && echo 1 || echo 0)
 case "$(uname -s)" in MINGW*|MSYS*) WINDOWS=1 BIN=$BIN.exe ;; *) WINDOWS=0 ;; esac
+. scripts/owner-only.sh
 # Where the Windows logon task's loft writes its output (the Mac's is ~/Library/Logs/loft.log).
 [ "$WINDOWS" = 1 ] && SERVICE_LOG=$(cygpath -u "${LOCALAPPDATA:-$HOME/AppData/Local}")/Loft/loft.log
 
@@ -142,7 +143,10 @@ task_start() { win schtasks /Run /TN "$TASK" >/dev/null 2>&1; }
 task_install() {
   local me=${USERDOMAIN:+$USERDOMAIN\\}$USERNAME xml=.loft/service.xml
   mkdir -p .loft "$(dirname "$SERVICE_LOG")"
+  # Owner-only, the folder first so the file never has other users' ACEs: it holds this shell's PATH.
+  owner_only .loft >/dev/null || warn "couldn't make .loft owner-only; loft does when it starts"
   { printf 'export PATH=%q\n' "$PATH"; printf 'export LOFT_PORT=%q\n' "$PORT"; printf 'export LOFT_SERVICE_LOG=%q\n' "$SERVICE_LOG"; } > .loft/service.env
+  owner_only .loft/service.env >/dev/null || warn "couldn't make .loft/service.env owner-only"
   me=$(printf '%s' "$me" | xml_escape)
   { printf '\xff\xfe'; iconv -f UTF-8 -t UTF-16LE <<EOF; } > "$xml"
 <?xml version="1.0" encoding="UTF-16"?>
@@ -358,7 +362,7 @@ else
   dir=$(cd "$dir" && pwd)
   # Loft on Windows reads C:/Users/…, not Git Bash's /c/Users/….
   [ "$WINDOWS" = 1 ] && dir=$(cygpath -m "$dir")
-  mkdir -p .loft
+  mkdir -p .loft && owner_only .loft >/dev/null
   printf '{\n  "projects_dir": "%s"\n}\n' "$(printf '%s' "$dir" | sed 's/\\/\\\\/g; s/"/\\"/g')" > "$SETTINGS"
   ok "$dir ${D}(saved to $SETTINGS)${N}"
 fi

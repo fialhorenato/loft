@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -180,6 +180,16 @@ impl Store {
     }
 }
 
+/// Loft's data folder, `.loft` in the checkout `root`: made owner-only before anything is written in it, so on Windows
+/// what Loft then makes there (the database first) gets only the user's ACE. One made before (an older install, a
+/// backup restored into it, a checkout outside the user's profile) gets the same, with everything already in it.
+pub fn data_dir(root: &Path) -> Result<PathBuf> {
+    let dir = root.join(".loft");
+    crate::owner_only::create_dir(&dir, true).with_context(|| format!("can't create {}", dir.display()))?;
+    crate::owner_only::tree(&dir).with_context(|| format!("couldn't make {} owner-only", dir.display()))?;
+    Ok(dir)
+}
+
 /// `.loft` 0700 and `settings.json` (when there is one) 0600: it holds the GitHub token. At start, for
 /// files made before, and on every save.
 fn owner_only(settings: &Path) -> Result<()> {
@@ -231,6 +241,62 @@ mod tests {
         first.projects_dir = dir.join("projects");
         s.save(first).unwrap();
         assert_eq!((mode(&fresh), mode(&fresh.join("settings.json"))), (0o700, 0o600));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_data_folder_and_the_database_are_owner_only_from_the_first_start() {
+        use std::os::unix::fs::MetadataExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().mode() & 0o777;
+        let root = crate::testdir::for_this_test("data_dir");
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = data_dir(&root).unwrap();
+        assert_eq!((dir.clone(), mode(&dir)), (root.join(".loft"), 0o700), "a first start");
+        let _db = crate::db::Db::open(&dir.join("loft.db")).unwrap();
+        for f in ["loft.db", "loft.db-wal", "loft.db-shm"] {
+            assert_eq!(mode(&dir.join(f)), 0o600, "{f}");
+        }
+        // An existing install: the folder tightened again, the database on opening it.
+        let old = crate::testdir::for_this_test("data_dir");
+        std::fs::create_dir_all(old.join(".loft")).unwrap();
+        std::fs::set_permissions(old.join(".loft"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        drop(crate::db::Db::open(&old.join(".loft/loft.db")).unwrap());
+        std::fs::set_permissions(old.join(".loft/loft.db"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let dir = data_dir(&old).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        let _db = crate::db::Db::open(&dir.join("loft.db")).unwrap();
+        assert_eq!(mode(&dir.join("loft.db")), 0o600);
+    }
+
+    /// Windows: a folder's ACL doesn't reach the files already in it, so `.loft` must be owner-only before the database
+    /// is made, and an existing one gets every file in it tightened.
+    #[cfg(windows)]
+    #[test]
+    fn the_data_folder_and_the_database_are_owner_only_from_the_first_start() {
+        use crate::owner_only::tests::{dacl, only_the_user};
+        let root = crate::testdir::for_this_test("data_dir");
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = data_dir(&root).unwrap();
+        assert!(dacl(&dir).0 && only_the_user(&dir), "a first start: protected, the user's ACE only");
+        let db = crate::db::Db::open(&dir.join("loft.db")).unwrap();
+        for f in ["loft.db", "loft.db-wal", "loft.db-shm"] {
+            assert!(only_the_user(&dir.join(f)), "{f}: {:?}", dacl(&dir.join(f)));
+        }
+        drop(db);
+
+        // An existing install, or a backup restored before the first start: made with the parent's ACEs.
+        let old = crate::testdir::for_this_test("data_dir");
+        std::fs::create_dir_all(old.join(".loft/before-restore")).unwrap();
+        for f in ["loft.db", "loft.db-wal", "loft.db-shm", "settings.json", "service.env", "before-restore/loft.db"] {
+            std::fs::write(old.join(".loft").join(f), "x").unwrap();
+        }
+        assert!(!only_the_user(&old.join(".loft/service.env")), "the parent's ACEs reach a file made in a plain folder");
+        let dir = data_dir(&old).unwrap();
+        assert!(dacl(&dir).0 && only_the_user(&dir));
+        for f in ["loft.db", "loft.db-wal", "loft.db-shm", "settings.json", "service.env", "before-restore", "before-restore/loft.db"] {
+            let p = dir.join(f);
+            assert!(dacl(&p).0 && only_the_user(&p), "{f}: {:?}", dacl(&p));
+        }
     }
 
     #[test]

@@ -22,6 +22,26 @@ pub fn dir(path: &Path) -> Result<()> {
     set_mode(path, 0o700)
 }
 
+/// Makes the folder `path` and everything already in it owner-only. On Unix the folder alone is enough: at 0700 no one
+/// else can reach what is in it. On Windows a folder's ACL reaches only what is made in it afterwards, and anyone may
+/// open a file by its full path through a folder they can't list (everyone may bypass traverse checking), so each file
+/// and folder in it gets the ACL too. Symlinks and junctions are left as they are, never followed.
+pub fn tree(path: &Path) -> Result<()> {
+    dir(path)?;
+    #[cfg(windows)]
+    for e in std::fs::read_dir(path)? {
+        let e = e?;
+        let t = e.file_type()?;
+        if t.is_symlink() {
+            continue;
+        }
+        let p = e.path();
+        let done = if t.is_dir() { tree(&p) } else { file(&p) };
+        done.map_err(|err| std::io::Error::new(err.kind(), format!("{}: {err}", p.display())))?;
+    }
+    Ok(())
+}
+
 /// Creates the folder `path` (with its parents when `recursive`), openable by the user only from the start.
 pub fn create_dir(path: &Path, recursive: bool) -> Result<()> {
     let mut b = std::fs::DirBuilder::new();
@@ -167,7 +187,7 @@ mod acl {
 }
 
 #[cfg(all(test, windows))]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
 
     use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
@@ -180,7 +200,7 @@ mod tests {
     use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 
     /// `path`'s DACL as (protected, [(allowed, the current user, mask, flags)]).
-    fn dacl(path: &Path) -> (bool, Vec<(bool, bool, u32, u32)>) {
+    pub(crate) fn dacl(path: &Path) -> (bool, Vec<(bool, bool, u32, u32)>) {
         use std::os::windows::ffi::OsStrExt;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let user = super::acl::user().unwrap().as_ptr() as *mut core::ffi::c_void;
@@ -206,6 +226,12 @@ mod tests {
             LocalFree(psd);
             (control & SE_DACL_PROTECTED != 0, aces)
         }
+    }
+
+    /// Whether only the current user has any access to `path`, by its own ACE or one inherited from an owner-only folder.
+    pub(crate) fn only_the_user(path: &Path) -> bool {
+        let (_, aces) = dacl(path);
+        !aces.is_empty() && aces.iter().all(|a| a.0 && a.1 && a.2 == FILE_ALL_ACCESS)
     }
 
     #[test]
@@ -240,5 +266,24 @@ mod tests {
         assert_eq!(aces, vec![(true, true, FILE_ALL_ACCESS, INHERITED_ACE)], "only the user's ACE, inherited");
         super::file(&inside).unwrap();
         assert_eq!(dacl(&inside), only_me(0));
+    }
+
+    #[test]
+    fn a_tree_made_before_gets_the_acl_on_every_file_and_folder_in_it() {
+        let root = crate::testdir::for_this_test("owner_only_tree").join(".loft");
+        std::fs::create_dir_all(root.join("before-restore/2026-11-23_120000")).unwrap();
+        let files = ["loft.db", "loft.db-wal", "service.env", "before-restore/2026-11-23_120000/loft.db"].map(|f| root.join(f));
+        for f in &files {
+            std::fs::write(f, "x").unwrap();
+            assert!(!only_the_user(f), "{} starts with its folder's ACEs", f.display());
+        }
+        super::tree(&root).unwrap();
+        let inherits = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        for d in [root.clone(), root.join("before-restore"), root.join("before-restore/2026-11-23_120000")] {
+            assert_eq!(dacl(&d), (true, vec![(true, true, FILE_ALL_ACCESS, inherits)]), "{}", d.display());
+        }
+        for f in &files {
+            assert_eq!(dacl(f), (true, vec![(true, true, FILE_ALL_ACCESS, 0)]), "{}", f.display());
+        }
     }
 }

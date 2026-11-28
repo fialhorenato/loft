@@ -41,6 +41,8 @@ remove_checkout() { [ -n "$B" ] && git worktree remove --force "$B" >/dev/null 2
 trap 'stop_loft; remove_task; remove_checkout; rm -rf "$T"' EXIT
 fails=0
 check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected [$3], got [$2]"; fails=1; fi; }
+# Windows: the ACEs icacls lists for $1, one `user:(rights)` per line, so an owner-only one is just `$USERNAME:(F)`.
+aces() { MSYS_NO_PATHCONV=1 icacls "$(cygpath -w "$1")" 2>/dev/null | tr -d '\r' | grep -o '[^\\ ]*:([^ ]*$'; }
 # Lines of file $1 that start with $2.
 lines() { grep -c "^$2" "$1" 2>/dev/null; }
 # Waits up to $3 seconds for file $1 to have more than $4 lines starting with $2. Loft comes back too fast to catch it
@@ -71,6 +73,17 @@ check "a second run reads it back" "$(echo "$again" | sed -n 2p)" "  ✓ $saved 
 check "and finds the folder" "$(echo "$again" | grep -c '^  !')" 0
 
 if [ "$WINDOWS" = 1 ] && [ "$rc" = 0 ]; then
+  # chmod can't keep other users out on Windows: what setup writes in .loft gets an ACL for this user only.
+  check ".loft is owner-only" "$(aces .loft)" "$USERNAME:(OI)(CI)(F)"
+  # A restored backup too (with a stand-in sqlite3 when there's none: only the ACLs are checked here).
+  mkdir -p "$T/backups/2026-11-08_031500" "$T/sq"
+  echo db > "$T/backups/2026-11-08_031500/loft.db"; echo '{}' > "$T/backups/2026-11-08_031500/settings.json"
+  command -v sqlite3 >/dev/null || { printf '#!/bin/sh\necho ok\n' > "$T/sq/sqlite3"; chmod +x "$T/sq/sqlite3"; }
+  why=$(PATH="$T/sq:$PATH" bash -c '. scripts/restore-backup.sh; restore_backup "$1" "$2"' _ "$T/backups/2026-11-08_031500" "$T/restored/.loft")
+  check "a backup restores" "$?:$why" "0:"
+  check "into an owner-only folder" "$(aces "$T/restored/.loft")" "$USERNAME:(OI)(CI)(F)"
+  for f in loft.db settings.json; do check "the restored $f is owner-only" "$(aces "$T/restored/.loft/$f")" "$USERNAME:(F)"; done
+
   # The backend writes the folder in Windows' form, JSON-escaped (C:\\Users\\…): setup reads it back as C:\Users\….
   cp .loft/settings.json "$T/settings.json"
   win_dir=$(cygpath -w "$projects")
@@ -130,6 +143,11 @@ if [ "$WINDOWS" = 1 ] && [ "$rc" = 0 ]; then
   [ "$hidden" = 1 ] || echo "$xml" | grep -A3 '<Exec>' | sed 's/^/    | /'
   check "at logon" "$(echo "$xml" | grep -c '<LogonTrigger>')" 1
   check "its Loft serves on port $PORT" "$(grep -c 'loft is running' "$T/task.log")" 1
+  check "the task's environment is owner-only" "$(aces .loft/service.env)" "$USERNAME:(F)"
+  # Loft made its database in its owner-only .loft (an existing one is tightened when it starts).
+  for f in loft.db loft.db-wal loft.db-shm; do
+    [ -e ".loft/$f" ] && check "Loft's $f is owner-only" "$(aces ".loft/$f")" "$USERNAME:(F)"
+  done
   [ "$(grep -c 'loft is running' "$T/task.log")" = 1 ] || { sed 's/^/    | /' "$T/task.log" | tail -n 20; cat "$LOCALAPPDATA/Loft/loft.log" 2>/dev/null | tail -n 20 | sed 's/^/    log | /'; }
   printf '\n\n' | bash setup.sh > "$T/task2.log" 2>&1
   check "a second run reinstalls it (the default)" "$(grep -c '✓ installed (task "Loft"' "$T/task2.log")" 1

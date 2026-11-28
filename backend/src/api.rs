@@ -960,6 +960,10 @@ pub async fn find_files(State(state): State<AppState>, Path(id): Path<String>, Q
 }
 
 fn ls(base: &FsPath, roots: &[&FsPath], path: &str) -> Result<(std::path::PathBuf, Vec<Value>), String> {
+    // A share (`\\host\share`) would be reached over the network just to resolve it, before the check below refuses it.
+    if crate::sys::remote_or_device(path) {
+        return Err("That's outside the projects folder".into());
+    }
     // Resolved for real (`..`, symlinks, absolute paths) before checking where it landed.
     let dir = base.join(path).canonical().map_err(|_| format!("No folder {path}"))?;
     if !roots.iter().any(|root| root.canonical().is_ok_and(|r| dir.starts_with(r))) {
@@ -1766,5 +1770,22 @@ mod find_tests {
         for q in ["head", "config", ".git"] {
             assert!(find(&st, &a.id, q).await.iter().all(|(p, _)| !p.contains(".git")), "nothing from a clone's .git for {q:?}");
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod ls_windows_tests {
+    /// A share is refused by its name, never resolved: a host that doesn't exist would answer "No folder" only after
+    /// Windows tried to reach it.
+    #[test]
+    fn shares_and_device_paths_are_refused_before_they_are_resolved() {
+        let root = crate::testdir::for_this_test("ls_windows");
+        let base = root.join("projects/work");
+        std::fs::create_dir_all(&base).unwrap();
+        let projects = root.join("projects");
+        for p in [r"\\loft-test-no-such-host.invalid\share", "//loft-test-no-such-host.invalid/share", r"\\?\UNC\loft-test-no-such-host.invalid\share", r"\\?\C:\Windows", r"\\.\C:\Windows"] {
+            assert_eq!(super::ls(&base, &[&projects], p).unwrap_err(), "That's outside the projects folder", "{p}");
+        }
+        assert!(super::ls(&base, &[&projects], "").is_ok());
     }
 }

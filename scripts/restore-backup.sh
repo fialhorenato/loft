@@ -1,4 +1,6 @@
 # Restoring a Loft backup (docs/backups.md). Sourced by setup.sh; scripts/test-restore.sh tests it.
+_here=${BASH_SOURCE[0]%/*}; [ "$_here" = "${BASH_SOURCE[0]}" ] && _here=.
+. "$_here/owner-only.sh"; unset _here
 
 # Where backups are looked for: the default folder, Loft/backups in the system's data folder (as backend/src/backup.rs
 # names it), then iCloud Drive's "Loft backups" on a Mac, and on Linux the old default folder Loft moves from (until it
@@ -42,7 +44,12 @@ _restore_backup() {
   [ -f "$b/loft.db" ] || { echo "no loft.db in $b"; return 1; }
   [ ! -L "$b/loft.db" ] && [ ! -L "$b/settings.json" ] || { echo "the backup has a symlinked file; not restoring it"; return 1; }
   mkdir -p "$data" && rm -rf "$tmp" && mkdir -m 700 "$tmp" || { echo "can't write to $data"; return 1; }
+  # On Windows umask can't keep other users out: the folders get an owner-only ACL before the copies are made in them,
+  # and the copies their own, which they keep when moved in.
+  local why
+  why=$(owner_only "$data" "$tmp") || { rm -rf "$tmp"; echo "$why; nothing was changed"; return 1; }
   cp "$b/loft.db" "$tmp/" && { [ ! -f "$b/settings.json" ] || cp "$b/settings.json" "$tmp/"; } || { rm -rf "$tmp"; echo "couldn't copy the backup"; return 1; }
+  why=$(owner_only "$tmp"/*) || { rm -rf "$tmp"; echo "$why; nothing was changed"; return 1; }
   if [ "$(sqlite3 "$tmp/loft.db" 'PRAGMA integrity_check' 2>&1)" != ok ]; then
     rm -rf "$tmp"; echo "the backup's database is damaged (integrity check failed); nothing was changed"; return 1
   fi

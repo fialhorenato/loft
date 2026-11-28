@@ -95,6 +95,18 @@ fn without_verbatim(s: &str) -> Option<String> {
     plain_ok.then_some(plain)
 }
 
+/// Whether `p`, a path from a request, names a network share or a device rather than a place on a drive: on Windows a
+/// UNC path (`\\host\share`, `//host/share`) or a `\\?\`, `\\.\` or `\??\` one. Resolving such a path can open an
+/// SMB connection, so it is refused before it is looked at. Never elsewhere, where it is a plain relative name.
+pub fn remote_or_device(p: &str) -> bool {
+    cfg!(windows) && windows_remote_or_device(p)
+}
+
+fn windows_remote_or_device(p: &str) -> bool {
+    let p = p.trim_start().replace('/', "\\");
+    p.starts_with(r"\\") || p.starts_with(r"\??\")
+}
+
 /// `p` as Git Bash writes it, for the scripts and commands Loft gives agents: `C:\Users\me` is `/c/Users/me` on
 /// Windows. Elsewhere `p` itself.
 pub fn bash_path(p: &Path) -> String {
@@ -238,6 +250,17 @@ fn install_paths(bin: &str, os: &str, env: &dyn Fn(&str) -> Option<PathBuf>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shares_and_device_paths_are_told_from_paths_on_a_drive() {
+        for p in [r"\\host\share", "//host/share/x", r"\\?\C:\Users", r"\\?\UNC\host\share", r"\\.\pipe\x", r"\??\UNC\host\share", r"/\host\share"] {
+            assert!(super::windows_remote_or_device(p), "{p}");
+        }
+        for p in ["", "notes", "../imole", r"C:\Users\me", "C:/Users/me", r"\Users\me", "/c/Users/me", r"a\\b"] {
+            assert!(!super::windows_remote_or_device(p), "{p}");
+        }
+        assert_eq!(super::remote_or_device(r"\\host\share"), cfg!(windows), "only Windows reads it as a share");
+    }
 
     #[test]
     fn canonical_paths_lose_the_verbatim_prefix() {
