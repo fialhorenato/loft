@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { announced, isDownloading, isSlow, sentence, modelSize, needsSetup, timeLeft } from "../src/lib/voiceSetup.ts";
+import { onVoiceChanged, VOICE_CHANGED, announced, isDownloading, isSlow, sentence, modelSize, needsSetup, timeLeft } from "../src/lib/voiceSetup.ts";
 import type { VoiceStatus, Whisper } from "../src/lib/api.ts";
 
 const base = { speech: { ready: false, text: "" }, cleanup: { on_device: false, text: "" } };
@@ -47,4 +47,15 @@ test("a switch in progress keeps the status polled; a failed one does not", () =
 
 test("a download is announced in quarters", () => {
   assert.deepEqual([undefined, 0.1, 0.25, 0.49, 0.5, 0.99, 1].map(announced), [0, 0, 25, 25, 50, 75, 100]);
+});
+
+test("a listener hears the voice model change until it stops", () => {
+  const g = globalThis as unknown as { window: EventTarget };
+  g.window = new EventTarget();
+  let n = 0;
+  const stop = onVoiceChanged(() => n++);
+  window.dispatchEvent(new Event(VOICE_CHANGED));
+  stop();
+  window.dispatchEvent(new Event(VOICE_CHANGED));
+  assert.equal(n, 1);
 });

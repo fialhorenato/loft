@@ -110,7 +110,10 @@ async fn fetch(url: &str, dir: &Path, file: &str, sha256: &str, max_bytes: u64, 
     if have > 0 {
         req = req.header("Range", format!("bytes={have}-"));
     }
-    let mut resp = req.send().await.map_err(|e| format!("couldn't reach the model server: {e}"))?;
+    let mut resp = req.send().await.map_err(|e| {
+        eprintln!("voice model download: {e:?}");
+        "Couldn't reach the download server. Check the internet connection, then try again.".to_string()
+    })?;
     let resumed = resp.status() == StatusCode::PARTIAL_CONTENT;
     if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
         // The part is already whole (or longer than the file): check it as it is.
@@ -126,7 +129,10 @@ async fn fetch(url: &str, dir: &Path, file: &str, sha256: &str, max_bytes: u64, 
     done.store(if resumed || resp.status() == StatusCode::RANGE_NOT_SATISFIABLE { have } else { 0 }, Ordering::Relaxed);
     if resp.status() != StatusCode::RANGE_NOT_SATISFIABLE {
         // A stalled connection fails after a minute instead of holding the download slot for good.
-        while let Some(chunk) = tokio::time::timeout(STALLED, resp.chunk()).await.map_err(|_| "the download stalled".to_string())?.map_err(|e| format!("the download was interrupted: {e}"))? {
+        while let Some(chunk) = tokio::time::timeout(STALLED, resp.chunk()).await.map_err(|_| "the download stalled".to_string())?.map_err(|e| {
+            eprintln!("voice model download: {e:?}");
+            "The download was interrupted. Check the internet connection, then try again.".to_string()
+        })? {
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
             }

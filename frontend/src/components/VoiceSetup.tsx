@@ -47,6 +47,7 @@ function SetupDialog({ agent, close }: { agent: string | null; close: () => void
     act.run(async () => {
       setModel(m);
       await api.voiceDownload(m);
+      window.dispatchEvent(new Event(VOICE_CHANGED));
       setStep("download");
       refresh();
     });
