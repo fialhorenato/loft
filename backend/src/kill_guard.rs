@@ -3795,10 +3795,15 @@ mod tests {
 
     #[test]
     fn settings_run_this_binary_as_the_bash_hook() {
-        let hooks = hooks(std::path::Path::new("/Apps/it's here/loft"));
-        let hook = &hooks["PreToolUse"][0];
+        let exe = std::path::Path::new("/Apps/it's here/loft");
+        let unix = hooks_on(exe, false);
+        let hook = &unix["PreToolUse"][0];
         assert_eq!(hook["matcher"], "Bash");
         assert_eq!(hook["hooks"][0]["command"], r"'/Apps/it'\''s here/loft' kill-guard");
+        // On Windows, by the build an update set aside while it builds the next one.
+        let windows = hooks_on(exe, true);
+        assert_eq!(windows["PreToolUse"][0]["hooks"][0]["command"], r#"l='/Apps/it'\''s here/loft'; [ -f "$l" ] || l='/Apps/it'\''s here/loft.old'; "$l" kill-guard"#);
+        assert_eq!(hooks(exe), if cfg!(windows) { windows.clone() } else { unix.clone() });
         // It may wait for the user about a change to their checkout.
         assert_eq!(hook["hooks"][0]["timeout"], crate::agents::TOOL_WAIT.as_secs());
     }
