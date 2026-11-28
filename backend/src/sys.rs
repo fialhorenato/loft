@@ -77,29 +77,54 @@ pub fn stat(path: &Path) -> std::io::Result<Stat> {
     {
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         use windows_sys::Win32::Storage::FileSystem as fs;
-        let info = std::fs::OpenOptions::new()
+        let opened = std::fs::OpenOptions::new()
             .access_mode(fs::FILE_READ_ATTRIBUTES)
             .share_mode(fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE)
             .custom_flags(fs::FILE_FLAG_OPEN_REPARSE_POINT | fs::FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
-            .ok()
-            .and_then(|f| file_info(f.as_raw_handle()));
-        let Some(i) = info else {
+            .ok();
+        let Some((h, i)) = opened.as_ref().and_then(|f| Some((f.as_raw_handle(), file_info(f.as_raw_handle())?))) else {
             let m = path.symlink_metadata()?;
             return Ok(Stat { dir: m.is_dir(), file: m.is_file(), bytes: m.len(), modified: m.modified().ok(), links: 1, id: None });
         };
         let wide = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
         let attrs = i.dwFileAttributes;
-        let (folder, link) = (attrs & fs::FILE_ATTRIBUTE_DIRECTORY != 0, attrs & fs::FILE_ATTRIBUTE_REPARSE_POINT != 0);
+        // Only a reparse point has a tag to ask the same handle for; one whose tag won't come counts as a link.
+        let tag = if attrs & fs::FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            0
+        } else {
+            let mut t: fs::FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<fs::FILE_ATTRIBUTE_TAG_INFO>() as u32;
+            // SAFETY: an open handle and an out pointer to a buffer of that size.
+            let told = unsafe { fs::GetFileInformationByHandleEx(h, fs::FileAttributeTagInfo, (&raw mut t).cast(), size) } != 0;
+            if told { t.ReparseTag } else { NAME_SURROGATE }
+        };
+        let (dir, file) = kind(attrs, tag);
         Ok(Stat {
-            dir: folder && !link,
-            file: !folder && !link,
+            dir,
+            file,
             bytes: wide(i.nFileSizeHigh, i.nFileSizeLow),
             modified: from_filetime(wide(i.ftLastWriteTime.dwHighDateTime, i.ftLastWriteTime.dwLowDateTime)),
             links: i.nNumberOfLinks.into(),
             id: Some((i.dwVolumeSerialNumber.into(), wide(i.nFileIndexHigh, i.nFileIndexLow))),
         })
     }
+}
+
+/// A reparse tag's name surrogate bit: the point names another file (a symlink, junction or mount point).
+#[cfg_attr(not(windows), allow(dead_code))]
+const NAME_SURROGATE: u32 = 0x2000_0000;
+
+/// (a real folder, a plain file) from Windows attributes and reparse tag, the way std's `FileType` reads them: only
+/// a name surrogate reparse point is a link. Any other (a OneDrive placeholder, a dedup'd file) is still the folder
+/// or file it holds.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn kind(attrs: u32, tag: u32) -> (bool, bool) {
+    const DIRECTORY: u32 = 0x10;
+    const REPARSE_POINT: u32 = 0x400;
+    let link = attrs & REPARSE_POINT != 0 && tag & NAME_SURROGATE != 0;
+    let folder = attrs & DIRECTORY != 0;
+    (folder && !link, !folder && !link)
 }
 
 /// What Windows knows of an open file: attributes, times, size, links and id, in one call.
@@ -111,7 +136,8 @@ pub fn file_info(h: std::os::windows::io::RawHandle) -> Option<windows_sys::Win3
     (unsafe { fs::GetFileInformationByHandle(h, &mut i) } != 0).then_some(i)
 }
 
-/// Whether `a` and `b` are names of one file (hard links).
+/// Whether `a` and `b` are names of one file (hard links). Links are not followed: a symlink is its own file, not
+/// its target.
 pub fn same_file(a: &Path, b: &Path) -> bool {
     match (stat(a).map(|s| s.id), stat(b).map(|s| s.id)) {
         (Ok(Some(a)), Ok(Some(b))) => a == b,
@@ -384,6 +410,23 @@ mod tests {
         // 2026-11-28 12:00:00.1234567 UTC, to the tick.
         assert_eq!(from_filetime(134_403_408_001_234_567), Some(SystemTime::UNIX_EPOCH + Duration::new(1_795_867_200, 123_456_700)));
         assert_eq!(from_filetime(116_444_735_990_000_000), SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn only_a_name_surrogate_reparse_point_is_a_link() {
+        let (dir, file, reparse) = (0x10, 0x20, 0x400);
+        assert_eq!(kind(dir, 0), (true, false));
+        assert_eq!(kind(file, 0), (false, true));
+        // Symlinks and junctions are links, to folders or files.
+        assert_eq!(kind(dir | reparse, 0xA000_000C), (false, false));
+        assert_eq!(kind(file | reparse, 0xA000_000C), (false, false));
+        assert_eq!(kind(dir | reparse, 0xA000_0003), (false, false));
+        // A OneDrive placeholder or a dedup'd file is still what it holds.
+        assert_eq!(kind(dir | reparse, 0x9000_601A), (true, false));
+        assert_eq!(kind(file | reparse, 0x9000_601A), (false, true));
+        assert_eq!(kind(file | reparse, 0x8000_0013), (false, true));
+        // A tag without the reparse point attribute means nothing.
+        assert_eq!(kind(dir, 0xA000_000C), (true, false));
     }
 
     #[test]
