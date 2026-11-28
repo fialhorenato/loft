@@ -111,6 +111,20 @@ fn git_bash_form(s: &str) -> String {
     s
 }
 
+/// A path in a command an agent runs, as Windows reads it: Git Bash's `/c/Users/me` (what its `pwd` prints) is
+/// `C:/Users/me` on Windows, not a folder `c` on the current drive. Elsewhere `s` itself.
+pub fn from_bash_path(s: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) { windows_form(s) } else { s.into() }
+}
+
+fn windows_form(s: &str) -> std::borrow::Cow<'_, str> {
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/') {
+        return format!("{}:{}", (b[1] as char).to_ascii_uppercase(), if b.len() == 2 { "/" } else { &s[2..] }).into();
+    }
+    s.into()
+}
+
 /// `p` with forward slashes on Windows (`C:/Users/me`), which both Git Bash and Claude Code's file tools read: the
 /// paths an agent's prompt shows. Elsewhere `p` itself.
 pub fn forward_slashes(p: &Path) -> String {
@@ -251,6 +265,21 @@ mod tests {
         assert_eq!(git_bash_form(r"\\nas\share"), "//nas/share");
         assert_eq!(git_bash_form("/usr/bin"), "/usr/bin");
         assert_eq!(git_bash_form("Cx:/no"), "Cx:/no");
+    }
+
+    #[test]
+    fn git_bash_drive_paths_read_as_the_drive() {
+        assert_eq!(windows_form("/c/Users/me/loft"), "C:/Users/me/loft");
+        assert_eq!(windows_form("/C/Users/me"), "C:/Users/me");
+        assert_eq!(windows_form("/d"), "D:/");
+        assert_eq!(windows_form("/c/"), "C:/");
+        // Not a drive letter folder.
+        for other in ["/cd/x", "/usr/bin", "/", "c/x", "C:/x", "//nas/share", "/1/x", "relative"] {
+            assert_eq!(windows_form(other), other);
+        }
+        if !cfg!(windows) {
+            assert_eq!(from_bash_path("/c/Users/me"), "/c/Users/me");
+        }
     }
 
     #[cfg(windows)]

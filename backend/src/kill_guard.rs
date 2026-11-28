@@ -92,7 +92,8 @@ fn outside_changes(input: &str, ceiling: &[PathBuf]) -> Vec<Change> {
 fn outside_changes_within(input: &str, ceiling: &[PathBuf], work: Work) -> Vec<Change> {
     let Ok(v) = serde_json::from_str::<Value>(input) else { return vec![] };
     let Some(command) = v["tool_input"]["command"].as_str() else { return vec![] };
-    let Some(cwd) = v["cwd"].as_str().map(PathBuf::from).or_else(|| std::env::current_dir().ok()) else { return vec![] };
+    // On Windows the folder may come in Git Bash's form (`/c/Users/me`).
+    let Some(cwd) = v["cwd"].as_str().map(|c| PathBuf::from(&*crate::sys::from_bash_path(c))).or_else(|| std::env::current_dir().ok()) else { return vec![] };
     // Loft's ceiling is the storage folder.
     let storage = ceiling.first().map(|c| real(c.clone())).unwrap_or_default();
     // A command Loft couldn't check in time asks wherever it runs, even from an agent's own workspace.
@@ -277,7 +278,7 @@ impl Dirs {
         let home = || dirs::home_dir().map(|h| h.to_string_lossy().into_owned());
         match path {
             p if p == "~" || p.starts_with("~/") => Some(PathBuf::from(format!("{}{}", home()?, &p[1..]))),
-            p if p.starts_with('/') => Some(PathBuf::from(p)),
+            p if p.starts_with('/') => Some(PathBuf::from(&*crate::sys::from_bash_path(p))),
             p if p == "~+" || p.starts_with("~+/") => Some(self.cwd.as_deref()?.join(format!(".{}", &p[2..]))),
             p if p.starts_with('~') => Some(PathBuf::from(tilde_user(p)?)),
             p => Some(self.cwd.as_deref()?.join(p)),
@@ -1946,10 +1947,13 @@ fn tilde_user(_path: &str) -> Option<String> {
     None
 }
 
-/// `path` from `cwd`, `~` and `$HOME` expanded and `..` folded (after the links on the way are followed when `physical`). None when it holds another variable or a substitution.
+/// `path` from `cwd`, `~` and `$HOME` expanded, a Git Bash drive (`/c/...`) read as the drive on Windows, and `..`
+/// folded (after the links on the way are followed when `physical`). None when it holds another variable or a
+/// substitution.
 fn resolve(cwd: &Path, path: &str, physical: bool) -> Option<PathBuf> {
     let home = || dirs::home_dir().map(|h| h.to_string_lossy().into_owned());
     let path = match path {
+        p if p.starts_with('/') => crate::sys::from_bash_path(p).into_owned(),
         p if p == "~" || p.starts_with("~/") => format!("{}{}", home()?, &p[1..]),
         p if p.starts_with("$HOME") => format!("{}{}", home()?, &p[5..]),
         p if p.starts_with("${HOME}") => format!("{}{}", home()?, &p[7..]),
@@ -3607,6 +3611,41 @@ mod tests {
         let input = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": "cargo build" } }).to_string();
         assert_eq!(outside_changes(&input, &[]).len(), 1);
         assert_eq!(asks("cargo build", CLONE), None, "the agent's own clone");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn git_bash_drive_paths_are_the_drive_on_windows() {
+        // As Git Bash's `pwd` prints them (`/c/...`), next to Windows' own forms.
+        let asks = |cmd: &str, cwd: &str| {
+            let input = json!({ "tool_name": "Bash", "cwd": cwd, "tool_input": { "command": cmd } }).to_string();
+            outside_changes(&input, &[PathBuf::from(r"C:\nowhere\dev\loft\agent-local-storage")]).into_iter().map(|c| c.folder).collect::<Vec<_>>()
+        };
+        let user = [PathBuf::from(r"C:\nowhere\dev\loft")];
+        let (clone, bash_clone) = (r"C:\nowhere\dev\loft\agent-local-storage\abc\loft", "/c/nowhere/dev/loft/agent-local-storage/abc/loft");
+        for cwd in [clone, bash_clone] {
+            for cmd in [
+                "git -C /c/nowhere/dev/loft reset --hard",
+                "git -C /C/nowhere/dev/loft reset --hard",
+                "git -C C:/nowhere/dev/loft reset --hard",
+                "cd /c/nowhere/dev/loft && git checkout main",
+                "cd /c/nowhere/dev/loft/agent-local-storage/abc/loft/../../.. && git pull",
+                "git --work-tree=/c/nowhere/dev/loft reset --hard",
+            ] {
+                assert_eq!(asks(cmd, cwd), user, "should ask: {cmd} (in {cwd})");
+            }
+            for cmd in [
+                "git reset --hard origin/main",
+                "git -C /c/nowhere/dev/loft/agent-local-storage/abc/loft reset --hard",
+                "cd /c/nowhere/dev/loft/agent-local-storage/abc/loft && git checkout main",
+                "git -C /c/nowhere/dev/loft status",
+            ] {
+                assert_eq!(asks(cmd, cwd), [] as [PathBuf; 0], "should run: {cmd} (in {cwd})");
+            }
+        }
+        // The hook's folder in Git Bash's form, in the user's checkout.
+        assert_eq!(asks("git checkout main", "/c/nowhere/dev/loft"), user);
+        assert_eq!(asks("git checkout main", "/C/nowhere/dev/loft"), user);
     }
 
     /// The one folder the hook would ask Loft about.
