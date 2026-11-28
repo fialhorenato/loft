@@ -374,11 +374,35 @@ fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// What [`prune`] and [`stop`] did for each storage folder, in tests (which run at once, each with its folder): a
+/// process table read, a grace kill scheduled.
+#[cfg(test)]
+static COSTS: std::sync::Mutex<Vec<(PathBuf, &'static str)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn cost(storage: &Path, what: &'static str) {
+    COSTS.lock().unwrap().push((storage.to_path_buf(), what));
+}
+
+#[cfg(not(test))]
+fn cost(_: &Path, _: &'static str) {}
+
+/// How many times `what` happened for `storage` (see [`COSTS`]).
+#[cfg(test)]
+fn costs(storage: &Path, what: &str) -> usize {
+    COSTS.lock().unwrap().iter().filter(|(s, w)| s == storage && *w == what).count()
+}
+
 /// Drops the records of sessions with no process left, so a session id the system hands out again later isn't
 /// taken for the agent's.
 pub fn prune(storage: &Path) {
     // Windows has no sessions (see job.rs): none is alive there, and its table isn't read for nothing.
-    let alive: HashSet<i32> = if cfg!(windows) { HashSet::new() } else { table().iter().filter_map(|p| session_of(p.pid)).collect() };
+    let alive: HashSet<i32> = if cfg!(windows) {
+        HashSet::new()
+    } else {
+        cost(storage, "table");
+        table().iter().filter_map(|p| session_of(p.pid)).collect()
+    };
     let Ok(dir) = std::fs::read_dir(storage.join(crate::agents::AGENT_FILES)) else { return };
     for agent in dir.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".sessions")) {
         for e in std::fs::read_dir(agent.path()).into_iter().flatten().flatten() {
@@ -437,18 +461,19 @@ pub async fn stop_test_browsers(storage: &Path, agent_id: &str) -> usize {
 /// each one's PID, parent's PID and command. `proceed` is asked again right before the first signal, and nothing is stopped
 /// when it says no.
 async fn stop(storage: &Path, agent_id: &str, proceed: impl FnOnce() -> bool + Send + 'static, browsers_only: bool) -> Vec<(i32, i32, String)> {
-    let (storage, id) = (storage.to_path_buf(), agent_id.to_string());
+    let (dir, id) = (storage.to_path_buf(), agent_id.to_string());
     let targets = tokio::task::spawn_blocking(move || {
         if !proceed() {
             return vec![];
         }
-        let owners = Owners::load(&storage, if browsers_only { &[] } else { std::slice::from_ref(&id) });
+        let owners = Owners::load(&dir, if browsers_only { &[] } else { std::slice::from_ref(&id) });
         // On Windows the agent owns only its job's processes: none, and the table isn't read.
         #[cfg(windows)]
         if !owners.jobs.values().any(|a| *a == id) {
             return vec![];
         }
         let me = std::process::id() as i32;
+        cost(&dir, "table");
         let targets: Vec<(i32, i32, i32, String)> = table()
             .into_iter()
             .filter(|p| p.pid != me && !p.helper && (p.browser || !browsers_only) && owners.of(p) == Some(&id))
@@ -465,6 +490,7 @@ async fn stop(storage: &Path, agent_id: &str, proceed: impl FnOnce() -> bool + S
     let stopped = targets.iter().map(|(pid, _, ppid, command)| (*pid, *ppid, command.clone())).collect();
     // On Windows the first stop ended them.
     if cfg!(unix) && !targets.is_empty() {
+        cost(storage, "grace");
         tokio::spawn(async move {
             tokio::time::sleep(STOP_GRACE).await;
             // Only a process still in the session: the PID may belong to another one by now.
@@ -2438,6 +2464,32 @@ mod job_tests {
         stop_all(&storage, "a1").await;
         crate::agents::tests::until("the job's processes to end", 10, || pids.iter().all(|p| !crate::job::alive(*p))).await;
         assert!(crate::job::agents(&storage).is_empty());
+        // Its whole job ended, with no process table read.
+        assert_eq!(costs(&storage, "table"), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_unix_pruning_reads_the_process_table_once() {
+        let storage = crate::testdir::for_this_test("processes-prune-unix");
+        prune(&storage);
+        assert_eq!(costs(&storage, "table"), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_pruning_reads_no_process_table() {
+        let storage = crate::testdir::for_this_test("processes-job-prune");
+        let dir = sessions_dir(&storage, "a1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("123"), "").unwrap();
+        std::fs::write(dir.join("456"), "").unwrap();
+        let old = std::time::SystemTime::now() - PRUNE_AFTER * 2;
+        std::fs::File::options().write(true).open(dir.join("123")).unwrap().set_modified(old).unwrap();
+        prune(&storage);
+        // No session is alive on Windows: the old record goes, the recent one stays, and the table isn't read.
+        assert!(!dir.join("123").exists() && dir.join("456").exists());
+        assert_eq!(costs(&storage, "table"), 0);
     }
 
     #[cfg(windows)]
@@ -2451,5 +2503,12 @@ mod job_tests {
         assert!(pids.iter().all(|p| stopped.iter().any(|(s, _, _)| *s == *p as i32)), "{pids:?} vs {stopped:?}");
         crate::agents::tests::until("the job's processes to end", 10, || pids.iter().all(|p| !crate::job::alive(*p))).await;
         assert!(signal(pids[0] as i32, 0).is_err());
+        // One process table read, and no grace kill: the first stop ended them.
+        assert_eq!((costs(&storage, "table"), costs(&storage, "grace")), (1, 0));
+        // With nothing left in its job, stopping reads no table.
+        crate::agents::tests::until("the job to empty", 10, || crate::job::pids(&storage, "a1").is_empty()).await;
+        assert!(stop(&storage, "a1", || true, false).await.is_empty());
+        assert!(stop(&storage, "a1", || true, true).await.is_empty());
+        assert_eq!(costs(&storage, "table"), 1);
     }
 }
