@@ -345,12 +345,25 @@ async fn wait_for_idle(state: &AppState) -> bool {
 }
 
 /// Once the update is built: waits for agents started by hand during the build (the new build is on disk, so
-/// Loft restarts into it even if auto-update was turned off meanwhile), then sweeps.
-async fn before_restart(state: &AppState) {
+/// Loft restarts into it even if auto-update was turned off meanwhile), then sweeps unless `retry`: a retry after a
+/// failed exec already swept before its first attempt, and sweeping again would walk every workspace and ask GitHub
+/// for tickets on each attempt for as long as exec keeps failing.
+async fn before_restart(state: &AppState, retry: bool) {
     while running_agents(state) > 0 {
         tokio::time::sleep(IDLE_POLL).await;
     }
-    crate::sweep::run(state, Some("Sweep before update"), None, crate::sweep::IDLE).await;
+    if !retry {
+        crate::sweep::run(state, Some("Sweep before update"), None, crate::sweep::IDLE).await;
+    }
+}
+
+/// One restart attempt with the build on disk: `before_restart`, then `restart`, which only returns when exec
+/// failed; the next attempt then waits out the backoff, which doubles.
+async fn attempt_restart(state: &AppState, retry_at: &mut Option<std::time::Instant>, backoff: &mut Duration, restart: impl FnOnce(&AppState)) {
+    before_restart(state, retry_at.is_some()).await;
+    restart(state);
+    *retry_at = Some(std::time::Instant::now() + *backoff);
+    *backoff = next_backoff(*backoff);
 }
 
 fn short(sha: &str) -> String {
@@ -389,10 +402,7 @@ pub async fn updater(state: AppState, root: PathBuf) {
             set(&state, |s| *s = restart_status(&head, n, s.why.take()));
             // Restart by itself once agents are idle, as an update does; `restart` only returns when exec failed.
             if should_restart(n, std::time::Instant::now(), retry_at) {
-                before_restart(&state).await;
-                restart(&state);
-                retry_at = Some(std::time::Instant::now() + backoff);
-                backoff = next_backoff(backoff);
+                attempt_restart(&state, &mut retry_at, &mut backoff, restart).await;
             }
             tokio::time::sleep(IDLE_POLL).await;
             continue;
@@ -404,13 +414,8 @@ pub async fn updater(state: AppState, root: PathBuf) {
             set(&state, |s| s.phase = Phase::Updating);
             tracing::info!("updating {} -> {}", short(&head), short(&up));
             match install(&root).await {
-                Ok(()) => {
-                    before_restart(&state).await;
-                    // Only returns when exec failed: the build is on disk now, so the branch above retries it.
-                    restart(&state);
-                    retry_at = Some(std::time::Instant::now() + backoff);
-                    backoff = next_backoff(backoff);
-                }
+                // Only returns when exec failed: the build is on disk now, so the branch above retries it.
+                Ok(()) => attempt_restart(&state, &mut retry_at, &mut backoff, restart).await,
                 Err(e) => {
                     tracing::error!("update failed: {e:#}");
                     set(&state, |s| {
@@ -919,9 +924,27 @@ mod tests {
         for p in ["loft/Cargo.toml", "loft/target/debug/app", "loft/target", "loft/.git", "loft"] {
             crate::testdir::set_modified(&ws.join(p), then);
         }
-        super::before_restart(&st).await;
+        super::before_restart(&st, false).await;
         assert!(!ws.join("loft/target").exists(), "the update restarted with its build output");
         assert!(st.rt.lock().unwrap().clean.at.is_some());
+    }
+
+    /// Only the first attempt sweeps: retries after a failed exec restart without walking the workspaces again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retry_after_a_failed_exec_doesnt_sweep_again() {
+        let st = crate::tasks::tests::state();
+        let (mut retry_at, mut backoff) = (None, super::RESTART_BACKOFF);
+        let fail = |st: &crate::state::AppState| super::restart_with(st, false, || Err(std::io::Error::other("boom")));
+        let mut sweeps = 0;
+        for _ in 0..3 {
+            st.rt.lock().unwrap().clean.at = None;
+            super::attempt_restart(&st, &mut retry_at, &mut backoff, fail).await;
+            sweeps += st.rt.lock().unwrap().clean.at.is_some() as usize;
+        }
+        assert_eq!(sweeps, 1);
+        assert_eq!(backoff, super::RESTART_BACKOFF * 8);
+        assert!(retry_at.is_some());
+        assert_eq!(st.update.lock().unwrap().why.as_deref(), Some("restart failed: boom"));
     }
 
     /// Runs git in `dir` without the user's config; returns stdout.
