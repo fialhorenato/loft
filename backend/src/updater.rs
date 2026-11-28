@@ -680,7 +680,22 @@ mod tests {
         assert_eq!(run_backend(0, &[code, code, 0]), (built.clone(), 3, "1 ".into(), Some(0)), "built once, then run as built");
         assert_eq!(run_backend(0, &[1]), (built.clone(), 1, "1 ".into(), Some(1)), "an error ends it instead of restarting");
         assert_eq!(run_backend(0, &[code, 101, 0, 0]), (built.clone(), 2, "1 ".into(), Some(101)));
-        assert_eq!(run_backend(101, &[0]), (built, 0, String::new(), Some(101)), "a build that fails ends it");
+        assert_eq!(run_backend(101, &[0]), (built, 1, "1 ".into(), Some(0)), "a build that fails runs the build on disk");
+    }
+
+    /// A release build that fails with no build on disk, and dev.sh's debug build that fails, end the script.
+    #[cfg(unix)]
+    #[test]
+    fn a_build_that_fails_ends_start_sh_without_a_build_on_disk_and_always_ends_dev_builds() {
+        for (args, remove) in [(&["--release"][..], "release/loft"), (&[][..], "")] {
+            let dir = crate::testdir::TempDir::new("run-backend");
+            let path = fakes(&dir, 101, "exit 0");
+            if !remove.is_empty() {
+                std::fs::remove_file(dir.join(remove)).unwrap();
+            }
+            let status = script(&dir, &path, "scripts/run-backend.sh", args).status().unwrap();
+            assert_eq!((status.code(), read(dir.join("runs"))), (Some(101), String::new()), "{args:?}");
+        }
     }
 
     #[cfg(unix)]
