@@ -58,3 +58,8 @@ export function onVoiceChanged(fn: () => void): () => void {
   window.addEventListener(VOICE_CHANGED, fn);
   return () => window.removeEventListener(VOICE_CHANGED, fn);
 }
+
+/** Settings' "On this page" title for a card: the voice card says "this machine" where Whisper transcribes. */
+export function sectionTitle(id: string, title: string, onThisMachine: boolean): string {
+  return id === "voice" && onThisMachine ? "Voice on this machine" : title;
+}
