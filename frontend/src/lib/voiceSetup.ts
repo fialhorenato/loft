@@ -47,3 +47,8 @@ export function sentence(s: string | undefined): string {
 export function isDownloading(w: Whisper | null | undefined): boolean {
   return w?.state === "downloading" || (w?.state === "ready" && !!w.switching && !w.switching.reason);
 }
+
+/** What a screen reader hears of a download: 0, 25, 50, 75 or 100 percent, not every second's change. */
+export function announced(progress: number | undefined): number {
+  return Math.min(100, Math.floor(Math.max(0, progress ?? 0) * 4) * 25);
+}
