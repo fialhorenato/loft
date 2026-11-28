@@ -21,6 +21,7 @@ let vite: ViteDevServer;
 let HelpMenu: (p: { live: boolean }) => ReactNode;
 let Tip: (p: object) => ReactNode;
 let OPEN_SHORTCUT: string;
+let isMac: () => boolean;
 let MemoryRouter: (p: object) => ReactNode;
 let createRoot: typeof import("react-dom/client").createRoot;
 before(async () => {
@@ -28,7 +29,7 @@ before(async () => {
   vite = await createServer({ logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false } });
   ({ HelpMenu } = await vite.ssrLoadModule("/src/components/HelpMenu.tsx"));
   ({ Tip } = await vite.ssrLoadModule("/src/components/HoverTip.tsx"));
-  ({ OPEN_SHORTCUT } = await vite.ssrLoadModule("/src/lib/shortcuts.ts"));
+  ({ OPEN_SHORTCUT, isMac } = await vite.ssrLoadModule("/src/lib/shortcuts.ts"));
   ({ MemoryRouter } = await vite.ssrLoadModule("/test/withRouter.ts"));
 });
 after(() => vite.close());
@@ -49,7 +50,9 @@ test("Help opens its six items, and the phone's connection line says whether it'
   assert.equal(div.querySelector('[role="menu"]'), null);
   click(help(div));
   assert.equal(help(div).getAttribute("aria-expanded"), "true");
-  assert.deepEqual(items(div).map((t) => t!.replace(/ (T|\?|\/|.?K|terms Loft uses|↗)$/, "")), ["Talk to an agent", "Keyboard shortcuts", "Chat commands", "Search and jump", "Glossary", "Loft on GitHub"]);
+  assert.deepEqual(items(div).map((t) => t!.replace(/ (T|\?|\/|⌘K|Ctrl\+K|terms Loft uses|↗)$/, "")), ["Talk to an agent", "Keyboard shortcuts", "Chat commands", "Search and jump", "Glossary", "Loft on GitHub"]);
+  // Search's shortcut is ⌘K on a Mac and Ctrl+K elsewhere (the CI's Linux and Windows).
+  assert.equal(items(div)[3], `Search and jump ${isMac() ? "⌘K" : "Ctrl+K"}`);
   assert.match(div.querySelector('[role="menu"]')!.textContent!, /Connected/);
   assert.ok(help(div).parentElement!.querySelector(':scope > [aria-hidden="true"]')!.classList.contains("hidden"), "no tooltip behind the open menu");
   assert.equal(div.querySelector<HTMLAnchorElement>('a[role="menuitem"]')!.href, "https://github.com/get-loft/loft");

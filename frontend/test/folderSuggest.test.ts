@@ -34,3 +34,11 @@ test("an older answer keeps only the folders whose name still starts with what's
   assert.deepEqual(stillMatching("pro", "proj-", list), [list[2]]);
   assert.deepEqual(stillMatching("pro", "/h/projects/", list), [], "a new folder level waits for its own answer");
 });
+
+const win = [{ path: "C:/Users/me/projects" }, { path: "C:/Users/me/Documents/Projects-old" }];
+test("on Windows a backslash is a slash, and elsewhere part of the name", () => {
+  assert.deepEqual(stillMatching("C:\\Users\\me\\p", "C:\\Users\\me\\proj", win, true), win);
+  assert.deepEqual(stillMatching("~\\p", "~\\projects\\", win, true), [], "a new folder level waits for its own answer");
+  assert.deepEqual(stillMatching("C:/Users/me/p", "C:\\Users\\me\\projects", win, true), [win[1]], "without the typed folder");
+  assert.deepEqual(stillMatching("~\\p", "~\\proj", win), [], "off Windows `~\\proj` is one name");
+});

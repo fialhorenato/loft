@@ -23,12 +23,13 @@ pub struct SuggestQuery {
     q: String,
 }
 
-/// `GET /api/folders/suggest?q=<typed text>`: `[{ path, label, repos }]`, `label` being `path` with `~` for home.
+/// `GET /api/folders/suggest?q=<typed text>`: `[{ path, label, repos }]`, `label` being `path` with `~` for home. Both
+/// with `/` on Windows too (`C:/Users/me/projects`), the form setup.sh saves.
 pub async fn suggest_route(headers: HeaderMap, Query(q): Query<SuggestQuery>) -> crate::api::ApiResult<Value> {
     crate::guard::same_site_read(&headers)?;
     let Some(home) = dirs::home_dir() else { return Ok(Json(json!([]))) };
     let found = tokio::task::spawn_blocking(move || suggest(&q.q, &home)).await.unwrap_or_default();
-    Ok(Json(found.into_iter().map(|s| json!({ "path": s.path, "label": s.label, "repos": s.repos })).collect()))
+    Ok(Json(found.into_iter().map(|s| json!({ "path": crate::sys::forward_slashes(&s.path), "label": s.label, "repos": s.repos })).collect()))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,13 +41,15 @@ pub struct Suggestion {
 
 /// Folders for `typed`: first the ones in its parent folder whose name starts with its last part (`~` is `home`; a
 /// relative path is taken from `home`), then the ones under `home` named like that last part that hold a git repo.
+/// On Windows `\` separates folders too, so `C:\Users\me\pro` and `~\pro` are paths, not names.
 pub fn suggest(typed: &str, home: &Path) -> Vec<Suggestion> {
+    let sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
     let typed = typed.trim();
     let expanded = match typed.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{}{rest}", home.display()),
+        Some(rest) if rest.is_empty() || rest.starts_with(sep) => format!("{}{rest}", home.display()),
         _ => typed.to_string(),
     };
-    let (parent, part) = match expanded.rfind('/') {
+    let (parent, part) = match expanded.rfind(sep) {
         Some(i) => (Some(home.join(&expanded[..=i])), &expanded[i + 1..]),
         None => (None, expanded.as_str()),
     };
@@ -70,8 +73,8 @@ pub fn suggest(typed: &str, home: &Path) -> Vec<Suggestion> {
         }
         let label = match path.strip_prefix(home) {
             Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
-            Ok(rest) => format!("~/{}", rest.display()),
-            Err(_) => path.display().to_string(),
+            Ok(rest) => format!("~/{}", crate::sys::forward_slashes(rest)),
+            Err(_) => crate::sys::forward_slashes(&path),
         };
         out.push(Suggestion { repos: repos(&path), label, path });
     }
@@ -174,6 +177,23 @@ mod tests {
         assert_eq!(rows(&suggest("~/Documents/p", &home))[..4], [("~/Documents/Projects-old", 1), ("~/Documents/proj-empty", 0), ("~/Documents/projects", 1), ("~/projects", 3)]);
         assert_eq!(suggest("~/projects", &home)[0].path, home.join("projects"));
         assert_eq!(suggest("~/projects", &home)[0].label, "~/projects");
+    }
+
+    /// On Windows a path typed the Windows way (`C:\\…`, `C:/…`, `~\\…`) is a path, labelled with `/`; on macOS and
+    /// Linux `\\` is part of a folder's name, as before.
+    #[test]
+    fn a_path_typed_with_backslashes_is_a_path_on_windows_only() {
+        let home = home();
+        if cfg!(windows) {
+            let backslashed = home.display().to_string().replace('/', "\\");
+            for typed in [format!("{backslashed}\\proj"), format!("{}/proj", backslashed.replace('\\', "/")), "~\\proj".into()] {
+                assert_eq!(rows(&suggest(&typed, &home))[0], ("~/projects", 3), "{typed}");
+                assert_eq!(suggest(&typed, &home)[0].path, home.join("projects"), "{typed}");
+            }
+            assert_eq!(rows(&suggest("~\\Documents\\P", &home))[0], ("~/Documents/Projects-old", 1));
+        } else {
+            assert!(suggest("~\\proj", &home).is_empty());
+        }
     }
 
     #[test]

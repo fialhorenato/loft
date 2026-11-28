@@ -35,4 +35,11 @@ check "excluded folders aren't searched" "$(found projects)" "a/b/projects proje
 mkdir -p "$T/home/disk/loft/2026-11-08_031500" "$T/home/old/loft/notes"; sqlite3 "$T/home/disk/loft/2026-11-08_031500/loft.db" "CREATE TABLE t(v);"
 check "backups: only folders with a backup" "$(found loft has_backups)" "disk/loft "
 check "a missing root finds nothing" "$(find_folders projects has_repos "$T/none")" ""
+
+# A typed answer: `~` is home; in Git Bash a `\` is a `/`, so a Windows path is a path. Elsewhere `\` stays.
+check "~ is home" "$(HOME=/h typed_path '~/projects')" "/h/projects"
+check "Windows: C:\\ is C:/" "$(WINDOWS=1 typed_path 'C:\Users\me\pro')" "C:/Users/me/pro"
+check "Windows: ~\\ is home" "$(WINDOWS=1 HOME=/c/Users/me typed_path '~\pro')" "/c/Users/me/pro"
+check "Windows: C:/ stays" "$(WINDOWS=1 typed_path 'C:/Users/me/pro')" "C:/Users/me/pro"
+check "elsewhere a \\ stays" "$(WINDOWS=0 HOME=/h typed_path '~\pro')" '/h\pro'
 exit $fails

@@ -303,7 +303,7 @@ if [ $restore = 1 ]; then
     elif [[ $answer =~ ^[0-9]+$ ]]; then
       warn "no backup $answer"; [ -t 0 ] || break; continue
     else
-      answer=${answer/#\~/$HOME}
+      answer=$(typed_path "$answer")
       if [ -d "$answer" ]; then dirs+=("$answer"); continue; fi
       if [ -t 0 ] && [[ $answer != */* ]]; then pick_folder "$answer" has_backups "Loft backups" && dirs+=("$PICKED"); continue; fi
       warn "Not a folder: $answer"; [ -t 0 ] || break; continue
@@ -348,7 +348,7 @@ if [ -f "$SETTINGS" ]; then
 else
   while :; do
     dir=$(ask_path "Folder with your git repos [~/projects]:" "~/projects")
-    dir=${dir/#\~/$HOME}; dir=${dir%/}
+    dir=$(typed_path "$dir"); dir=${dir%/}
     if [ -d "$dir" ]; then break; fi
     if [ -t 0 ] && [[ $dir != */* ]]; then pick_folder "$dir" has_repos "git repos" && { dir=$PICKED; break; }; continue; fi
     warn "Not a folder: $dir"

@@ -3,6 +3,7 @@ import { Folder } from "lucide-react";
 import { api, type FolderSuggestion } from "../lib/api";
 import { cx } from "../lib/format";
 import { folderKey, repoCount, stillMatching } from "../lib/folderSuggest";
+import { useInfo } from "../hooks/useOffered";
 
 /**
  * The Projects folder field: while the user types, the folders in the parent of what's typed and the ones found by
@@ -13,6 +14,7 @@ export function FolderField({ id, value, onChange }: { id?: string; value: strin
   const [typing, setTyping] = useState(false);
   const [found, setFound] = useState<{ q: string; list: FolderSuggestion[] }>();
   const [index, setIndex] = useState(0);
+  const windows = useInfo()?.platform === "windows";
   useEffect(() => {
     if (!typing || !value.trim()) return;
     let live = true;
@@ -31,7 +33,7 @@ export function FolderField({ id, value, onChange }: { id?: string; value: strin
   }, [typing, value]);
   // While the next answer comes, the last one's folders that still fit stay up, so the list doesn't blink and Tab or
   // Enter never fill in one that doesn't match what's typed.
-  const list = typing && value.trim() && found ? stillMatching(found.q, value, found.list) : [];
+  const list = typing && value.trim() && found ? stillMatching(found.q, value, found.list, windows) : [];
   const pick = (f: FolderSuggestion) => {
     onChange(f.path);
     setTyping(false);

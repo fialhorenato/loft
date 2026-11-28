@@ -5556,6 +5556,7 @@ mod tests {
     }
 
     /// Inside a backtick command, `\`` is a backtick of a command nested in it.
+    #[cfg(unix)]
     #[test]
     fn a_backtick_command_nested_in_a_backtick_command_asks() {
         let user = Some(PathBuf::from(USER));
@@ -5571,6 +5572,7 @@ mod tests {
     }
 
     /// A command that goes over the work budget asks, in the folder it starts in.
+    #[cfg(unix)]
     #[test]
     fn the_too_complex_backstop_asks_about_the_folder_the_command_starts_in() {
         let spent = Work { left: 0, started: std::time::Instant::now(), spent_up: false };
@@ -5582,6 +5584,7 @@ mod tests {
 
     /// A command over the budget reaches the user even from an agent's own workspace, which the hook otherwise trusts; so
     /// does a payload hidden after thousands of harmless nested texts.
+    #[cfg(unix)]
     #[test]
     fn a_command_that_went_over_the_budget_asks_from_the_agents_own_clone() {
         let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
@@ -5599,6 +5602,7 @@ mod tests {
     }
 
     /// Each real backtick in a heredoc body is found, however the ones around it pair up or nest.
+    #[cfg(unix)]
     #[test]
     fn a_real_backtick_in_a_heredoc_asks_whatever_surrounds_it() {
         let user = vec![PathBuf::from(USER)];
@@ -5623,6 +5627,7 @@ mod tests {
     }
 
     /// A backtick command inside `${…}` ends at its closing backtick: the commands after it still follow the `cd` before.
+    #[cfg(unix)]
     #[test]
     fn a_backtick_in_a_parameter_expansion_doesnt_swallow_the_rest() {
         let user = vec![PathBuf::from(USER)];
@@ -5635,6 +5640,7 @@ mod tests {
     }
 
     /// In double quotes, `\"` inside a backtick command is a plain quote of that command, not an escaped one.
+    #[cfg(unix)]
     #[test]
     fn an_escaped_quote_in_a_backtick_command_in_double_quotes_is_a_quote() {
         let user = vec![PathBuf::from(USER)];
@@ -5650,6 +5656,7 @@ mod tests {
     }
 
     /// Inside `${…}` in double quotes zsh unescapes `\"` in a backtick command and bash doesn't: a git in either reading asks.
+    #[cfg(unix)]
     #[test]
     fn a_backtick_in_a_parameter_expansion_in_double_quotes_is_read_as_zsh_and_as_bash() {
         let user = vec![PathBuf::from(USER)];
@@ -5668,6 +5675,7 @@ mod tests {
 
     /// Double quotes opened inside `${…}`, with the backtick command in them (found on `main`): both readings of `\"` are
     /// checked, so a git in either asks.
+    #[cfg(unix)]
     #[test]
     fn double_quotes_inside_a_parameter_expansion_dont_hide_a_backtick_command() {
         let git = format!("git -C {USER} reset --hard");
@@ -5685,6 +5693,7 @@ mod tests {
 
     /// Where bash and zsh count `${…}` or quotes differently, a backtick command is read both ways (found by security):
     /// a `}` in single quotes, a quote inside the braces, a continuation making `${`.
+    #[cfg(unix)]
     #[test]
     fn a_backtick_in_a_string_is_read_both_ways_whatever_the_braces_look_like() {
         let git = format!("git -C {USER} reset --hard");
