@@ -422,19 +422,29 @@ pub async fn transcribe(state: &AppState, session: String, audio: axum::body::By
     if !ready {
         return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, format!("Voice isn't ready on this machine. {text}")));
     }
-    // One transcription at a time: each holds a model state and several threads.
-    static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    let _turn = ONE.acquire().await.map_err(anyhow::Error::from)?;
-    let text = tokio::task::spawn_blocking(move || -> Result<String, ApiError> {
+    static ONE: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(1)));
+    let text = exclusive(ONE.clone(), move || -> Result<String, ApiError> {
         let engine = engine_for(&dir, m).map_err(|e| {
             with_voice(&dir, |v| v.failed = Some((m.id, e.clone())));
             ApiError(StatusCode::SERVICE_UNAVAILABLE, format!("Couldn't load the voice model: {e}"))
         })?;
         run(&session, engine.as_ref(), &audio, last)
     })
-    .await
-    .map_err(anyhow::Error::from)??;
+    .await??;
     Ok(Json(json!({ "text": text, "final": last })))
+}
+
+/// Runs `work` on a blocking thread, one at a time (each transcription holds a model state and several threads). The
+/// permit moves into the thread: a client that disconnects drops this future, but the run goes on and keeps its turn.
+#[cfg(any(not(target_os = "macos"), test))]
+async fn exclusive<T: Send + 'static>(one: Arc<tokio::sync::Semaphore>, work: impl FnOnce() -> T + Send + 'static) -> Result<T, ApiError> {
+    let permit = one.acquire_owned().await.map_err(anyhow::Error::from)?;
+    Ok(tokio::task::spawn_blocking(move || {
+        let _turn = permit;
+        work()
+    })
+    .await
+    .map_err(anyhow::Error::from)?)
 }
 
 /// One chunk of `session` through `engine`; the final one ends the session.
@@ -664,6 +674,24 @@ mod tests {
         std::fs::write(dir.join(m.file), b"x").unwrap();
         assert_eq!(status(&dir)["state"], "ready");
         assert!(summary(&status(&dir)).0);
+    }
+
+    #[tokio::test]
+    async fn a_run_keeps_its_turn_when_the_client_disconnects() {
+        let one = Arc::new(tokio::sync::Semaphore::new(1));
+        let (started, wait_started) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let call = tokio::spawn(exclusive(one.clone(), move || {
+            started.send(()).unwrap();
+            released.recv().unwrap();
+        }));
+        tokio::task::spawn_blocking(move || wait_started.recv().unwrap()).await.unwrap();
+        // The client goes away: the request's future is dropped, the run is still going.
+        call.abort();
+        let _ = call.await;
+        assert_eq!(one.available_permits(), 0, "the next run must wait for this one");
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), one.acquire()).await.expect("the turn is freed when the run ends").unwrap();
     }
 
     #[test]
