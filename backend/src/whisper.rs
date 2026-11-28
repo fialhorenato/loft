@@ -97,9 +97,12 @@ fn with_voice<T>(dir: &Path, f: impl FnOnce(&mut Voice) -> T) -> T {
     f(VOICE.lock().unwrap().entry(dir.to_path_buf()).or_default())
 }
 
+/// A download that receives nothing for this long has stalled.
+const STALLED: Duration = Duration::from_secs(60);
+
 /// Downloads `url` to `dir/file`, through `file.part`: it resumes a part that is there, checks the SHA-256 and only
 /// then renames it. A wrong checksum deletes the part. `done` counts the bytes of the file so far.
-async fn fetch(url: &str, dir: &Path, file: &str, sha256: &str, done: &AtomicU64, cancel: &AtomicBool) -> Result<(), String> {
+async fn fetch(url: &str, dir: &Path, file: &str, sha256: &str, max_bytes: u64, done: &AtomicU64, cancel: &AtomicBool) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let part = dir.join(format!("{file}.part"));
     let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
@@ -122,12 +125,17 @@ async fn fetch(url: &str, dir: &Path, file: &str, sha256: &str, done: &AtomicU64
     .map_err(|e| e.to_string())?;
     done.store(if resumed || resp.status() == StatusCode::RANGE_NOT_SATISFIABLE { have } else { 0 }, Ordering::Relaxed);
     if resp.status() != StatusCode::RANGE_NOT_SATISFIABLE {
-        while let Some(chunk) = resp.chunk().await.map_err(|e| format!("the download was interrupted: {e}"))? {
+        // A stalled connection fails after a minute instead of holding the download slot for good.
+        while let Some(chunk) = tokio::time::timeout(STALLED, resp.chunk()).await.map_err(|_| "the download stalled".to_string())?.map_err(|e| format!("the download was interrupted: {e}"))? {
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
             }
             out.write_all(&chunk).map_err(|e| e.to_string())?;
-            done.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            if done.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64 > max_bytes {
+                drop(out);
+                let _ = std::fs::remove_file(&part);
+                return Err("the server sent more than the model's size, so it was thrown away".into());
+            }
         }
     }
     out.flush().map_err(|e| e.to_string())?;
@@ -167,7 +175,7 @@ fn start(dir: PathBuf, m: &'static Model, base: String) -> Result<(), ApiError> 
         return Err(ApiError(StatusCode::CONFLICT, "A voice model is already downloading.".into()));
     }
     tokio::spawn(async move {
-        let r = fetch(&format!("{base}/{}", m.file), &dir, m.file, m.sha256, &done, &cancel).await;
+        let r = fetch(&format!("{base}/{}", m.file), &dir, m.file, m.sha256, m.bytes, &done, &cancel).await;
         with_voice(&dir, |v| {
             v.download = None;
             // A cancel leaves the part to resume, and no failure to show.
@@ -228,10 +236,17 @@ pub trait Engine: Send + Sync {
 }
 
 /// One voice session: the text of its finished segments, and the audio after them.
+/// Ten minutes of 16 kHz audio, as on a Mac (voice.rs): a session stops there.
+const MAX_SAMPLES: usize = 10 * 60 * 16_000;
+/// Whisper hears 30 seconds at a time: an open segment is closed once the audio after the last finished one passes it.
+const WINDOW: usize = 30 * 16_000;
+
 #[derive(Default)]
 pub struct Session {
     done: String,
     audio: Vec<f32>,
+    /// All the audio the session has had, finished or not.
+    total: usize,
     touched: Option<Instant>,
 }
 
@@ -248,16 +263,22 @@ impl Session {
     /// is transcribed. The last segment stays open (the next audio may continue it) until `last`.
     pub fn push(&mut self, engine: &dyn Engine, pcm: &[u8], last: bool) -> Result<String, String> {
         self.touched = Some(Instant::now());
+        self.total += pcm.len() / 2;
         self.audio.extend(pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0));
         if self.audio.is_empty() {
             return Ok(self.done.clone());
         }
         let segs = engine.transcribe(&self.audio)?;
-        let keep = if last { segs.len() } else { segs.len().saturating_sub(1) };
+        // The last segment stays open for the next chunk, unless this is the end or it has had a whole window: then
+        // everything is finished and the audio is dropped, so silence or one long run of speech can't pile up.
+        let close = last || self.audio.len() > WINDOW;
+        let keep = if close { segs.len() } else { segs.len().saturating_sub(1) };
         for s in &segs[..keep] {
             self.done = join(&self.done, s.text.trim());
         }
-        if keep > 0 {
+        if close {
+            self.audio.clear();
+        } else if keep > 0 {
             self.audio.drain(..segs[keep - 1].end.min(self.audio.len()));
         }
         let open: Vec<&str> = segs[keep..].iter().map(|s| s.text.trim()).collect();
@@ -348,6 +369,9 @@ pub async fn transcribe(state: &AppState, session: String, audio: axum::body::By
     if !ready {
         return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, format!("Voice isn't ready on this machine. {text}")));
     }
+    // One transcription at a time: each holds a model state and several threads.
+    static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _turn = ONE.acquire().await.map_err(anyhow::Error::from)?;
     let text = tokio::task::spawn_blocking(move || -> Result<String, ApiError> {
         let engine = engine_for(&dir, m).map_err(|e| {
             with_voice(&dir, |v| v.failed = Some((m.id, e.clone())));
@@ -365,6 +389,10 @@ pub fn run(session: &str, engine: &dyn Engine, audio: &[u8], last: bool) -> Resu
     let mut all = SESSIONS.lock().unwrap();
     all.retain(|_, s| s.touched.is_some_and(|t| t.elapsed() < ABANDONED));
     let mut s = all.remove(session).unwrap_or_default();
+    // The session is dropped when it passes ten minutes, as on a Mac.
+    if s.total + audio.len() / 2 > MAX_SAMPLES {
+        return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "Voice sessions stop at ten minutes.".into()));
+    }
     // Transcribing takes a while: not under the lock that every session shares.
     drop(all);
     let text = s.push(engine, audio, last).map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("Transcribing failed: {e}")))?;
@@ -474,7 +502,7 @@ mod tests {
         let (url, _) = server(data.clone()).await;
         let dir = tmp("whisper-dl");
         let done = AtomicU64::new(0);
-        fetch(&url, &dir, "m.bin", &sha(&data), &done, &AtomicBool::new(false)).await.unwrap();
+        fetch(&url, &dir, "m.bin", &sha(&data), u64::MAX, &done, &AtomicBool::new(false)).await.unwrap();
         assert_eq!(std::fs::read(dir.join("m.bin")).unwrap(), data);
         assert_eq!(done.load(Ordering::Relaxed), data.len() as u64);
         assert!(!dir.join("m.bin.part").exists());
@@ -485,7 +513,7 @@ mod tests {
         let data = vec![7u8; 5000];
         let (url, _) = server(data).await;
         let dir = tmp("whisper-bad");
-        let err = fetch(&url, &dir, "m.bin", &sha(b"something else"), &AtomicU64::new(0), &AtomicBool::new(false)).await.unwrap_err();
+        let err = fetch(&url, &dir, "m.bin", &sha(b"something else"), u64::MAX, &AtomicU64::new(0), &AtomicBool::new(false)).await.unwrap_err();
         assert!(err.contains("checksum"), "{err}");
         assert!(!dir.join("m.bin").exists() && !dir.join("m.bin.part").exists());
     }
@@ -498,7 +526,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("m.bin.part"), &data[..40_000]).unwrap();
         let done = AtomicU64::new(0);
-        fetch(&url, &dir, "m.bin", &sha(&data), &done, &AtomicBool::new(false)).await.unwrap();
+        fetch(&url, &dir, "m.bin", &sha(&data), u64::MAX, &done, &AtomicBool::new(false)).await.unwrap();
         assert_eq!(seen.lock().unwrap().as_slice(), ["bytes=40000-"], "asked only for the rest");
         assert_eq!(std::fs::read(dir.join("m.bin")).unwrap(), data);
         assert_eq!(done.load(Ordering::Relaxed), data.len() as u64);
@@ -517,7 +545,7 @@ mod tests {
         let data = vec![1u8; 10_000];
         let (url, _) = server(data.clone()).await;
         let dir = tmp("whisper-cancel");
-        let err = fetch(&url, &dir, "m.bin", &sha(&data), &AtomicU64::new(0), &AtomicBool::new(true)).await.unwrap_err();
+        let err = fetch(&url, &dir, "m.bin", &sha(&data), u64::MAX, &AtomicU64::new(0), &AtomicBool::new(true)).await.unwrap_err();
         assert_eq!(err, "cancelled");
         assert!(!dir.join("m.bin").exists());
     }
@@ -582,6 +610,41 @@ mod tests {
         // No chunk re-heard the finished segments: the audio given stays small instead of growing to 12000.
         let heard = eng.0.lock().unwrap().clone();
         assert!(heard.iter().all(|n| *n <= 6000), "{heard:?}");
+    }
+
+    /// An engine that hears nothing, and counts the audio it was given.
+    struct Deaf(Mutex<Vec<usize>>);
+    impl Engine for Deaf {
+        fn transcribe(&self, pcm: &[f32]) -> Result<Vec<Segment>, String> {
+            self.0.lock().unwrap().push(pcm.len());
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn a_silent_session_stays_small_and_stops_at_ten_minutes() {
+        let eng = Deaf(Mutex::new(vec![]));
+        let second = vec![0u8; 32_000];
+        let mut s = Session::default();
+        for _ in 0..120 {
+            assert_eq!(s.push(&eng, &second, false).unwrap(), "");
+        }
+        assert!(s.audio.len() <= WINDOW + 16_000, "{}", s.audio.len());
+        assert!(eng.0.lock().unwrap().iter().all(|n| *n <= WINDOW + 16_000), "no chunk hears more than a window and a second");
+        // Past ten minutes the session is refused and gone.
+        let err = run("s-big", &eng, &vec![0u8; 2 * MAX_SAMPLES + 2], false).unwrap_err();
+        assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!SESSIONS.lock().unwrap().contains_key("s-big"));
+    }
+
+    #[tokio::test]
+    async fn a_download_bigger_than_the_model_is_thrown_away() {
+        let data = vec![3u8; 10_000];
+        let (url, _) = server(data.clone()).await;
+        let dir = tmp("whisper-big");
+        let err = fetch(&url, &dir, "m.bin", &sha(&data), 9_000, &AtomicU64::new(0), &AtomicBool::new(false)).await.unwrap_err();
+        assert!(err.contains("more than"), "{err}");
+        assert!(!dir.join("m.bin").exists() && !dir.join("m.bin.part").exists());
     }
 
     #[test]
