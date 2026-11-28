@@ -37,3 +37,8 @@ export function timeLeft(remaining: number, bytesPerSecond: number): string {
 export function isSlow(remaining: number, bytesPerSecond: number): boolean {
   return bytesPerSecond > 0 && remaining / bytesPerSecond > 15 * 60;
 }
+
+/** A reason from the server starts a sentence: "couldn't reach…" reads as "Couldn't reach…". */
+export function sentence(s: string | undefined): string {
+  return s ? s[0].toUpperCase() + s.slice(1) : "";
+}

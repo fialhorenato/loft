@@ -176,20 +176,24 @@ fn start(dir: PathBuf, m: &'static Model, base: String) -> Result<(), ApiError> 
     }
     tokio::spawn(async move {
         let r = fetch(&format!("{base}/{}", m.file), &dir, m.file, m.sha256, m.bytes, &done, &cancel).await;
-        with_voice(&dir, |v| {
-            v.download = None;
-            if r.is_ok() {
-                let _ = save_choice(&dir, m);
-            }
-            // A cancel leaves the part to resume, and no failure to show.
-            if let Err(e) = r
-                && e != "cancelled"
-            {
-                v.failed = Some((m.id, e));
-            }
-        });
+        settle(&dir, m, r);
     });
     Ok(())
+}
+
+/// A download ended: an installed model is chosen; a failure is shown; a cancel leaves the part to resume, and
+/// nothing to show.
+fn settle(dir: &Path, m: &'static Model, r: Result<(), String>) {
+    with_voice(dir, |v| {
+        v.download = None;
+        match r {
+            Ok(()) => {
+                let _ = save_choice(dir, m);
+            }
+            Err(e) if e != "cancelled" => v.failed = Some((m.id, e)),
+            Err(_) => {}
+        }
+    });
 }
 
 // ---- status ---------------------------------------------------------------------------------------------------
@@ -197,16 +201,29 @@ fn start(dir: PathBuf, m: &'static Model, base: String) -> Result<(), ApiError> 
 /// `{ state: "not_installed" | "downloading" | "ready" | "failed", model, progress?, reason?, models }`.
 pub fn status(dir: &Path) -> Value {
     let m = chosen(dir);
+    let here = installed(dir, m);
     let (state, extra) = with_voice(dir, |v| {
-        if let Some(d) = &v.download {
-            let m = find(d.model).unwrap_or(m);
+        let downloading = v.download.as_ref().map(|d| {
+            let dm = find(d.model).unwrap_or(m);
             let done = d.done.load(Ordering::Relaxed);
-            return ("downloading", json!({ "model": m.id, "progress": (done as f64 / m.bytes as f64).min(1.0), "downloaded_bytes": done }));
+            (dm, done, json!({ "model": dm.id, "progress": (done as f64 / dm.bytes as f64).min(1.0), "downloaded_bytes": done }))
+        });
+        // The chosen model works: another one downloading or failing is only `switching`, and Talk goes on.
+        if here && v.failed.as_ref().is_none_or(|(id, _)| *id != m.id) {
+            let switching = match (&downloading, &v.failed) {
+                (Some((_, _, d)), _) => d.clone(),
+                (None, Some((id, reason))) => json!({ "model": id, "reason": reason }),
+                _ => Value::Null,
+            };
+            return ("ready", json!({ "model": m.id, "switching": switching }));
+        }
+        if let Some((_, _, d)) = downloading {
+            return ("downloading", d);
         }
         if let Some((id, reason)) = &v.failed {
             return ("failed", json!({ "model": id, "reason": reason }));
         }
-        if installed(dir, m) { ("ready", json!({ "model": m.id })) } else { ("not_installed", json!({ "model": m.id })) }
+        if here { ("ready", json!({ "model": m.id })) } else { ("not_installed", json!({ "model": m.id })) }
     });
     let models: Vec<Value> = MODELS.iter().map(|m| json!({ "id": m.id, "bytes": m.bytes, "recommended": m.recommended, "installed": installed(dir, m) })).collect();
     let mut v = json!({ "state": state, "models": models });
@@ -253,6 +270,21 @@ pub struct Session {
     touched: Option<Instant>,
 }
 
+/// A segment's words without Whisper's marks for what isn't speech (`[BLANK_AUDIO]`, `[MUSIC]`): nobody says brackets.
+fn speech(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_mark = false;
+    for c in text.chars() {
+        match c {
+            '[' => in_mark = true,
+            ']' if in_mark => in_mark = false,
+            _ if !in_mark => out.push(c),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn join(a: &str, b: &str) -> String {
     match (a.is_empty(), b.is_empty()) {
         (true, _) => b.to_string(),
@@ -277,15 +309,15 @@ impl Session {
         let close = last || self.audio.len() > WINDOW;
         let keep = if close { segs.len() } else { segs.len().saturating_sub(1) };
         for s in &segs[..keep] {
-            self.done = join(&self.done, s.text.trim());
+            self.done = join(&self.done, &speech(&s.text));
         }
         if close {
             self.audio.clear();
         } else if keep > 0 {
             self.audio.drain(..segs[keep - 1].end.min(self.audio.len()));
         }
-        let open: Vec<&str> = segs[keep..].iter().map(|s| s.text.trim()).collect();
-        Ok(join(&self.done, &open.join(" ")))
+        let open: Vec<String> = segs[keep..].iter().map(|s| speech(&s.text)).collect();
+        Ok(join(&self.done, &open.join(" ").trim()))
     }
 }
 
@@ -443,24 +475,31 @@ pub async fn download(State(state): State<AppState>, p: Option<Json<Pick>>) -> R
     Ok(Json(status(&dir)))
 }
 
-/// `DELETE /api/voice/model`: removes the chosen model's file and its part. Not while it downloads.
+/// `DELETE /api/voice/model`: removes every model and part. Not while it downloads.
 pub async fn remove(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     if cfg!(target_os = "macos") {
         return Err(mac());
     }
     let dir = dir(&state);
-    let m = chosen(&dir);
-    if with_voice(&dir, |v| v.download.is_some()) {
+    remove_models(&dir)?;
+    Ok(Json(status(&dir)))
+}
+
+/// Deletes every model and part in `dir`, so voice is as before its first setup. Not while one downloads.
+fn remove_models(dir: &Path) -> Result<(), ApiError> {
+    if with_voice(dir, |v| v.download.is_some()) {
         return Err(ApiError(StatusCode::CONFLICT, "A voice model is downloading: cancel it first.".into()));
     }
-    for f in [m.file.to_string(), format!("{}.part", m.file)] {
-        match std::fs::remove_file(dir.join(f)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(anyhow::Error::from(e).into()),
-            _ => {}
+    for m in &MODELS {
+        for f in [m.file.to_string(), format!("{}.part", m.file)] {
+            match std::fs::remove_file(dir.join(f)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(anyhow::Error::from(e).into()),
+                _ => {}
+            }
         }
     }
-    with_voice(&dir, |v| v.failed = None);
-    Ok(Json(status(&dir)))
+    with_voice(dir, |v| v.failed = None);
+    Ok(())
 }
 
 /// `POST /api/voice/model/cancel`: stops the download; what was downloaded stays, to resume.
@@ -607,6 +646,62 @@ mod tests {
         std::fs::write(dir.join(m.file), b"x").unwrap();
         assert_eq!(status(&dir)["state"], "ready");
         assert!(summary(&status(&dir)).0);
+    }
+
+    #[test]
+    fn marks_for_silence_and_music_are_not_speech() {
+        assert_eq!(speech(" [BLANK_AUDIO] "), "");
+        assert_eq!(speech("Hello [MUSIC] there"), "Hello there");
+        assert_eq!(speech("  plain "), "plain");
+    }
+
+    #[test]
+    fn a_model_that_works_stays_ready_while_another_downloads_or_fails() {
+        let dir = tmp("whisper-switch");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model"), "small").unwrap();
+        std::fs::write(dir.join(MODELS[1].file), b"x").unwrap();
+        let done = Arc::new(AtomicU64::new(MODELS[0].bytes / 2));
+        with_voice(&dir, |v| v.download = Some(Download { model: MODELS[0].id, done, cancel: Arc::default() }));
+        let s = status(&dir);
+        assert_eq!((s["state"].as_str(), s["model"].as_str()), (Some("ready"), Some("small")));
+        assert_eq!(s["switching"]["model"], "large-v3-turbo");
+        assert!((s["switching"]["progress"].as_f64().unwrap() - 0.5).abs() < 0.001);
+        assert!(summary(&s).0, "Talk keeps working");
+        settle(&dir, &MODELS[0], Err("disk full".into()));
+        let s = status(&dir);
+        assert_eq!((s["state"].as_str(), s["switching"]["reason"].as_str()), (Some("ready"), Some("disk full")));
+        // The failure of the working model itself still stops voice.
+        with_voice(&dir, |v| v.failed = Some(("small", "won't load".into())));
+        assert_eq!(status(&dir)["state"], "failed");
+    }
+
+    #[test]
+    fn a_model_is_chosen_once_it_is_installed_and_a_cancel_changes_nothing() {
+        let dir = tmp("whisper-settle");
+        std::fs::create_dir_all(&dir).unwrap();
+        settle(&dir, &MODELS[1], Err("cancelled".into()));
+        assert_eq!(chosen(&dir).id, "large-v3-turbo");
+        assert!(with_voice(&dir, |v| v.failed.is_none()));
+        settle(&dir, &MODELS[1], Ok(()));
+        assert_eq!(chosen(&dir).id, "small");
+    }
+
+    #[test]
+    fn remove_deletes_every_model_and_part_but_not_while_downloading() {
+        let dir = tmp("whisper-remove");
+        std::fs::create_dir_all(&dir).unwrap();
+        for m in &MODELS {
+            std::fs::write(dir.join(m.file), b"x").unwrap();
+        }
+        std::fs::write(dir.join(format!("{}.part", MODELS[0].file)), b"x").unwrap();
+        with_voice(&dir, |v| v.download = Some(Download { model: MODELS[0].id, done: Arc::default(), cancel: Arc::default() }));
+        assert_eq!(remove_models(&dir).unwrap_err().0, StatusCode::CONFLICT);
+        with_voice(&dir, |v| v.download = None);
+        remove_models(&dir).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(status(&dir)["state"], "not_installed");
     }
 
     /// An engine that hears one word per 1000 samples (a segment of 3 words ends 3000 samples in, for each 3),

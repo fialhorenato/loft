@@ -678,6 +678,8 @@ export type Whisper = {
   progress?: number;
   downloaded_bytes?: number;
   reason?: string;
+  /** `ready`, and another model downloading (`progress`) or failed (`reason`): the ready one still transcribes. */
+  switching?: { model: WhisperModelId; progress?: number; downloaded_bytes?: number; reason?: string } | null;
   models: { id: WhisperModelId; bytes: number; recommended: boolean; installed: boolean }[];
 };
 

@@ -7,7 +7,7 @@ import { CheckButton, SettingsCard } from "../components/SettingsCard";
 import { ActionButton, DANGER } from "../components/ActionButton";
 import { ConfirmDialog } from "../components/Dialog";
 import { fmtBytes } from "../lib/format";
-import { MODEL_NAME, modelSize, openVoiceSetup, VOICE_CHANGED } from "../lib/voiceSetup";
+import { MODEL_NAME, modelSize, openVoiceSetup, sentence, VOICE_CHANGED } from "../lib/voiceSetup";
 
 /** Settings → Voice on this Mac: whether Talk in the browser can be transcribed here, and where its cleanup runs. */
 export function VoiceOnThisMac() {
@@ -56,6 +56,9 @@ function OnThisMachine({ w, run, busy }: { w: Whisper; run: () => void; busy: bo
   const act = useAction();
   const [removing, setRemoving] = useState(false);
   const other = w.models.find((m) => m.id !== w.model)!;
+  // The model on screen is the one that works; another may download beside it (`switching`).
+  const sw = w.switching;
+  const dl = w.state === "downloading" ? { model: w.model, progress: w.progress, downloaded_bytes: w.downloaded_bytes } : sw && !sw.reason ? sw : null;
   const change = (f: () => Promise<unknown>) =>
     act.run(async () => {
       await f();
@@ -65,7 +68,7 @@ function OnThisMachine({ w, run, busy }: { w: Whisper; run: () => void; busy: bo
   const line = {
     ready: `${MODEL_NAME[w.model]} model (${modelSize(w, w.model)}) is installed.`,
     downloading: `Downloading the ${MODEL_NAME[w.model]} model…`,
-    failed: `The ${MODEL_NAME[w.model]} model failed: ${w.reason}`,
+    failed: `The ${MODEL_NAME[w.model]} model failed: ${sentence(w.reason)}`,
     not_installed: "Voice isn't set up yet.",
   }[w.state];
   return (
@@ -77,25 +80,27 @@ function OnThisMachine({ w, run, busy }: { w: Whisper; run: () => void; busy: bo
       error={act.error}
     >
       <p className={w.state === "ready" ? "text-[13px] text-good" : w.state === "failed" ? "text-[13px] text-bad" : "text-[13px] text-fg-2"}>{line}</p>
-      {w.state === "downloading" && (
+      {dl && (
         <div className="space-y-2">
-          <div role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round((w.progress ?? 0) * 100)} className="h-2 overflow-hidden rounded-full bg-white/[0.08]">
-            <div className="h-full rounded-full bg-accent transition-[width] duration-500" style={{ width: `${Math.round((w.progress ?? 0) * 100)}%` }} />
+          {w.state === "ready" && <p className="text-[13px] text-fg-2">Downloading the {MODEL_NAME[dl.model]} model. {MODEL_NAME[w.model]} keeps working until it is ready.</p>}
+          <div role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round((dl.progress ?? 0) * 100)} className="h-2 overflow-hidden rounded-full bg-white/[0.08]">
+            <div className="h-full rounded-full bg-accent transition-[width] duration-500" style={{ width: `${Math.round((dl.progress ?? 0) * 100)}%` }} />
           </div>
-          <p className="font-mono text-[11.5px] text-fg-3">{fmtBytes(w.downloaded_bytes ?? 0)} of {modelSize(w, w.model)}</p>
+          <p className="font-mono text-[11.5px] text-fg-3">{fmtBytes(dl.downloaded_bytes ?? 0)} of {modelSize(w, dl.model)}</p>
         </div>
       )}
+      {sw?.reason && <p role="alert" className="text-[13px] text-bad">The {MODEL_NAME[sw.model]} download failed: {sentence(sw.reason)}</p>}
       <div className="flex flex-wrap gap-2">
         {(w.state === "not_installed" || w.state === "failed") && <button className="btn-primary" onClick={() => openVoiceSetup()}>Set up voice</button>}
-        {w.state === "downloading" && <ActionButton variant="secondary" pending={act.busy} onClick={() => change(api.voiceCancel)}>Cancel</ActionButton>}
+        {dl && <ActionButton variant="secondary" pending={act.busy} onClick={() => change(api.voiceCancel)}>Cancel</ActionButton>}
         {w.state === "ready" && (
           <>
             <button className="btn" onClick={() => openVoiceSetup()}>Test the microphone</button>
             {/* The old model keeps working until the new one is there (the server chooses it once installed). */}
-            <ActionButton variant="secondary" pending={act.busy} onClick={() => change(() => (other.installed ? api.voiceChoose(other.id) : api.voiceDownload(other.id)))}>
-              Switch to {MODEL_NAME[other.id]} ({modelSize(w, other.id)})
-            </ActionButton>
-            <button className={DANGER} onClick={() => setRemoving(true)}>Remove voice model</button>
+            {!dl && <ActionButton variant="secondary" pending={act.busy} onClick={() => change(() => (other.installed ? api.voiceChoose(other.id) : api.voiceDownload(other.id)))}>
+              {sw?.reason ? "Try again: " : ""}Switch to {MODEL_NAME[other.id]} ({modelSize(w, other.id)})
+            </ActionButton>}
+            <button className={DANGER} disabled={!!dl} onClick={() => setRemoving(true)}>Remove voice model</button>
           </>
         )}
       </div>
