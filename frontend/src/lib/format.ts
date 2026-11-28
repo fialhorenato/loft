@@ -40,7 +40,7 @@ export function fmtDays(days: number[]): string {
 export function fmtQuiet(windows: QuietWindow[]): string {
   const days = windows.filter((w) => w.days.length > 0);
   if (!days.length) return "Never wakes on its own";
-  return "Works " + days.map((w) => `${fmtDays(w.days)} ${w.start === w.end ? "all day" : `${w.start}–${w.end}`}`).join("; ").replace("Every day", "every day");
+  return "Works " + days.map((w) => `${fmtDays(w.days).replace("Every day", "every day")} ${w.start === w.end ? "all day" : `${w.start}–${w.end}`}`).join("; ");
 }
 
 /** The interval, marked custom when working hours shape it. */
