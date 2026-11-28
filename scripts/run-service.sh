@@ -7,8 +7,9 @@ set -uo pipefail
 RESTART_CODE=75
 # Tells Loft to restart by exiting with that code, rather than replacing itself (exec), which leaves this loop.
 export LOFT_RESTART_BY_EXIT=1
-cd "$(dirname "$0")/.."
-# The task starts with Windows' own environment: this brings the PATH and port setup.sh ran with.
+# The task starts with Windows' own environment, whose PATH may hold only Git's cmd folder (no dirname, mkdir or date):
+# nothing here runs a program before .loft/service.env brings the PATH and port setup.sh ran with.
+cd "${0%/*}/.."
 . .loft/service.env
 # setup.sh stops this process, and everything it started, to reinstall the task or restore a backup.
 echo $$ > .loft/service.pid

@@ -137,16 +137,17 @@ task_stop() {
   return 0
 }
 task_start() { win schtasks /Run /TN "$TASK" >/dev/null 2>&1; }
-# Writes the task's environment (.loft/service.env: this shell's PATH, the port, the log) and (re)creates the task:
-# at this user's logon, run-service.sh in Git Bash's mintty with its window hidden, as this user, with no time limit,
-# also on battery. run-service.sh starts loft again after an update or a crash; Windows retries if it can't start.
+# Writes the task's environment (.loft/service.env: this shell's PATH, the port, the log; left as it was if schtasks
+# fails) and (re)creates the task: at this user's logon, run-service.sh in Git Bash's mintty with its window hidden, as
+# this user, with no time limit, also on battery. run-service.sh starts loft again after an update or a crash; Windows
+# retries if it can't start.
 task_install() {
   local me=${USERDOMAIN:+$USERDOMAIN\\}$USERNAME xml=.loft/service.xml
   mkdir -p .loft "$(dirname "$SERVICE_LOG")"
   # Owner-only, the folder first so the file never has other users' ACEs: it holds this shell's PATH.
   owner_only .loft >/dev/null || warn "couldn't make .loft owner-only; loft does when it starts"
-  { printf 'export PATH=%q\n' "$PATH"; printf 'export LOFT_PORT=%q\n' "$PORT"; printf 'export LOFT_SERVICE_LOG=%q\n' "$SERVICE_LOG"; } > .loft/service.env
-  owner_only .loft/service.env >/dev/null || warn "couldn't make .loft/service.env owner-only"
+  { printf 'export PATH=%q\n' "$PATH"; printf 'export LOFT_PORT=%q\n' "$PORT"; printf 'export LOFT_SERVICE_LOG=%q\n' "$SERVICE_LOG"; } > .loft/service.env.new
+  owner_only .loft/service.env.new >/dev/null || warn "couldn't make .loft/service.env owner-only"
   me=$(printf '%s' "$me" | xml_escape)
   { printf '\xff\xfe'; iconv -f UTF-8 -t UTF-16LE <<EOF; } > "$xml"
 <?xml version="1.0" encoding="UTF-16"?>
@@ -184,7 +185,8 @@ EOF
   task_stop
   win schtasks /Create /F /TN "$TASK" /XML "$(cygpath -w "$ROOT/$xml")" >"$LOG" 2>&1; local rc=$?
   rm -f "$xml"
-  [ $rc = 0 ] || { [ $was = 1 ] && task_start; return 1; }
+  [ $rc = 0 ] || { rm -f .loft/service.env.new; [ $was = 1 ] && task_start; return 1; }
+  mv -f .loft/service.env.new .loft/service.env
   task_start
 }
 

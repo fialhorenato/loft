@@ -3,16 +3,18 @@
 # setup answered through stdin must save a projects folder Loft can open, build, and start.sh must serve Loft. On
 # Windows, setup must read back a C:\\… folder, and on a machine with nothing installed give a winget command for each
 # requirement and check long paths; saying no leaves no logon task, and accepting it must create one task whose Loft
-# comes back after a restart and a crash; a second checkout that takes the task over must stop the first one's Loft and
-# serve its own. start.sh's Loft must come back after a restart too.
-# `scripts/test-setup.sh` from a checkout that was never set up (no .loft/settings.json). Uses $LOFT_PORT (7420).
+# serves with Windows' own PATH cut down to what Git for Windows adds (its cmd folder) and comes back after a restart
+# and a crash; when schtasks can't create the task, the task's environment stays as it was; a second checkout that
+# takes the task over must stop the first one's Loft and serve its own. start.sh's Loft must come back after a restart.
+# `scripts/test-setup.sh` from a checkout that was never set up (no .loft/settings.json). Uses $LOFT_PORT (7420). On
+# Windows it changes the machine's PATH in the registry while the task runs, so it needs an administrator (the CI's).
 set -uo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 PORT=${LOFT_PORT:-7420}
 [ -e .loft/settings.json ] && { echo "This checkout is already set up (.loft/settings.json); run the test on a fresh one." >&2; exit 2; }
 case "$(uname -s)" in MINGW*|MSYS*) WINDOWS=1 ;; *) WINDOWS=0 ;; esac
-T=$(mktemp -d); START_PID=""; B=""
+T=$(mktemp -d); START_PID=""; B=""; WIN_PATH=""
 # Stops the Loft start.sh started: the process listening on $PORT. Loft then exits with a plain code and start.sh ends.
 stop_loft() {
   [ -n "$START_PID" ] || return 0
@@ -38,7 +40,26 @@ remove_task() {
   MSYS_NO_PATHCONV=1 schtasks /Delete /TN Loft /F >/dev/null 2>&1
 }
 remove_checkout() { [ -n "$B" ] && git worktree remove --force "$B" >/dev/null 2>&1; B=""; }
-trap 'stop_loft; remove_task; remove_checkout; rm -rf "$T"' EXIT
+# Windows' own PATH (the machine's and this user's, in the registry) is what the logon task starts with, not this
+# shell's. `win_path cut <path>` saves both and leaves only <path>, as the machine's; `win_path restore` puts them back.
+win_path() {
+  [ "$1" = cut ] || [ "$WIN_PATH" = cut ] || return 0
+  # The values go through the environment: -Command reads extra arguments as more of its script.
+  WP_OP=$1 WP_SAVED=$(cygpath -w "$T/win-path.json") WP_PATH=${2:-} powershell -NoProfile -NonInteractive -Command '
+    $ErrorActionPreference = "Stop"
+    $m = Get-Item "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; $u = Get-Item "HKCU:\Environment"
+    if ($env:WP_OP -eq "cut") {
+      @{ m = $m.GetValue("Path", $null, "DoNotExpandEnvironmentNames"); u = $u.GetValue("Path", $null, "DoNotExpandEnvironmentNames") } | ConvertTo-Json | Set-Content $env:WP_SAVED
+      Set-ItemProperty $m.PSPath Path $env:WP_PATH -Type ExpandString
+      Remove-ItemProperty $u.PSPath Path -ErrorAction SilentlyContinue
+    } else {
+      $o = Get-Content $env:WP_SAVED -Raw | ConvertFrom-Json
+      Set-ItemProperty $m.PSPath Path $o.m -Type ExpandString
+      if ($o.u) { Set-ItemProperty $u.PSPath Path $o.u -Type ExpandString } else { Remove-ItemProperty $u.PSPath Path -ErrorAction SilentlyContinue }
+    }' || return 1
+  if [ "$1" = cut ]; then WIN_PATH=cut; else WIN_PATH=""; fi
+}
+trap 'stop_loft; remove_task; remove_checkout; win_path restore; rm -rf "$T"' EXIT
 fails=0
 check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected [$3], got [$2]"; fails=1; fi; }
 # Windows: the ACEs icacls lists for $1, one `user:(rights)` per line, so an owner-only one is just `$USERNAME:(F)`.
@@ -133,6 +154,9 @@ if [ "$WINDOWS" = 1 ] && [ "$rc" = 0 ]; then
   answers() { curl -s -m 2 -o /dev/null "http://127.0.0.1:$PORT/api/info"; }
   # Waits up to $1 seconds for Loft to answer (1) or not (0), as $2 says.
   wait_for() { for _ in $(seq 1 "$1"); do if answers; then [ "$2" = 1 ] && return 0; else [ "$2" = 0 ] && return 0; fi; sleep 1; done; return 1; }
+  # A standard Git for Windows install adds only its cmd folder (git, but no bash, dirname or mkdir) to Windows' PATH.
+  win_path cut '%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem;%SystemRoot%\System32\WindowsPowerShell\v1.0\;'"$(cygpath -w /cmd)"
+  check "Windows' PATH is cut down to Windows and Git's cmd folder" "$WIN_PATH" cut
   # Enter for no backup, then yes to the task.
   printf '\ny\n' | bash setup.sh > "$T/task.log" 2>&1
   check "setup.sh with the logon task succeeds" "$?" 0
@@ -143,6 +167,11 @@ if [ "$WINDOWS" = 1 ] && [ "$rc" = 0 ]; then
   [ "$hidden" = 1 ] || echo "$xml" | grep -A3 '<Exec>' | sed 's/^/    | /'
   check "at logon" "$(echo "$xml" | grep -c '<LogonTrigger>')" 1
   check "its Loft serves on port $PORT" "$(grep -c 'loft is running' "$T/task.log")" 1
+  # The task really started with that PATH: the mintty it runs (run-service.sh's parent) has only Windows' folders
+  # (/c/…) and Git's /cmd, none of Git's /usr/bin or /mingw64/bin.
+  pp=$(cat "/proc/$(cat .loft/service.pid 2>/dev/null)/ppid" 2>/dev/null)
+  extra=$(tr '\0' '\n' < "/proc/$pp/environ" 2>/dev/null | sed -n 's/^PATH=//p' | tr ':' '\n' | grep -v '^/[A-Za-z]/' | grep -vx '/cmd' | tr '\n' ' ')
+  check "the task started with that PATH" "$([ -n "$pp" ] && [ -r "/proc/$pp/environ" ] && echo "${extra:-Windows and /cmd}")" "Windows and /cmd"
   check "the task's environment is owner-only" "$(aces .loft/service.env)" "$USERNAME:(F)"
   # Loft made its database in its owner-only .loft (an existing one is tightened when it starts).
   for f in loft.db loft.db-wal loft.db-shm; do
@@ -152,6 +181,19 @@ if [ "$WINDOWS" = 1 ] && [ "$rc" = 0 ]; then
   printf '\n\n' | bash setup.sh > "$T/task2.log" 2>&1
   check "a second run reinstalls it (the default)" "$(grep -c '✓ installed (task "Loft"' "$T/task2.log")" 1
   check "still one task" "$(MSYS_NO_PATHCONV=1 schtasks /Query /FO CSV /NH 2>/dev/null | tr -d '\r' | grep -c '^"\\Loft"')" 1
+  # When schtasks can't create the task (a stand-in refuses /Create), the task's environment stays as it was, though
+  # this run has another PATH, and the task's Loft comes back.
+  cp .loft/service.env "$T/service.env"
+  mkdir -p "$T/nosched"
+  printf '#!/bin/sh\n[ "$1" = /Create ] && { echo "ERROR: refused by the test"; exit 1; }\nexec %q "$@"\n' \
+    "$(cygpath -u "${SYSTEMROOT:-C:\\Windows}")/System32/schtasks.exe" > "$T/nosched/schtasks"
+  chmod +x "$T/nosched/schtasks"
+  printf '\n\n' | PATH="$T/nosched:$PATH" bash setup.sh > "$T/task3.log" 2>&1
+  check "when schtasks can't create the task, setup says so" "$(grep -c "schtasks couldn't create the task" "$T/task3.log")" 1
+  check "and leaves the task's environment as it was" "$(cmp -s .loft/service.env "$T/service.env" && echo same || echo changed)" same
+  check "with nothing left over" "$([ -e .loft/service.env.new ] && echo left || echo none)" none
+  check "and the task's Loft comes back" "$(wait_for 60 1 && echo 1 || echo 0)" 1
+  [ "$(grep -c "schtasks couldn't create the task" "$T/task3.log")" = 1 ] || sed 's/^/    | /' "$T/task3.log" | tail -n 20
   if answers; then
     log=$LOCALAPPDATA/Loft/loft.log
     # A restart from the web app exits with the restart code: the task starts Loft again right away.
@@ -189,6 +231,7 @@ if [ "$WINDOWS" = 1 ] && [ "$rc" = 0 ]; then
   fi
   remove_task
   remove_checkout
+  win_path restore
   wait_for 20 0
 fi
 
