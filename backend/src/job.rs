@@ -483,6 +483,20 @@ pub(crate) mod tests {
         pids(storage, agent_id)
     }
 
+    /// Waits until the job's processes stop changing (the same in two looks 200 ms apart): its tree may still be
+    /// starting once [`wait_for`] has seen enough of them (cmd's console host, the second ping).
+    fn settle(storage: &Path, agent_id: &str) {
+        let mut last = pids(storage, agent_id);
+        for _ in 0..25 {
+            std::thread::sleep(Duration::from_millis(200));
+            let now = pids(storage, agent_id);
+            if now == last {
+                return;
+            }
+            last = now;
+        }
+    }
+
     #[tokio::test]
     async fn the_tree_a_run_starts_is_in_the_agents_job_and_stopping_ends_it() {
         let storage = crate::testdir::for_this_test("job-tree");
@@ -548,6 +562,7 @@ pub(crate) mod tests {
         let storage = crate::testdir::for_this_test("job-remember");
         let _child = spawn_tree(&storage, "a1").await;
         wait_for(&storage, "a1", 3);
+        settle(&storage, "a1");
         remember(&storage, "a1");
         let path = marker(&storage, "a1");
         let (text, at) = (std::fs::read_to_string(&path).unwrap(), std::fs::metadata(&path).unwrap().modified().unwrap());
