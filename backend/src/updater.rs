@@ -4,9 +4,10 @@
 //! On Windows, Loft restarts by exiting with `RESTART_CODE` (it can't replace a running process with `exec`): whatever
 //! runs it starts it again, the logon task's scripts/run-service.sh or start.sh's scripts/run-backend.sh, both running
 //! the build on disk without building it again (an update builds before it restarts). Both export
-//! `LOFT_RESTART_BY_EXIT=1`, and under them Loft exits that way on every system. Elsewhere it `exec`s the build on
+//! `LOFT_RESTART_BY_EXIT=1`, and under them Loft exits that way on every system (but a Mac's signed copy, which
+//! starts without the variable: see signing.rs and ADR 0005). Elsewhere it `exec`s the build on
 //! disk, as before: an older start.sh ran `exec cargo run`, with no loop to start Loft again, and launchd's service
-//! keeps its process.
+//! keeps its process. If that `exec` fails, Loft stays up on the running build, says why, and tries again later.
 //!
 //! Windows can't write over a running binary either, but it can rename one: before building, an update sets the
 //! running build aside as `loft.old.exe` (always that name, replaced by the next update), so cargo can write the new
@@ -23,6 +24,8 @@ use crate::state::{AppState, Event};
 
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 const IDLE_POLL: Duration = Duration::from_secs(5);
+const RESTART_BACKOFF: Duration = Duration::from_secs(30);
+const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(600);
 /// The exit code asking whatever runs Loft to start it again. Keep in step with scripts/run-backend.sh.
 pub const RESTART_CODE: i32 = 75;
 /// How soon turning auto-update on in Settings takes effect.
@@ -67,9 +70,14 @@ pub fn newer_build_on_disk(started: SystemTime) -> bool {
 }
 
 /// True while an update is queued, being installed or about to be restarted into; the scheduler holds
-/// autonomous wake-ups then.
+/// autonomous wake-ups then. Not after a failed exec: that would hold them for as long as the retries fail.
 pub fn pending(state: &AppState) -> bool {
-    matches!(state.update.lock().unwrap().phase, Phase::Waiting | Phase::Updating | Phase::Restart)
+    let s = state.update.lock().unwrap();
+    match s.phase {
+        Phase::Waiting | Phase::Updating => true,
+        Phase::Restart => !s.why.as_deref().is_some_and(|w| w.starts_with("restart failed")),
+        _ => false,
+    }
 }
 
 fn set(state: &AppState, f: impl FnOnce(&mut UpdateStatus)) {
@@ -380,6 +388,9 @@ pub async fn updater(state: AppState, root: PathBuf) {
     let built = if BUILT_FROM.is_empty() { run(&root, "git", &["rev-parse", "HEAD"]).await.map_err(|e| e.to_string()) } else { Ok(BUILT_FROM.to_string()) };
     // A commit whose build failed, and why; skipped until upstream moves on.
     let mut failed: Option<(String, String)> = None;
+    // After a failed exec: when to try again, and how long to wait after the next failure.
+    let mut retry_at: Option<std::time::Instant> = None;
+    let mut backoff = RESTART_BACKOFF;
     loop {
         if !state.settings.get().auto_update {
             set(&state, |s| *s = UpdateStatus::default());
@@ -399,11 +410,13 @@ pub async fn updater(state: AppState, root: PathBuf) {
         };
         if newer_build_on_disk(started) {
             let n = running_agents(&state);
-            set(&state, |s| *s = restart_status(&head, n));
-            // Restart by itself once agents are idle, as an update does.
-            if n == 0 {
+            set(&state, |s| *s = restart_status(&head, n, s.why.take()));
+            // Restart by itself once agents are idle, as an update does; `restart` only returns when exec failed.
+            if should_restart(n, std::time::Instant::now(), retry_at) {
                 before_restart(&state).await;
-                restart();
+                restart(&state);
+                retry_at = Some(std::time::Instant::now() + backoff);
+                backoff = next_backoff(backoff);
             }
             tokio::time::sleep(IDLE_POLL).await;
             continue;
@@ -417,7 +430,10 @@ pub async fn updater(state: AppState, root: PathBuf) {
             match install(&root).await {
                 Ok(()) => {
                     before_restart(&state).await;
-                    restart();
+                    // Only returns when exec failed: the build is on disk now, so the branch above retries it.
+                    restart(&state);
+                    retry_at = Some(std::time::Instant::now() + backoff);
+                    backoff = next_backoff(backoff);
                 }
                 Err(e) => {
                     tracing::error!("update failed: {e:#}");
@@ -452,30 +468,50 @@ fn checked(state: &AppState, head: &str, result: Result<Option<String>, String>,
     None
 }
 
-/// The status while a newer build waits on disk. The loop doesn't check upstream in this phase (the commit it
-/// would compare is the old one, so it would rebuild what's already on disk): it restarts when idle, and the new
-/// process checks.
-fn restart_status(head: &str, running_agents: usize) -> UpdateStatus {
-    let why = (running_agents > 0).then(|| format!("{running_agents} agent{} running; restarts when they finish", if running_agents == 1 { " is" } else { "s are" }));
+fn next_backoff(b: Duration) -> Duration {
+    (b * 2).min(RESTART_BACKOFF_MAX)
+}
+
+/// Restart now: no agent runs, and a failed exec's backoff is over.
+fn should_restart(running_agents: usize, now: std::time::Instant, retry_at: Option<std::time::Instant>) -> bool {
+    running_agents == 0 && retry_at.is_none_or(|t| now >= t)
+}
+
+/// The status while a newer build waits on disk. A failed exec's reason stays until a restart works. The loop
+/// doesn't check upstream in this phase (the commit it would compare is the old one, so it would rebuild what's
+/// already on disk): it restarts when idle, and the new process checks.
+fn restart_status(head: &str, running_agents: usize, prev_why: Option<String>) -> UpdateStatus {
+    let why = prev_why.filter(|w| w.starts_with("restart failed")).or_else(|| {
+        (running_agents > 0).then(|| format!("{running_agents} agent{} running; restarts when they finish", if running_agents == 1 { " is" } else { "s are" }))
+    });
     UpdateStatus { phase: Phase::Restart, current: short(head), running_agents, why, ..Default::default() }
 }
 
 /// Start the build on disk in this process's place: after an update, the new build, which signs its own copy again
 /// (a stale signed copy runs the build first, see signing.rs). Exits with `RESTART_CODE` for a script that runs Loft
-/// again, and otherwise `exec`s the build with the same arguments.
-pub fn restart() -> ! {
-    if !restarts_by_exit(cfg!(windows), RESTART_BY_EXIT.get().and_then(|v| v.as_deref())) {
-        tracing::info!("restarting: replacing this process with the build on disk");
-        match std::env::current_exe() {
-            Ok(exe) => {
-                let err = crate::sys::exec(std::process::Command::new(crate::signing::build_of(&exe)).args(std::env::args_os().skip(1)));
-                tracing::error!("restart failed: {err}");
-            }
-            Err(err) => tracing::error!("restart failed: {err}"),
-        }
+/// again, and otherwise `exec`s the build with the same arguments. Returns only when that exec failed: the running
+/// build stays up and the status says why.
+pub fn restart(state: &AppState) {
+    restart_with(state, restarts_by_exit(cfg!(windows), RESTART_BY_EXIT.get().and_then(|v| v.as_deref())), || {
+        let exe = std::env::current_exe()?;
+        Err(crate::sys::exec(std::process::Command::new(crate::signing::build_of(&exe)).args(std::env::args_os().skip(1))))
+    });
+}
+
+/// `restart`, with how it runs the build (`exec`, which returns only its error) given, so a test can fail it.
+fn restart_with(state: &AppState, by_exit: bool, exec: impl FnOnce() -> std::io::Result<std::convert::Infallible>) {
+    if by_exit {
+        tracing::info!("restarting: exiting with code {RESTART_CODE}");
+        std::process::exit(RESTART_CODE)
     }
-    tracing::info!("restarting: exiting with code {RESTART_CODE}");
-    std::process::exit(RESTART_CODE)
+    tracing::info!("restarting: replacing this process with the build on disk");
+    let Err(err) = exec();
+    tracing::error!("restart failed: {err}");
+    // Stay up on the running build and say why it didn't switch.
+    set(state, |s| {
+        s.phase = Phase::Restart;
+        s.why = Some(format!("restart failed: {err}"));
+    });
 }
 
 /// The `LOFT_RESTART_BY_EXIT` Loft started with.
@@ -509,7 +545,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn wake_ups_are_held_until_the_restart() {
+    async fn wake_ups_are_held_until_the_restart_unless_it_failed() {
         let st = crate::tasks::tests::state();
         let phase = |p: super::Phase, why: Option<&str>| {
             *st.update.lock().unwrap() = super::UpdateStatus { phase: p, why: why.map(Into::into), ..Default::default() };
@@ -517,14 +553,57 @@ mod tests {
         };
         assert!(phase(super::Phase::Restart, None));
         assert!(phase(super::Phase::Restart, Some("1 agent is running; restarts when they finish")));
+        assert!(!phase(super::Phase::Restart, Some("restart failed: boom")));
         assert!(!phase(super::Phase::UpToDate, None));
     }
 
     #[test]
     fn the_restart_status_says_what_it_waits_for() {
-        assert_eq!(super::restart_status("abcdef012", 0).why, None);
-        assert_eq!(super::restart_status("abcdef012", 1).why.unwrap(), "1 agent is running; restarts when they finish");
-        assert!(super::restart_status("abcdef012", 2).why.unwrap().starts_with("2 agents are"));
+        assert_eq!(super::restart_status("abcdef012", 0, None).why, None);
+        assert_eq!(super::restart_status("abcdef012", 1, None).why.unwrap(), "1 agent is running; restarts when they finish");
+        assert!(super::restart_status("abcdef012", 2, None).why.unwrap().starts_with("2 agents are"));
+    }
+
+    #[test]
+    fn a_failed_restart_keeps_its_reason_across_loop_ticks() {
+        let failed = Some("restart failed: boom".to_string());
+        assert_eq!(super::restart_status("abcdef012", 2, failed.clone()).why, failed);
+        assert_eq!(super::restart_status("abcdef012", 0, None).why, None);
+        assert!(super::restart_status("abcdef012", 1, Some("1 agent is running".into())).why.unwrap().starts_with("1 agent is"));
+    }
+
+    #[test]
+    fn a_restart_waits_for_idle_and_for_its_backoff() {
+        use std::time::Instant;
+        let now = Instant::now();
+        assert!(!super::should_restart(1, now, None));
+        assert!(super::should_restart(0, now, None));
+        assert!(!super::should_restart(0, now, Some(now + std::time::Duration::from_secs(5))));
+        assert!(super::should_restart(0, now, Some(now)));
+        assert!(!super::should_restart(2, now, Some(now)));
+    }
+
+    #[test]
+    fn the_restart_backoff_doubles_up_to_its_cap() {
+        let mut b = super::RESTART_BACKOFF;
+        let mut seen = vec![b.as_secs()];
+        for _ in 0..6 {
+            b = super::next_backoff(b);
+            seen.push(b.as_secs());
+        }
+        assert_eq!(seen, [30, 60, 120, 240, 480, 600, 600]);
+    }
+
+    /// Outside a script that starts Loft again, a failed exec leaves Loft up: `restart` returns, and the status says
+    /// why, without holding wake-ups.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_exec_keeps_loft_up_and_says_why() {
+        let st = crate::tasks::tests::state();
+        *st.update.lock().unwrap() = super::UpdateStatus { phase: super::Phase::Restart, ..Default::default() };
+        super::restart_with(&st, false, || Err(std::io::Error::other("boom")));
+        let s = st.update.lock().unwrap().clone();
+        assert_eq!((s.phase, s.why.as_deref()), (super::Phase::Restart, Some("restart failed: boom")));
+        assert!(!super::pending(&st));
     }
 
     #[test]
@@ -546,7 +625,7 @@ mod tests {
             if std::env::var_os("LOFT_RESTART_BY_EXIT").is_some() {
                 std::process::exit(1);
             }
-            super::restart();
+            super::restart(&crate::tasks::tests::state());
         }
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "updater::tests::a_restart_exits_with_the_restart_code", "--test-threads=1"])
