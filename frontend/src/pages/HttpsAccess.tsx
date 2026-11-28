@@ -1,10 +1,12 @@
 import { Lock } from "lucide-react";
 import { api } from "../lib/api";
 import { useCheck } from "../lib/useCheck";
+import { useMachine } from "../hooks/useOffered";
 import { CheckButton, SettingsCard } from "../components/SettingsCard";
 
 /** Settings → Https: Loft's https address on the tailnet, which browsers need before they allow the microphone. */
 export function HttpsAccess() {
+  const mac = useMachine();
   const { data: https, busy, err, run, loading } = useCheck(api.https);
   return (
     <SettingsCard
@@ -29,7 +31,7 @@ export function HttpsAccess() {
               <span className="break-all font-mono text-[11.5px]">login.tailscale.com/admin/dns</span>).
             </li>
             <li>
-              On this Mac, run <span className="break-all font-mono text-[11.5px] text-fg">{https.command}</span>.
+              On this {mac}, run <span className="break-all font-mono text-[11.5px] text-fg">{https.command}</span>.
             </li>
             <li>
               Press Check again, then open Loft at its https address

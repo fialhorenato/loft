@@ -104,7 +104,7 @@ pub async fn local_host(req: Request, next: Next) -> Response {
         },
     };
     if let Err(host) = ok {
-        return (StatusCode::FORBIDDEN, format!("host \"{host}\" refused: not this Mac's name; add it to LOFT_ALLOWED_HOSTS (comma-separated, no port)")).into_response();
+        return (StatusCode::FORBIDDEN, format!("host \"{host}\" refused: not this {}'s name; add it to LOFT_ALLOWED_HOSTS (comma-separated, no port)", if crate::api::ON_MAC { "Mac" } else { "computer" })).into_response();
     }
     let mut res = next.run(req).await;
     if old_cookie {

@@ -28,7 +28,7 @@ import { Talk } from "./components/Talk";
 import { HelpMenu } from "./components/HelpMenu";
 import { Tip } from "./components/HoverTip";
 import { goKeys } from "./lib/shortcuts";
-import { useOffered } from "./hooks/useOffered";
+import { useOffered, useSimulatorPage } from "./hooks/useOffered";
 import { fmtClock } from "./lib/time";
 import { useNow } from "./lib/useNow";
 
@@ -198,6 +198,19 @@ function issuesLink(path: string): string {
   return id ? `/issues?from=${encodeURIComponent(id)}` : "/issues";
 }
 
+/** `/simulator`, also opened from a link: the Simulator where the server offers it, else a note that it's Mac-only. */
+function SimulatorRoute() {
+  const page = useSimulatorPage();
+  if (page === "show") return <SimulatorPage />;
+  if (page === "wait") return null;
+  return (
+    <div className="mx-auto max-w-3xl px-4 py-5">
+      <h1 className="text-[15px] font-medium tracking-tight">Simulator</h1>
+      <p className="mt-3 text-[13px] text-fg-3">The iOS Simulator is a Mac-only feature: it shows here when Loft runs on a Mac.</p>
+    </div>
+  );
+}
+
 export default function App() {
   const location = useLocation();
   const live = useLiveConnection();
@@ -297,7 +310,7 @@ export default function App() {
           <Route path="/needs-you" element={<NeedsYouPage />} />
           <Route path="/saved" element={<SavedPage />} />
           <Route path="/saved/:id" element={<SavedPage />} />
-          {offers.simulator && <Route path="/simulator" element={<SimulatorPage />} />}
+          <Route path="/simulator" element={<SimulatorRoute />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="/settings/clean" element={<CleanPage />} />
         </Routes>

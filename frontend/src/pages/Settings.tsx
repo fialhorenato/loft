@@ -25,7 +25,7 @@ import { fmtClock, fmtDateTime, relTime } from "../lib/time";
 import { comboFromEvent, fixedShortcuts, formatCombo, isReserved, loadCombos, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
 import { Keys } from "../components/Shortcuts";
 import { usePoll } from "../hooks/usePoll";
-import { useOffered } from "../hooks/useOffered";
+import { useMachine, useOffered } from "../hooks/useOffered";
 import type { MacOnly } from "../lib/platform";
 
 const LABELS: Record<string, string> = { projects_dir: "Projects folder" };
@@ -221,6 +221,7 @@ const chip = (on: boolean) => cx("chip text-[12px]", on && "border-accent/40 tex
 
 /** Backups of Loft's database: the folder (saved with the other settings), the last backup, its error, and Back up now. */
 function Backups({ folder, onFolder, folderErr }: { folder: string; onFolder: (v: string) => void; folderErr: string | null }) {
+  const mac = useMachine();
   const [s, setS] = useState<BackupStatus | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const backUp = useAction();
@@ -262,15 +263,15 @@ function Backups({ folder, onFolder, folderErr }: { folder: string; onFolder: (v
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <button type="button" className={chip(folder === "")} aria-pressed={folder === ""} onClick={() => onFolder("")}>This Mac</button>
+          <button type="button" className={chip(folder === "")} aria-pressed={folder === ""} onClick={() => onFolder("")}>This {mac}</button>
           {s?.icloud && <button type="button" className={chip(folder === s.icloud)} aria-pressed={folder === s.icloud} onClick={() => onFolder(s.icloud!)}>iCloud Drive</button>}
         </div>
         {s?.icloud && folder === s.icloud && (
           <Callout tone="warn" icon={<TriangleAlert />}>
-            Backups in iCloud Drive leave this Mac: all your chats and your GitHub token are then stored by Apple. Save to use it.
+            Backups in iCloud Drive leave this {mac}: all your chats and your GitHub token are then stored by Apple. Save to use it.
           </Callout>
         )}
-        <Field label="Backups folder" hint="Loft backs up its database and settings once a day." help="Backups are owner-only; Loft keeps 7 daily and 4 weekly ones. Point the folder at an external disk to survive this Mac's disk. A cloud folder like iCloud Drive sends your chats and GitHub token off this Mac. To restore, see docs/backups.md.">
+        <Field label="Backups folder" hint="Loft backs up its database and settings once a day." help={`Backups are owner-only; Loft keeps 7 daily and 4 weekly ones. Point the folder at an external disk to survive this ${mac}'s disk. A cloud folder like iCloud Drive sends your chats and GitHub token off this ${mac}. To restore, see docs/backups.md.`}>
           {(id) => <input id={id} className="input font-mono" placeholder={s?.dir ?? ""} value={folder} onChange={(e) => onFolder(e.target.value)} />}
         </Field>
         {folderErr && <p className="text-[12.5px] text-bad [overflow-wrap:anywhere]">{folderErr}</p>}
@@ -596,6 +597,7 @@ function useCardInView(ready: boolean) {
 
 export default function SettingsPage() {
   const offers = useOffered();
+  const mac = useMachine();
   const sections = SECTIONS.filter(([id]) => {
     const feature = MAC_ONLY_CARDS[id];
     return !feature || offers[feature];
@@ -739,7 +741,7 @@ export default function SettingsPage() {
           <Field label="Claude command" hint="What agents run.">
             {(id) => <input id={id} className="input font-mono" value={draft.claude_bin} onChange={(e) => set("claude_bin", e.target.value)} />}
           </Field>
-          <Field label="SSH host" hint="Leave empty if you only use Loft on this Mac." help="How other machines reach this one, e.g. loft. /code from them then opens VS Code over Remote-SSH (VS Code only).">
+          <Field label="SSH host" hint={`Leave empty if you only use Loft on this ${mac}.`} help="How other machines reach this one, e.g. loft. /code from them then opens VS Code over Remote-SSH (VS Code only).">
             {(id) => <input id={id} className="input font-mono" placeholder="none" value={draft.ssh_host} onChange={(e) => set("ssh_host", e.target.value)} />}
           </Field>
           <Field label="GitHub token" hint={view.github_token_set ? "A token is saved. Type a new one to replace it." : "Needed for private repos and merging PRs."} help={view.github_token_set ? undefined : "Without one, Loft uses gh auth token."}>

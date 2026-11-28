@@ -24,8 +24,9 @@ export function Shortcuts() {
   const navigate = useNavigate();
   const [open, setOpen] = useState<"switcher" | "sheet" | null>(null);
   const combos = useRef<Combos>(loadCombos());
-  const offers = useRef(useOffered());
-  offers.current = useOffered();
+  const offered = useOffered();
+  const offers = useRef(offered);
+  offers.current = offered;
   const gAt = useRef(0);
   const close = useCallback(() => setOpen(null), []);
 

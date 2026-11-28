@@ -2,12 +2,14 @@ import { Plus, X } from "lucide-react";
 import type { QuietWindow } from "../../lib/api";
 import { DAYS, cx, fmtInterval, inWindow } from "../../lib/format";
 import { Toggle } from "../Settings";
+import { useMachine } from "../../hooks/useOffered";
 
 const WORK_HOURS: QuietWindow = { days: [0, 1, 2, 3, 4], start: "09:00", end: "17:00" };
 const SLOTS = 48; // half hours
 
 /** Optional weekly working hours, when the agent may wake up on its own, plus the schedule they produce. */
 export function QuietHours({ value, onChange, interval }: { value: QuietWindow[]; onChange: (v: QuietWindow[]) => void; interval: number }) {
+  const mac = useMachine();
   const update = (i: number, patch: Partial<QuietWindow>) => onChange(value.map((w, j) => (j === i ? { ...w, ...patch } : w)));
   const toggleDay = (i: number, d: number) => {
     const days = value[i].days;
@@ -57,7 +59,7 @@ export function QuietHours({ value, onChange, interval }: { value: QuietWindow[]
             <button type="button" className="btn-ghost" onClick={() => onChange([...value, { days: [5, 6], start: "09:00", end: "17:00" }])}>
               <Plus className="size-3.5" /> Add hours
             </button>
-            <span className="text-[11px] text-fg-3">{value.some((w) => w.start === w.end) && "Same start and end = all day. "}Times are this Mac's.</span>
+            <span className="text-[11px] text-fg-3">{value.some((w) => w.start === w.end) && "Same start and end = all day. "}Times are this {mac}'s.</span>
           </div>
           <ScheduleGrid windows={value} interval={interval} />
         </>
