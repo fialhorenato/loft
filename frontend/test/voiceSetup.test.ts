@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isSlow, sentence, modelSize, needsSetup, timeLeft } from "../src/lib/voiceSetup.ts";
+import { isDownloading, isSlow, sentence, modelSize, needsSetup, timeLeft } from "../src/lib/voiceSetup.ts";
 import type { VoiceStatus, Whisper } from "../src/lib/api.ts";
 
 const base = { speech: { ready: false, text: "" }, cleanup: { on_device: false, text: "" } };
@@ -35,4 +35,12 @@ test("time left and a slow download", () => {
 test("a reason starts with a capital", () => {
   assert.equal(sentence("the download stalled"), "The download stalled");
   assert.equal(sentence(undefined), "");
+});
+
+test("a switch in progress keeps the status polled; a failed one does not", () => {
+  assert.equal(isDownloading(null), false);
+  assert.equal(isDownloading(whisper("downloading")), true);
+  assert.equal(isDownloading({ ...whisper("ready"), switching: { model: "small", progress: 0.2 } }), true);
+  assert.equal(isDownloading({ ...whisper("ready"), switching: { model: "small", reason: "x" } }), false);
+  assert.equal(isDownloading({ ...whisper("ready"), switching: null }), false);
 });

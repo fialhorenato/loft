@@ -42,3 +42,8 @@ export function isSlow(remaining: number, bytesPerSecond: number): boolean {
 export function sentence(s: string | undefined): string {
   return s ? s[0].toUpperCase() + s.slice(1) : "";
 }
+
+/** A model is on its way, the chosen one or another beside a working one: the status changes by itself. */
+export function isDownloading(w: Whisper | null | undefined): boolean {
+  return w?.state === "downloading" || (w?.state === "ready" && !!w.switching && !w.switching.reason);
+}
