@@ -25,14 +25,15 @@ export function QuietHours({ value, onChange, interval }: { value: QuietWindow[]
         <>
           {value.map((w, i) => (
             <div key={i} className="flex flex-wrap items-center gap-2 rounded-xl border border-line p-2.5">
-              <div className="flex gap-1">
+              {/* 32px days where they fit; narrower, not cut off, in the panel on a 320 phone. */}
+              <div className="grid w-full max-w-[248px] grid-cols-7 gap-1">
                 {DAYS.map((d, n) => (
                   <button
                     key={d}
                     type="button"
                     onClick={() => toggleDay(i, n)}
                     className={cx(
-                      "w-8 rounded-md py-1 text-[11px] transition",
+                      "rounded-md py-1 text-[11px] transition",
                       w.days.includes(n) ? "bg-accent/15 text-accent" : "bg-white/[0.04] text-fg-3 hover:text-fg",
                     )}
                   >
@@ -41,10 +42,10 @@ export function QuietHours({ value, onChange, interval }: { value: QuietWindow[]
                 ))}
               </div>
               {w.days.length === 0 && <span className="text-[11px] text-fg-3">Never wakes on its own</span>}
-              <div className="flex items-center gap-1.5">
-                <input type="time" className="input w-[6.5rem] py-1" value={w.start} onChange={(e) => e.target.value && update(i, { start: e.target.value })} />
+              <div className="flex max-w-full items-center gap-1.5">
+                <input type="time" className="input w-[6.5rem] min-w-0 py-1" value={w.start} onChange={(e) => e.target.value && update(i, { start: e.target.value })} />
                 <span className="text-fg-3">–</span>
-                <input type="time" className="input w-[6.5rem] py-1" value={w.end} onChange={(e) => e.target.value && update(i, { end: e.target.value })} />
+                <input type="time" className="input w-[6.5rem] min-w-0 py-1" value={w.end} onChange={(e) => e.target.value && update(i, { end: e.target.value })} />
               </div>
               {value.length > 1 && (
                 <button type="button" className="btn-ghost ml-auto p-1" title="Remove hours" onClick={() => onChange(value.filter((_, j) => j !== i))}>
