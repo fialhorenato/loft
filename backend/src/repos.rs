@@ -10,7 +10,6 @@ use anyhow::{Context, Result};
 use chrono::{Local, TimeZone};
 use serde::Serialize;
 use serde_json::Value;
-use tokio::process::Command;
 
 use crate::state::AppState;
 use crate::sys::Canonical;
@@ -153,7 +152,7 @@ pub(crate) const SAFE_GIT: [&str; 4] = ["-c", "core.fsmonitor=false", "-c", "cor
 /// Runs git in `dir` with [`SAFE_GIT`]; its output, or what git said.
 pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let _slot = GIT_SLOTS.acquire().await?;
-    let out = Command::new("git")
+    let out = crate::sys::async_command("git")
         .arg("-C")
         .arg(dir)
         .args(crate::repos::SAFE_GIT)
@@ -750,7 +749,7 @@ mod tests {
         // A repo outside the projects folder, with a GitHub origin, reachable by `..`, an absolute path or a symlink.
         let outside = st.settings.boot().projects_dir.parent().unwrap().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
-        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&outside).args(args).output().unwrap().status.success());
+        let git = |args: &[&str]| assert!(crate::sys::command("git").arg("-C").arg(&outside).args(args).output().unwrap().status.success());
         git(&["init", "-q"]);
         git(&["remote", "add", "origin", "https://github.com/victim/private"]);
         std::os::unix::fs::symlink(&outside, st.settings.boot().projects_dir.join("link")).unwrap();
@@ -784,7 +783,7 @@ mod tests {
         let cfg = crate::state::Config { port: 0, storage_dir: projects.join("loft").join("agent-local-storage"), xcrun: "no-xcrun".into(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone() };
         let st = crate::state::AppState { cfg: std::sync::Arc::new(cfg), ..st };
         let fake = crate::github::tests::own_fake(&st);
-        let git_in = |d: &std::path::Path, args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(d).args(args).output().unwrap().status.success());
+        let git_in = |d: &std::path::Path, args: &[&str]| assert!(crate::sys::command("git").arg("-C").arg(d).args(args).output().unwrap().status.success());
         // A repo outside the projects folder, with a GitHub origin.
         let outside = projects.parent().unwrap().join("outside2");
         std::fs::create_dir_all(&outside).unwrap();
@@ -833,7 +832,7 @@ mod tests {
         for n in 0..40 {
             let d = root.join(format!("r{n}"));
             std::fs::create_dir_all(&d).unwrap();
-            let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&d).args(args).output().unwrap().status.success());
+            let git = |args: &[&str]| assert!(crate::sys::command("git").arg("-C").arg(&d).args(args).output().unwrap().status.success());
             git(&["init", "-q"]);
             git(&["remote", "add", "origin", &format!("git@github.com:octo/r{n}.git")]);
         }

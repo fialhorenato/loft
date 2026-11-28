@@ -1635,7 +1635,7 @@ fn build_command(state: &AppState, a: &Agent, resume: bool) -> Result<Command> {
     let user_plugin = crate::commands::sync_user_plugin(&state.cfg.storage_dir.join(AGENT_FILES), &crate::sessions::claude_dir())
         .map(|p| PathBuf::from("..").join(AGENT_FILES).join(p.file_name().unwrap()));
     let ports = crate::ports::range(state, &a.id)?;
-    let mut cmd = Command::new(crate::sys::program(&state.settings.get().claude_bin));
+    let mut cmd = crate::sys::async_command(crate::sys::program(&state.settings.get().claude_bin));
     cmd.current_dir(workspace(state, &a.id))
         .arg("-p")
         .args(["--output-format", "stream-json", "--verbose"])
@@ -2711,7 +2711,7 @@ pub(crate) mod tests {
         let ceiling = cmd.as_std().get_envs().find(|(n, _)| *n == "GIT_CEILING_DIRECTORIES").and_then(|(_, v)| v).unwrap().to_owned();
         assert_eq!(ceiling, st.cfg.storage_dir.as_os_str());
         // The storage folder sits in a repo, as it would in a home folder kept in git.
-        let git = |dir: &Path, args: &[&str]| std::process::Command::new("git").args(args).current_dir(dir).env("GIT_CEILING_DIRECTORIES", &ceiling).output().unwrap();
+        let git = |dir: &Path, args: &[&str]| crate::sys::command("git").args(args).current_dir(dir).env("GIT_CEILING_DIRECTORIES", &ceiling).output().unwrap();
         let checkout = st.cfg.root.as_path();
         assert!(git(checkout, &["init", "-q"]).status.success());
         let ws = workspace(&st, &a.id);

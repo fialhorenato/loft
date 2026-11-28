@@ -1233,7 +1233,7 @@ pub(crate) mod tests {
         let dir = st.settings.boot().projects_dir.join(name);
         assert!(dir.starts_with(std::env::temp_dir()), "tests never write into the real projects folder");
         std::fs::create_dir_all(&dir).unwrap();
-        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
+        let git = |args: &[&str]| assert!(crate::sys::command("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
         git(&["init", "-q"]);
         if let Some(o) = origin {
             git(&["remote", "add", "origin", o]);
@@ -5473,7 +5473,7 @@ pub(crate) mod tests {
 
     /// Runs git in `dir`, as a test author.
     fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=Test", "-c", "user.email=test@example.com"]).args(args).output().unwrap();
+        let out = crate::sys::command("git").arg("-C").arg(dir).args(["-c", "user.name=Test", "-c", "user.email=test@example.com"]).args(args).output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }

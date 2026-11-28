@@ -55,7 +55,7 @@ pub fn needs_repo(state: &AppState, a: &Agent) -> bool {
     }
     let dir = project_dir(state, a);
     // Blocking: the grill asks from sync code, and reading one config value is quick.
-    let origin = std::process::Command::new("git").arg("-C").arg(&dir).args(crate::repos::SAFE_GIT).args(["remote", "get-url", "origin"]).output();
+    let origin = crate::sys::command("git").arg("-C").arg(&dir).args(crate::repos::SAFE_GIT).args(["remote", "get-url", "origin"]).output();
     dir.is_dir() && !origin.is_ok_and(|o| o.status.success())
 }
 
@@ -374,7 +374,7 @@ fn check_choice(q: &Question, owners: &[String], owner: &str, name: &str, privat
 async fn git_push(dir: &Path, token: &str) -> Result<(), String> {
     use base64::Engine;
     let auth = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
-    let out = tokio::process::Command::new("git")
+    let out = crate::sys::async_command("git")
         .arg("-C")
         .arg(dir)
         .args(crate::repos::SAFE_GIT)
@@ -513,7 +513,7 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=T", "-c", "user.email=t@example.com"]).args(args).output().unwrap();
+        let out = crate::sys::command("git").arg("-C").arg(dir).args(["-c", "user.name=T", "-c", "user.email=t@example.com"]).args(args).output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
@@ -687,7 +687,7 @@ mod tests {
 
         let err = call(&st, &a, "create_repo", json!({ "question_id": qid, "owner": "members-only" })).await.unwrap_err();
         assert!(err.starts_with("Created members-only/gf-retry on GitHub, but pushing the folder failed: ") && err.ends_with("the repo is reused."), "{err}");
-        assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(["remote", "get-url", "origin"]).output().unwrap().status.code() != Some(0), "no remote is left behind");
+        assert!(crate::sys::command("git").arg("-C").arg(&dir).args(["remote", "get-url", "origin"]).output().unwrap().status.code() != Some(0), "no remote is left behind");
         assert!(needs_repo(&st, &a));
 
         let r = remote(&st, "gf-retry");

@@ -580,7 +580,7 @@ mod tests {
         let dir = st.settings.boot().projects_dir.join(name);
         assert!(dir.starts_with(std::env::temp_dir()), "tests never write into the real projects folder");
         std::fs::create_dir_all(&dir).unwrap();
-        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
+        let git = |args: &[&str]| assert!(crate::sys::command("git").arg("-C").arg(&dir).args(args).output().unwrap().status.success());
         git(&["init", "-q"]);
         if let Some(o) = origin {
             git(&["remote", "add", "origin", o]);

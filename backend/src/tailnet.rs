@@ -1,6 +1,5 @@
 //! This machine's Tailscale name, so agents can hand out dev-server links that work from the user's other devices.
 
-use std::process::Command;
 use std::sync::OnceLock;
 
 /// What `pick` finds in what `tailscale <args>` prints, from the first copy of the CLI whose answer has it. It may not be
@@ -9,7 +8,7 @@ use std::sync::OnceLock;
 /// can't reach the Mac app) passes to the next.
 fn tailscale<T>(args: &[&str], pick: impl Fn(serde_json::Value) -> Option<T>) -> Option<T> {
     let answers = crate::sys::find_tools("tailscale").into_iter().map(|bin| {
-        let out = crate::sys::no_window(Command::new(bin).args(args)).output().ok().filter(|o| o.status.success())?;
+        let out = crate::sys::command(bin).args(args).output().ok().filter(|o| o.status.success())?;
         serde_json::from_slice(&out.stdout).ok()
     });
     first(answers, pick)

@@ -74,7 +74,7 @@ pub async fn open_terminal() -> ApiResult<Value> {
     if !cfg!(target_os = "macos") {
         return Err(bad("Open Terminal works on the Mac only. Run `claude auth login` in a terminal."));
     }
-    let out = tokio::process::Command::new("osascript")
+    let out = crate::sys::async_command("osascript")
         .args(["-e", "tell application \"Terminal\" to do script \"claude auth login\"", "-e", "tell application \"Terminal\" to activate"])
         .output()
         .await

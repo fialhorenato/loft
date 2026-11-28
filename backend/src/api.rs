@@ -1118,8 +1118,7 @@ pub async fn open_editor(
 
     let run = |bin: &str, args: Vec<std::ffi::OsString>| {
         // On Windows `code` is `code.cmd`, in VS Code's install folder when it isn't on PATH.
-        let mut cmd = tokio::process::Command::new(crate::sys::program(bin));
-        crate::sys::no_window(cmd.as_std_mut());
+        let mut cmd = crate::sys::async_command(crate::sys::program(bin));
         cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
         cmd
     };
@@ -1701,7 +1700,7 @@ mod find_tests {
     }
 
     fn git(dir: &FsPath, args: &[&str]) {
-        assert!(std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().status.success(), "git {args:?}");
+        assert!(crate::sys::command("git").arg("-C").arg(dir).args(args).output().unwrap().status.success(), "git {args:?}");
     }
 
     #[tokio::test]

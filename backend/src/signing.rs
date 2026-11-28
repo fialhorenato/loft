@@ -11,7 +11,6 @@
 //! build, which signs a fresh copy and runs it.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const IDENTITY: &str = "loft";
 const IDENTIFIER: &str = "dev.loft";
@@ -20,7 +19,7 @@ const SIGNED: &str = "-signed";
 
 /// SHA-1 of the "loft" signing certificate, if the keychain has one.
 fn identity_hash() -> Option<String> {
-    let out = Command::new("security").args(["find-identity", "-p", "codesigning"]).output().ok()?;
+    let out = crate::sys::command("security").args(["find-identity", "-p", "codesigning"]).output().ok()?;
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .find(|l| l.contains(&format!("\"{IDENTITY}\"")))
@@ -30,12 +29,12 @@ fn identity_hash() -> Option<String> {
 
 fn signed_with(path: &std::path::Path, hash: &str) -> bool {
     let req = format!("-R=identifier \"{IDENTIFIER}\" and certificate leaf = H\"{hash}\"");
-    Command::new("codesign").arg("--verify").arg(req).arg(path).output().is_ok_and(|o| o.status.success())
+    crate::sys::command("codesign").arg("--verify").arg(req).arg(path).output().is_ok_and(|o| o.status.success())
 }
 
 /// The first signing asks, on the Mac's screen, to let codesign use the key; give up if nobody answers.
 fn codesign(path: &std::path::Path, hash: &str) -> bool {
-    let Ok(mut child) = Command::new("codesign").args(["--force", "--sign", hash, "--identifier", IDENTIFIER]).arg(path).spawn() else {
+    let Ok(mut child) = crate::sys::command("codesign").args(["--force", "--sign", hash, "--identifier", IDENTIFIER]).arg(path).spawn() else {
         return false;
     };
     for _ in 0..120 {
@@ -115,7 +114,7 @@ pub fn ensure() {
     let build = build_of(&exe);
     if build != exe {
         if stale(&exe, &build) {
-            let err = crate::sys::exec(Command::new(&build).args(std::env::args_os().skip(1)));
+            let err = crate::sys::exec(crate::sys::command(&build).args(std::env::args_os().skip(1)));
             eprintln!("signing: running the newer build failed: {err}");
         }
         return;
@@ -126,7 +125,7 @@ pub fn ensure() {
         return;
     };
     println!("signed a copy with the \"{IDENTITY}\" identity, running it");
-    let err = crate::sys::exec(Command::new(&copy).args(std::env::args_os().skip(1)));
+    let err = crate::sys::exec(crate::sys::command(&copy).args(std::env::args_os().skip(1)));
     eprintln!("signing: running the signed copy failed: {err}");
 }
 

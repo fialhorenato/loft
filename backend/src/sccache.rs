@@ -57,7 +57,7 @@ mod tests {
 
     #[test]
     fn an_installed_sccache_is_the_wrapper_with_one_capped_cache_in_the_data_folder() {
-        let mut cmd = tokio::process::Command::new("true");
+        let mut cmd = crate::sys::async_command("true");
         apply_with(&mut cmd, Some("/bin/sccache".into()), Path::new("/data"));
         let e = envs(&cmd);
         assert!(e.contains(&("RUSTC_WRAPPER".into(), "/bin/sccache".into())), "{e:?}");
@@ -67,7 +67,7 @@ mod tests {
 
     #[test]
     fn without_sccache_the_command_is_untouched() {
-        let mut cmd = tokio::process::Command::new("true");
+        let mut cmd = crate::sys::async_command("true");
         apply_with(&mut cmd, None, Path::new("/data"));
         assert!(envs(&cmd).is_empty());
     }

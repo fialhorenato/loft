@@ -18,7 +18,6 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, bail};
 use serde::Serialize;
-use tokio::process::Command;
 
 use crate::state::{AppState, Event};
 
@@ -107,10 +106,9 @@ async fn run(dir: &Path, program: &str, args: &[&str]) -> Result<String> {
     run_file(dir, program, &tool(program), args).await
 }
 
-/// Runs `file`, the program `program` names, with no console window on Windows (Loft may have none of its own).
+/// Runs `file`, the program `program` names.
 async fn run_file(dir: &Path, program: &str, file: &Path, args: &[&str]) -> Result<String> {
-    let mut cmd = Command::new(file);
-    crate::sys::no_window(cmd.as_std_mut());
+    let mut cmd = crate::sys::async_command(file);
     let out = cmd.args(args).current_dir(dir).env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0").output().await?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -472,7 +470,7 @@ fn restart_status(head: &str, running_agents: usize, prev_why: Option<String>) -
 pub fn restart(state: &AppState) {
     restart_with(state, restarts_by_exit(cfg!(windows), RESTART_BY_EXIT.get().and_then(|v| v.as_deref())), || {
         let exe = std::env::current_exe()?;
-        Err(crate::sys::exec(std::process::Command::new(crate::signing::build_of(&exe)).args(std::env::args_os().skip(1))))
+        Err(crate::sys::exec(crate::sys::command(crate::signing::build_of(&exe)).args(std::env::args_os().skip(1))))
     });
 }
 
@@ -605,7 +603,7 @@ mod tests {
             }
             super::restart(&crate::tasks::tests::state());
         }
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let status = crate::sys::command(std::env::current_exe().unwrap())
             .args(["--exact", "updater::tests::a_restart_exits_with_the_restart_code", "--test-threads=1"])
             .env("LOFT_TEST_RESTART", "1")
             .env("LOFT_RESTART_BY_EXIT", "1")
@@ -652,7 +650,7 @@ mod tests {
     #[cfg(unix)]
     fn script(dir: &std::path::Path, path: &str, script: &str, args: &[&str]) -> std::process::Command {
         use std::os::unix::process::CommandExt;
-        let mut cmd = std::process::Command::new("bash");
+        let mut cmd = crate::sys::command("bash");
         cmd.arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(script)).args(args);
         cmd.env("PATH", path).env("CARGO_TARGET_DIR", dir).env_remove("LOFT_RESTART_BY_EXIT");
         cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -825,7 +823,7 @@ mod tests {
         std::fs::remove_file(release.join("deps/loft-abc.exe")).unwrap();
         std::fs::copy(std::env::current_exe().unwrap(), release.join("deps/loft-abc.exe")).unwrap();
         std::fs::hard_link(release.join("deps/loft-abc.exe"), &exe).unwrap();
-        let mut child = std::process::Command::new(&exe)
+        let mut child = crate::sys::command(&exe)
             .args(["--exact", "updater::tests::a_running_build", "--test-threads=1"])
             .env("LOFT_TEST_RUNNING_BUILD", "1")
             .stdout(std::process::Stdio::null())
@@ -912,7 +910,7 @@ mod tests {
         let ws = crate::agents::workspace(&st, &a.id);
         // A real clone: the sweep asks git whether it tracks the folder.
         std::fs::create_dir_all(ws.join("loft")).unwrap();
-        assert!(std::process::Command::new("git").arg("-C").arg(ws.join("loft")).args(["init", "-q"]).env("GIT_CONFIG_GLOBAL", "/dev/null").status().unwrap().success());
+        assert!(crate::sys::command("git").arg("-C").arg(ws.join("loft")).args(["init", "-q"]).env("GIT_CONFIG_GLOBAL", "/dev/null").status().unwrap().success());
         std::fs::write(ws.join("loft/Cargo.toml"), "").unwrap();
         std::fs::create_dir_all(ws.join("loft/target/debug")).unwrap();
         std::fs::write(ws.join("loft/target/debug/app"), "x").unwrap();
@@ -928,7 +926,7 @@ mod tests {
 
     /// Runs git in `dir` without the user's config; returns stdout.
     fn git(dir: &std::path::Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"]).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        let out = crate::sys::command("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"]).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }

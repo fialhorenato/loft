@@ -636,12 +636,12 @@ fn table() -> Vec<Proc> {
 /// Every process on the Mac, from `ps`.
 #[cfg(unix)]
 fn table() -> Vec<Proc> {
-    let Ok(out) = std::process::Command::new("/bin/ps").args(["-axww", "-o", "pid=,ppid=,uid=,etime=,tty=,command="]).output() else {
+    let Ok(out) = crate::sys::command("/bin/ps").args(["-axww", "-o", "pid=,ppid=,uid=,etime=,tty=,command="]).output() else {
         return vec![];
     };
     // The executable on its own: `command` mixes it with arguments the agent chooses.
     let (mut helpers, mut apps, mut browsers) = (HashSet::new(), HashSet::new(), HashSet::new());
-    if let Ok(o) = std::process::Command::new("/bin/ps").args(["-axww", "-o", "pid=,comm="]).output() {
+    if let Ok(o) = crate::sys::command("/bin/ps").args(["-axww", "-o", "pid=,comm="]).output() {
         for l in String::from_utf8_lossy(&o.stdout).lines() {
             let (pid, comm) = field(l);
             let Ok(pid) = pid.parse::<i32>() else { continue };
@@ -814,7 +814,7 @@ pub fn cli() -> ! {
 /// Runs the real command, outside an agent.
 #[cfg(unix)]
 fn real_command(tool: &str, real: &str, args: &[String]) -> ! {
-    let e = crate::sys::exec(std::process::Command::new(real).args(args));
+    let e = crate::sys::exec(crate::sys::command(real).args(args));
     eprintln!("{tool}: {e}");
     std::process::exit(126);
 }
@@ -828,7 +828,7 @@ fn real_command(tool: &str, real: &str, args: &[String]) -> ! {
         std::process::exit(126);
     }
     let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-    match std::process::Command::new(root.join("System32").join(real)).args(args).status() {
+    match crate::sys::command(root.join("System32").join(real)).args(args).status() {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
         Err(e) => {
             eprintln!("{tool}: {e}");
@@ -1245,7 +1245,7 @@ fn plan_killall(args: &[String], caller_side: &HashSet<i32>, cwd: Option<&Path>)
 
 /// Runs a command that only looks processes up or prints (`pgrep`, `killall -s`, `kill -l`), in `cwd` if given.
 fn run(bin: &str, args: &[String], cwd: Option<&Path>) -> Output {
-    let mut cmd = std::process::Command::new(bin);
+    let mut cmd = crate::sys::command(bin);
     if let Some(d) = cwd {
         cmd.current_dir(d);
     }
@@ -1293,7 +1293,7 @@ mod tests {
         /// [`Self::daemon_in`], from `path`, a link to sleep.
         fn daemon_as(path: &Path, dir: &Path) -> Self {
             std::fs::create_dir_all(dir).unwrap();
-            let mut cmd = std::process::Command::new("/bin/sh");
+            let mut cmd = crate::sys::command("/bin/sh");
             cmd.args(["-c", "\"$0\" 60 >/dev/null 2>&1 & echo $!"]).arg(path).current_dir(dir);
             unsafe { cmd.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
             let out = cmd.output().unwrap();
@@ -1309,7 +1309,7 @@ mod tests {
         }
 
         fn spawn(path: &Path, dir: Option<&Path>, own_session: bool) -> Self {
-            let mut cmd = std::process::Command::new(path);
+            let mut cmd = crate::sys::command(path);
             cmd.arg("60");
             if let Some(dir) = dir {
                 cmd.current_dir(dir);
@@ -1584,7 +1584,7 @@ mod tests {
         let sh = root.join("ms-playwright/chromium-1234/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/sh");
         std::os::unix::fs::symlink("/bin/sh", &sh).unwrap();
         let renderer = link("ms-playwright/chromium-1234/chrome-mac-arm64/Google Chrome for Testing Helper (Renderer)");
-        let mut cmd = std::process::Command::new(&sh);
+        let mut cmd = crate::sys::command(&sh);
         cmd.arg0(&cft).arg("-c").arg("\"$0\" 60 & wait").arg(&renderer);
         unsafe { cmd.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
         let child = cmd.spawn().unwrap();
@@ -1638,7 +1638,7 @@ mod tests {
         // Security's probes: the helper's name and `.app/` only after the executable.
         let mut kids: Vec<_> = ["x.app/DTServiceHub", "--tag=.app/DTServiceHub"]
             .iter()
-            .map(|probe| std::process::Command::new("/bin/sh").args(["-c", "sleep 30; :", probe]).spawn().unwrap())
+            .map(|probe| crate::sys::command("/bin/sh").args(["-c", "sleep 30; :", probe]).spawn().unwrap())
             .collect();
         let t = super::table();
         for k in &kids {
@@ -2225,7 +2225,7 @@ mod job_tests {
     /// Runs `script` with `args` in a POSIX shell, and returns what it prints.
     #[cfg(unix)]
     fn sh(script: &str, args: &[&str]) -> String {
-        let out = std::process::Command::new("/bin/sh").arg("-c").arg(script).arg("sh").args(args).output().unwrap();
+        let out = crate::sys::command("/bin/sh").arg("-c").arg(script).arg("sh").args(args).output().unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
@@ -2249,7 +2249,7 @@ mod job_tests {
         std::fs::write(&fake, "#!/bin/sh\nprintf '%s,' \"$MSYS_NO_PATHCONV\" \"$@\"\n").unwrap();
         crate::owner_only::executable(&fake).unwrap();
         let env = env_script_on(Path::new("/data/storage"), "a1", &fake, true).replace("/proc/", &format!("{}/", dir.display()));
-        let out = std::process::Command::new("/bin/bash").arg("-c").arg(format!("{env}\nkill -9 1234 77; taskkill //PID 1234")).output().unwrap();
+        let out = crate::sys::command("/bin/bash").arg("-c").arg(format!("{env}\nkill -9 1234 77; taskkill //PID 1234")).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "1,kill-as,kill,-9,9876,77,1,kill-as,taskkill,//PID,1234,", "{}", String::from_utf8_lossy(&out.stderr));
     }
 
@@ -2281,7 +2281,7 @@ mod job_tests {
         std::fs::write(&shim_file, shim("killall", &exe, true)).unwrap();
         crate::owner_only::executable(&shim_file).unwrap();
         let run = || {
-            let out = std::process::Command::new("/bin/bash").arg("-c").arg(format!("{env}\nkill 77; pkill -f vite; taskkill //IM x; '{}' node", shim_file.display())).output().unwrap();
+            let out = crate::sys::command("/bin/bash").arg("-c").arg(format!("{env}\nkill 77; pkill -f vite; taskkill //IM x; '{}' node", shim_file.display())).output().unwrap();
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
         assert_eq!(run(), "old,kill-as,kill,77,old,kill-as,pkill,-f,vite,old,kill-as,taskkill,//IM,x,old,kill-as,killall,node,");
@@ -2316,7 +2316,7 @@ mod job_tests {
 
         impl Outsider {
             fn start(exe: &Path, ip: &str) -> Self {
-                let child = std::process::Command::new(exe).args(["-n", "30", ip]).stdout(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW).spawn().unwrap();
+                let child = crate::sys::command(exe).args(["-n", "30", ip]).stdout(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW).spawn().unwrap();
                 Outsider(child)
             }
 
@@ -2334,7 +2334,7 @@ mod job_tests {
 
         /// A ping in the agent's job, as a run's command starts one.
         async fn in_job(storage: &Path, agent_id: &str, exe: &Path, ip: &str) -> tokio::process::Child {
-            let mut cmd = tokio::process::Command::new(exe);
+            let mut cmd = crate::sys::async_command(exe);
             cmd.args(["-n", "30", ip]).stdout(std::process::Stdio::null()).creation_flags(crate::job::CREATION_FLAGS).kill_on_drop(true);
             let child = cmd.spawn().unwrap();
             crate::job::join(storage, agent_id, &child).await.unwrap();

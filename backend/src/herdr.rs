@@ -18,7 +18,6 @@ use axum::extract::{Path as UrlPath, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
-use tokio::process::Command;
 
 use crate::api::{ApiError, ApiResult, bad};
 use crate::state::AppState;
@@ -58,7 +57,7 @@ fn find(cmd: &str) -> Option<PathBuf> {
 }
 
 async fn run(program: &Path, args: &[&str], dir: Option<&Path>) -> Result<String, String> {
-    let mut c = Command::new(program);
+    let mut c = crate::sys::async_command(program);
     c.args(args).kill_on_drop(true);
     if let Some(d) = dir {
         c.current_dir(d);

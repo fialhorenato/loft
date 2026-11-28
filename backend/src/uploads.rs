@@ -260,9 +260,8 @@ fn clock(secs: f64) -> String {
 
 /// A tool's stdout, or `None` if it's missing, fails or takes over `limit`.
 async fn run_tool(name: &str, args: &[&std::ffi::OsStr], limit: Duration) -> Option<Vec<u8>> {
-    let mut cmd = tokio::process::Command::new(crate::sys::find_tool(name)?);
+    let mut cmd = crate::sys::async_command(crate::sys::find_tool(name)?);
     cmd.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
-    crate::sys::no_window(cmd.as_std_mut());
     let out = tokio::time::timeout(limit, cmd.output()).await.ok()?.ok()?;
     (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
 }
@@ -367,7 +366,7 @@ mod tests {
         let Some(ffmpeg) = crate::sys::find_tool("ffmpeg") else { return eprintln!("skipped: no ffmpeg to make the test video") };
         let (st, a) = crate::agents::tests::fake_claude_state();
         let src = st.cfg.root.as_path().join("clip.mp4");
-        let made = std::process::Command::new(ffmpeg)
+        let made = crate::sys::command(ffmpeg)
             .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=duration=3:size=64x48:rate=10", "-pix_fmt", "yuv420p"])
             .arg(&src)
             .status()
@@ -466,7 +465,7 @@ mod tests {
         let dir = crate::testdir::for_this_test("frames");
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("long.mp4");
-        let made = std::process::Command::new(ffmpeg)
+        let made = crate::sys::command(ffmpeg)
             .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=duration=60:size=64x48:rate=1", "-pix_fmt", "yuv420p"])
             .arg(&src)
             .status()

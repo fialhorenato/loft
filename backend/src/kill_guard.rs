@@ -3820,7 +3820,7 @@ mod tests {
             crate::owner_only::executable(p).unwrap();
         };
         let command = hooks_on(&exe, true)["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap().to_string();
-        let run = || String::from_utf8_lossy(&std::process::Command::new("/bin/bash").arg("-c").arg(&command).output().unwrap().stdout).into_owned();
+        let run = || String::from_utf8_lossy(&crate::sys::command("/bin/bash").arg("-c").arg(&command).output().unwrap().stdout).into_owned();
         fake(&old, "old");
         assert_eq!(run(), "old,kill-guard,");
         fake(&exe, "new");
