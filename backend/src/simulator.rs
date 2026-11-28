@@ -63,7 +63,7 @@ pub async fn find_xcode(lookup: &XcodeLookup) -> Xcode {
     if lookup.developer_dir.is_some() {
         return Xcode::Selected;
     }
-    let selected = match Command::new(&lookup.xcode_select).arg("-p").stdin(Stdio::null()).output().await {
+    let selected = match crate::sys::async_command(&lookup.xcode_select).arg("-p").stdin(Stdio::null()).output().await {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
         // No xcode-select to ask: xcrun says what's wrong, if anything.
         _ => return Xcode::Selected,
@@ -106,7 +106,7 @@ pub async fn xcode(state: &AppState) -> Xcode {
 
 /// `xcrun simctl`, with the Xcode it needs; `Err(NO_XCODE)` when there is none.
 async fn simctl(state: &AppState) -> Result<Command, String> {
-    let mut c = Command::new(&state.cfg.xcrun);
+    let mut c = crate::sys::async_command(&state.cfg.xcrun);
     match xcode(state).await {
         Xcode::Selected => {}
         Xcode::At(dir) => {
@@ -359,7 +359,7 @@ pub async fn screenshot(State(state): State<AppState>, Query(q): Query<Which>) -
 pub async fn stream(Query(q): Query<Which>) -> Response {
     let Some(udid) = q.udid.filter(|u| valid_udid(u)) else { return err(StatusCode::BAD_REQUEST, "udid required") };
     let Some(bin) = axe() else { return err(StatusCode::NOT_FOUND, "AXe isn't installed") };
-    let child = Command::new(bin)
+    let child = crate::sys::async_command(bin)
         .args(["stream-video", "--udid", &udid, "--format", "mjpeg", "--fps", "15", "--quality", "60", "--scale", "0.5"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -420,7 +420,7 @@ async fn screen_points(state: &AppState, udid: &str) -> Option<(f64, f64)> {
     let types = simctl_json(state, &["list", "devicetypes"]).await.ok()?;
     let bundle = types["devicetypes"].as_array()?.iter().find(|t| t["identifier"] == type_id.as_str())?["bundlePath"].as_str()?.to_string();
     let plist = PathBuf::from(bundle).join("Contents/Resources/capabilities.plist");
-    let out = Command::new("plutil").args(["-convert", "json", "-o", "-"]).arg(&plist).output().await.ok()?;
+    let out = crate::sys::async_command("plutil").args(["-convert", "json", "-o", "-"]).arg(&plist).output().await.ok()?;
     let caps: Value = serde_json::from_slice(&out.stdout).ok()?;
     let dims = &caps["capabilities"]["ScreenDimensionsCapability"];
     let scale = dims["main-screen-scale"].as_f64()?;
@@ -481,7 +481,7 @@ pub async fn input(State(state): State<AppState>, Json(req): Json<InputReq>) -> 
         Input::Button { name } => vec!["button".into(), name],
     };
     let _turn = LOCK.lock().await;
-    match Command::new(bin).args(&args).args(["--udid", &req.udid]).stdin(Stdio::null()).output().await {
+    match crate::sys::async_command(bin).args(&args).args(["--udid", &req.udid]).stdin(Stdio::null()).output().await {
         Ok(o) if o.status.success() => Json(json!({ "ok": true })).into_response(),
         Ok(o) => {
             let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
@@ -610,7 +610,7 @@ esac
 
     /// Boots a device the way an agent would, with the fake.
     pub(crate) fn boot(st: &AppState, udid: &str) {
-        assert!(std::process::Command::new(&st.cfg.xcrun).args(["simctl", "boot", udid]).status().unwrap().success());
+        assert!(crate::sys::command(&st.cfg.xcrun).args(["simctl", "boot", udid]).status().unwrap().success());
     }
 
     /// Calls the agent's `simulator_device` tool through Loft's MCP endpoint, as its claude would.
@@ -759,7 +759,7 @@ esac
         let a = crate::tasks::tests::agent(&st, "Builder");
         let b = crate::tasks::tests::agent(&st, "Tester");
         // The user's own device, used last: agents' devices copy its model.
-        let mine = String::from_utf8(std::process::Command::new(&st.cfg.xcrun).args(["simctl", "create", "My iPhone", "com.apple.CoreSimulator.SimDeviceType.iPhone-17"]).output().unwrap().stdout).unwrap();
+        let mine = String::from_utf8(crate::sys::command(&st.cfg.xcrun).args(["simctl", "create", "My iPhone", "com.apple.CoreSimulator.SimDeviceType.iPhone-17"]).output().unwrap().stdout).unwrap();
         let mine = mine.trim().to_string();
         boot(&st, &mine);
 
@@ -839,7 +839,7 @@ esac
         let text = got["content"][0]["text"].as_str().unwrap();
         let udid = st.db.agent_device(&a.id).unwrap().expect("the device was made");
         assert!(text.contains(&udid) && text.contains(&format!("DEVELOPER_DIR={}", beta.display())), "{got}");
-        assert!(std::process::Command::new(&st.cfg.xcrun).args(["simctl", "boot", &udid]).env("DEVELOPER_DIR", &beta).status().unwrap().success());
+        assert!(crate::sys::command(&st.cfg.xcrun).args(["simctl", "boot", &udid]).env("DEVELOPER_DIR", &beta).status().unwrap().success());
         let l = listed(&st).await;
         assert_eq!(l["devices"][0]["udid"], udid.as_str(), "{l}");
         assert!(l["error"].is_null());

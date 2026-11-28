@@ -15,7 +15,6 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 use crate::api::{ApiError, bad};
 use crate::state::AppState;
@@ -201,7 +200,7 @@ async fn run(state: &AppState, text: &str, prompt: &str, effort: Option<&str>, t
     let file = TempFile(dir.join(&name));
     crate::agents::write_private(&file.0, prompt)?;
     // Found the way agents find it: also in Homebrew's and `~/.local/bin` when the service's PATH is short.
-    let mut cmd = Command::new(crate::sys::program(&state.settings.get().claude_bin));
+    let mut cmd = crate::sys::async_command(crate::sys::program(&state.settings.get().claude_bin));
     // No tools, no MCP, none of the user's settings: a single text-in, text-out turn.
     cmd.current_dir(&dir)
         .args(["-p", "--model", "haiku", "--output-format", "text"])
@@ -238,7 +237,7 @@ async fn run(state: &AppState, text: &str, prompt: &str, effort: Option<&str>, t
 /// `text` cleaned by Apple's on-device model. None, for Haiku to clean it, when fm is missing, fails, times out, or
 /// does more than a cleanup: adds words the speaker didn't say (a translation, an answer). The dictation goes on stdin.
 async fn clean_on_device(text: &str) -> Option<String> {
-    let mut child = Command::new(fm_bin())
+    let mut child = crate::sys::async_command(fm_bin())
         .args(["respond", "--no-stream", "--greedy", "--instructions", FM_PROMPT])
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
@@ -335,7 +334,7 @@ pub async fn transcribe(State(state): State<AppState>, Query(q): Query<Transcrib
         }
         return Ok(Json(json!({ "text": "", "final": q.last })));
     }
-    let out = Command::new(&helper).arg(&file.0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).output();
+    let out = crate::sys::async_command(&helper).arg(&file.0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).output();
     let out = tokio::time::timeout(transcribe_timeout(size), out).await.map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "Transcribing timed out.".into()))?;
     let out = out.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("Couldn't start the transcriber: {e}")))?;
     let reason = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -386,7 +385,7 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A quick check's stdout on exit 0, or the first line it wrote on failure (at most 200 characters; empty if none).
 async fn check(bin: &std::path::Path, args: &[&str]) -> Result<String, (Option<i32>, String)> {
-    let out = Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).output();
+    let out = crate::sys::async_command(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).output();
     match tokio::time::timeout(CHECK_TIMEOUT, out).await {
         Err(_) => Err((None, "the check timed out".into())),
         Ok(Err(e)) => Err((None, e.to_string())),

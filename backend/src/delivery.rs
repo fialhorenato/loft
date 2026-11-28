@@ -4570,7 +4570,7 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         let dir = &path;
         let git = |args: &[&str]| {
-            let out = std::process::Command::new("git").args(args).current_dir(dir).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
+            let out = crate::sys::command("git").args(args).current_dir(dir).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
@@ -4595,7 +4595,7 @@ mod tests {
 
         let cmd = reopen_diff(&reviewed_to, "develop", "spec");
         let cmd = cmd.strip_prefix("git fetch origin && ").unwrap();
-        let out = std::process::Command::new("sh").args(["-c", &format!("{cmd} --name-only")]).current_dir(dir).output().unwrap();
+        let out = crate::sys::command("sh").args(["-c", &format!("{cmd} --name-only")]).current_dir(dir).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ticket.txt", "only the spec's own change");
         assert!(git(&["diff", "--name-only", &format!("{reviewed_to}...origin/spec")]).contains("develop.txt"), "the old range had the merge");

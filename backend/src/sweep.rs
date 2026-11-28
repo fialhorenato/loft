@@ -1576,7 +1576,7 @@ mod tests {
 
     fn git(dir: &Path, args: &[&str]) {
         fs::create_dir_all(dir).unwrap();
-        let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        let out = crate::sys::command("git").arg("-C").arg(dir).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
@@ -2263,7 +2263,7 @@ mod tests {
         let deps = deps_by_age(&storage.join("a"));
         let p = deps_plan(&storage);
         let [f] = &p.folders[..] else { panic!("{:?}", p.folders) };
-        let out = std::process::Command::new("sh").args(["-c", &f.command]).output().unwrap();
+        let out = crate::sys::command("sh").args(["-c", &f.command]).output().unwrap();
         assert!(out.status.success(), "{}: {}", f.command, String::from_utf8_lossy(&out.stderr));
         let left: Vec<bool> = ["a.o", "b.o", "c.o", "d.o"].iter().map(|n| deps.join(n).exists()).collect();
         assert_eq!(left, [false, false, true, true], "{}", f.command);
@@ -2655,7 +2655,7 @@ mod tests {
             age(&ws);
         }
         // A detached dev server: a process in a session of its own, recorded as the agent's.
-        let mut cmd = std::process::Command::new("/bin/sleep");
+        let mut cmd = crate::sys::command("/bin/sleep");
         cmd.arg("60");
         unsafe { cmd.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
         let mut dev = cmd.spawn().unwrap();
@@ -2958,7 +2958,7 @@ mod tests {
         /// mklink reads a `/` in a path as an option, so the paths go with backslashes.
         fn junction(link: &Path, target: &Path) {
             let back = |p: &Path| p.to_string_lossy().replace('/', "\\");
-            let out = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(back(link)).arg(back(target)).output().unwrap();
+            let out = crate::sys::command("cmd").args(["/c", "mklink", "/J"]).arg(back(link)).arg(back(target)).output().unwrap();
             assert!(out.status.success(), "mklink: {}", String::from_utf8_lossy(&out.stderr));
         }
 

@@ -287,12 +287,20 @@ fn tool_extensions() -> Vec<String> {
     if cfg!(windows) { run_extensions(std::env::var("PATHEXT").ok()) } else { vec![] }
 }
 
-/// Sets `cmd` to start without a console window on Windows, where a console program started by Loft (which may
-/// have no console of its own) would otherwise flash one up. Elsewhere it does nothing.
-pub fn no_window(cmd: &mut Command) -> &mut Command {
+/// A command that runs `program`, the only way Loft starts one: on Windows it starts without a console window, where
+/// a console program started by Loft (which may have no console of its own, under the logon task) would otherwise
+/// flash one up. Elsewhere it is `Command::new`. A test fails on any other `Command::new` in `src/`.
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut cmd = Command::new(program);
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(cmd, 0x0800_0000); // CREATE_NO_WINDOW
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // CREATE_NO_WINDOW
     cmd
+}
+
+/// [`command`] for tokio.
+pub fn async_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    command(program).into()
 }
 
 /// The extensions Windows runs, lowercased, from `PATHEXT` (`.COM;.EXE;.BAT;.CMD` when unset).
@@ -453,11 +461,36 @@ mod tests {
         #[cfg(windows)]
         {
             let back = |p: &Path| p.to_string_lossy().replace('/', "\\");
-            let out = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(back(&dir.join("link"))).arg(back(&dir.join("sub"))).output().unwrap();
+            let out = command("cmd").args(["/c", "mklink", "/J"]).arg(back(&dir.join("link"))).arg(back(&dir.join("sub"))).output().unwrap();
             assert!(out.status.success(), "mklink: {}", String::from_utf8_lossy(&out.stderr));
         }
         let link = stat(&dir.join("link")).unwrap();
         assert!(!link.dir && !link.file);
+    }
+
+    #[test]
+    fn every_command_starts_through_the_no_window_helper() {
+        // Built in two parts so this test isn't a hit itself.
+        let needles = [concat!("Command", "::new("), concat!("process::Command", " as ")];
+        let helper = concat!("let mut cmd = Command", "::new(program);");
+        let mut hits = vec![];
+        let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for (n, line) in text.lines().enumerate() {
+                        if needles.iter().any(|w| line.contains(w)) && !line.contains(helper) {
+                            hits.push(format!("{}:{}", path.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(hits.is_empty(), "start these with crate::sys::command or async_command, so no console window flashes on Windows: {hits:#?}");
     }
 
     #[test]

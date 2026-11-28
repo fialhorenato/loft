@@ -404,11 +404,10 @@ fn copy_files(from: &Path, to: &Path) -> bool {
 #[cfg_attr(not(unix), allow(dead_code))]
 mod tests {
     use super::*;
-    use std::process::Command;
 
     /// git as an agent's command would run it, without the ceiling Loft (or this test's own run) sets.
     fn git(dir: &Path, args: &[&str]) -> std::process::Output {
-        Command::new("git").args(args).current_dir(dir).env_remove("GIT_CEILING_DIRECTORIES").output().unwrap()
+        crate::sys::command("git").args(args).current_dir(dir).env_remove("GIT_CEILING_DIRECTORIES").output().unwrap()
     }
 
     fn ok(out: std::process::Output) -> String {

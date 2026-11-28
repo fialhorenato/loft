@@ -17,7 +17,6 @@ use axum::Json;
 use axum::extract::State;
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
-use tokio::process::Command;
 
 use crate::state::AppState;
 
@@ -59,7 +58,7 @@ pub(crate) async fn run(home: &Path, probe: &str) -> Value {
         let state = if std::fs::symlink_metadata(&dir).is_err() {
             "missing"
         } else {
-            let mut cmd = Command::new(probe);
+            let mut cmd = crate::sys::async_command(probe);
             cmd.arg(&dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
             match tokio::time::timeout(WAIT, cmd.status()).await {
                 Err(_) => "waiting",
@@ -75,7 +74,7 @@ pub(crate) async fn run(home: &Path, probe: &str) -> Value {
 /// Whether the binary is ad-hoc signed (macOS then remembers its grants only until the next build), and the
 /// identity it is signed with otherwise.
 async fn signature(exe: &Path) -> Option<(bool, Option<String>)> {
-    let out = tokio::time::timeout(WAIT, Command::new("/usr/bin/codesign").arg("-dvv").arg(exe).kill_on_drop(true).output()).await.ok()?.ok()?;
+    let out = tokio::time::timeout(WAIT, crate::sys::async_command("/usr/bin/codesign").arg("-dvv").arg(exe).kill_on_drop(true).output()).await.ok()?.ok()?;
     Some(parse_signature(&String::from_utf8_lossy(&out.stderr)))
 }
 
@@ -183,7 +182,7 @@ impl Requests {
 pub async fn watcher(state: AppState) {
     let Some(exe) = std::env::current_exe().ok().map(|p| p.display().to_string()) else { return };
     loop {
-        let child = Command::new("/usr/bin/log")
+        let child = crate::sys::async_command("/usr/bin/log")
             .args(["stream", "--style", "compact", "--predicate", PREDICATE])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -245,7 +244,7 @@ mod tests {
         assert_eq!(asked, ["/Desktop", "/Documents", "/Downloads", "/Library/Application Support/com.apple.TCC"]);
         // The waiting probe was killed when the check gave up on it.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let left = std::process::Command::new("pgrep").args(["-f", probe.to_str().unwrap()]).output().unwrap();
+        let left = crate::sys::command("pgrep").args(["-f", probe.to_str().unwrap()]).output().unwrap();
         assert!(left.stdout.is_empty(), "probe still running: {}", String::from_utf8_lossy(&left.stdout));
         std::fs::remove_dir_all(&home).ok();
     }

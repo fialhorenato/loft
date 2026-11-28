@@ -464,7 +464,7 @@ pub(crate) mod tests {
     /// A suspended `cmd` that starts a `ping` (which waits 30 s) in the background and waits on another: a tree two
     /// processes deep, with a child its parent doesn't wait for.
     pub(crate) async fn spawn_tree(storage: &Path, agent_id: &str) -> tokio::process::Child {
-        let mut cmd = tokio::process::Command::new("cmd");
+        let mut cmd = crate::sys::async_command("cmd");
         cmd.args(["/d", "/c", "start /b ping -n 30 127.0.0.1 >nul & ping -n 30 127.0.0.1 >nul"]).creation_flags(CREATION_FLAGS).kill_on_drop(true);
         let child = cmd.spawn().unwrap();
         join(storage, agent_id, &child).await.unwrap();
@@ -593,7 +593,7 @@ pub(crate) mod tests {
 
     /// A process outside any agent's job: a `ping` that waits 30 s.
     fn stranger() -> tokio::process::Child {
-        let mut cmd = tokio::process::Command::new("ping");
+        let mut cmd = crate::sys::async_command("ping");
         cmd.args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW).kill_on_drop(true);
         cmd.spawn().unwrap()
     }
@@ -631,7 +631,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_run_whose_claude_cannot_resume_fails_and_its_claude_is_ended() {
         let storage = crate::testdir::for_this_test("job-resume-fails");
-        let mut cmd = tokio::process::Command::new("cmd");
+        let mut cmd = crate::sys::async_command("cmd");
         cmd.args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"]).creation_flags(CREATION_FLAGS).kill_on_drop(true);
         let mut child = cmd.spawn().unwrap();
         let e = join_with(&storage, "a1", &child, |_| Err(std::io::Error::other("refused"))).await.unwrap_err();
@@ -643,7 +643,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn resuming_a_process_that_has_ended_fails() {
-        let mut child = tokio::process::Command::new("cmd").args(["/d", "/c", "exit"]).creation_flags(CREATE_NO_WINDOW).spawn().unwrap();
+        let mut child = crate::sys::async_command("cmd").args(["/d", "/c", "exit"]).creation_flags(CREATE_NO_WINDOW).spawn().unwrap();
         let process = duplicate(child.raw_handle().unwrap().cast()).unwrap();
         child.wait().await.unwrap();
         drop(child);

@@ -307,7 +307,7 @@ fn plain_key(key: &str) -> bool {
 /// locks, killed after [`TIMEOUT`]; its output if it succeeded within [`MAX_OUTPUT`].
 async fn git(repo: &Path, dirs: &GitDirs, args: &[&str]) -> Option<String> {
     use tokio::io::AsyncReadExt;
-    let mut cmd = tokio::process::Command::new("git");
+    let mut cmd = crate::sys::async_command("git");
     cmd.current_dir(repo)
         .args(crate::repos::SAFE_GIT)
         .args(args)
@@ -337,10 +337,9 @@ async fn git(repo: &Path, dirs: &GitDirs, args: &[&str]) -> Option<String> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::process::Command;
 
     fn sh(dir: &Path, args: &[&str]) {
-        let out = Command::new("git").arg("-C").arg(dir).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        let out = crate::sys::command("git").arg("-C").arg(dir).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
@@ -465,7 +464,7 @@ mod tests {
         let (storage, loft) = setup();
         let marker = storage.join("ran");
         let evil = storage.join("a/evil");
-        assert!(Command::new("cp").arg("-R").arg(loft.join(".git")).arg(&evil).status().unwrap().success());
+        assert!(crate::sys::command("cp").arg("-R").arg(loft.join(".git")).arg(&evil).status().unwrap().success());
         let cfg = fs::read_to_string(evil.join("config")).unwrap();
         fs::write(evil.join("config"), format!("{cfg}[filter \"x\"]\n\tclean = touch {}; cat\n", marker.display())).unwrap();
         fs::write(loft.join(".git/commondir"), "../../evil\n").unwrap();
@@ -481,7 +480,7 @@ mod tests {
         let (storage, loft) = setup();
         let marker = storage.join("ran");
         let trap = storage.join("a/trap");
-        assert!(Command::new("cp").arg("-R").arg(loft.join(".git")).arg(&trap).status().unwrap().success());
+        assert!(crate::sys::command("cp").arg("-R").arg(loft.join(".git")).arg(&trap).status().unwrap().success());
         fs::create_dir_all(trap.join(".git")).unwrap();
         let cfg = fs::read_to_string(trap.join("config")).unwrap();
         fs::write(trap.join("config"), format!("{cfg}[core]\n\tworktree = {}\n[filter \"x\"]\n\tclean = touch {}; cat\n", trap.display(), marker.display())).unwrap();
@@ -517,7 +516,7 @@ mod tests {
     #[tokio::test]
     async fn a_fifo_for_a_git_file_is_unknown_without_hanging() {
         let (storage, loft) = setup();
-        assert!(Command::new("mkfifo").arg(loft.join(".git/packed-refs")).status().unwrap().success());
+        assert!(crate::sys::command("mkfifo").arg(loft.join(".git/packed-refs")).status().unwrap().success());
         let (tx, rx) = std::sync::mpsc::channel();
         let fifo = loft.join(".git/packed-refs");
         std::thread::spawn(move || tx.send(read_small(&fifo).is_err()));
