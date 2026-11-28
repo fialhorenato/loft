@@ -572,10 +572,10 @@ export function MemoryTab({ agent }: { agent: Agent }) {
               onClick={() => setOpen((o) => { const n = new Set(o); if (!n.delete(m.id)) n.add(m.id); return n; })}
             >
               <ChevronRight className={cx("mt-0.5 size-3.5 shrink-0 text-fg-3 transition", open.has(m.id) && "rotate-90")} />
-              <span>{m.title}</span>
+              <span className="min-w-0 break-words">{m.title}</span>
             </button>
-            {open.has(m.id) && <div className="mt-1.5 whitespace-pre-wrap pl-5 text-[12.5px] leading-relaxed text-fg-2">{m.content}</div>}
-            <div className="mt-1.5 flex items-center gap-2 pl-5 font-mono text-[10.5px] text-fg-3">
+            {open.has(m.id) && <div className="mt-1.5 whitespace-pre-wrap break-words pl-5 text-[12.5px] leading-relaxed text-fg-2">{m.content}</div>}
+            <div className="mt-1.5 flex flex-wrap items-center gap-2 pl-5 font-mono text-[10.5px] text-fg-3">
               <span>#{m.id}</span>
               <span>{relTime(m.created_at)}</span>
               {m.tags && m.tags.split(",").map((t) => <span key={t} className="chip py-0 text-[10px]">{t.trim()}</span>)}
