@@ -51,7 +51,9 @@ defaults:
 
 jobs:
   # Whether the setup job runs: the files the pull request or the push changed, from the API (no checkout). When they
-  # can't be listed (a new branch, an API error, a push of more files than the compare lists), it runs.
+  # can't be listed (a new branch, an API error, a push of more files than the compare lists), it runs. Besides the
+  # scripts, it runs for the backend files only it checks end to end: the restart by exit (updater.rs, and main.rs
+  # taking LOFT_RESTART_BY_EXIT out of the environment) and loft.db made owner-only at start (settings.rs, owner_only.rs).
   changes:
     name: What changed
     runs-on: ubuntu-latest
@@ -82,7 +84,7 @@ jobs:
             setup=false
             while read -r f; do
               case "$f" in
-                scripts/*|setup.sh|start.sh|dev.sh|site/install.sh|backend/src/updater.rs|backend/Cargo.*|.github/workflows/ci.yml) setup=true ;;
+                scripts/*|setup.sh|start.sh|dev.sh|site/install.sh|backend/src/updater.rs|backend/src/main.rs|backend/src/owner_only.rs|backend/src/settings.rs|backend/Cargo.*|.github/workflows/ci.yml) setup=true ;;
               esac
             done <<< "$files"
           fi
