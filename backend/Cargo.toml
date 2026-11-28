@@ -35,7 +35,7 @@ regex = "1"
 
 # Windows and Linux transcribe with whisper.cpp (whisper.rs); a Mac has Apple's model.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-whisper-rs = "0.14"
+whisper-rs = "0.16"
 
 [profile.dev]
 debug = "line-tables-only"

@@ -110,12 +110,6 @@ jobs:
       - name: Rust stable
         run: rustup update stable --no-self-update && rustup default stable
 
-      # whisper-rs-sys 0.13 generates whisper.cpp's bindings with bindgen 0.71, which gets struct layouts wrong with
-      # libclang 22, the newest on the Linux image: point it at libclang 21.
-      - name: libclang for the voice engine
-        if: runner.os == 'Linux'
-        run: echo "LIBCLANG_PATH=/usr/lib/llvm-21/lib" >> "$GITHUB_ENV"
-
       # Some tests commit in throwaway repos, as on a machine where git knows the user.
       - name: Git identity
         run: |
@@ -181,12 +175,6 @@ jobs:
 
       - name: Rust stable
         run: rustup update stable --no-self-update && rustup default stable
-
-      # whisper-rs-sys 0.13 generates whisper.cpp's bindings with bindgen 0.71, which gets struct layouts wrong with
-      # libclang 22, the newest on the Linux image: point it at libclang 21.
-      - name: libclang for the voice engine
-        if: runner.os == 'Linux'
-        run: echo "LIBCLANG_PATH=/usr/lib/llvm-21/lib" >> "$GITHUB_ENV"
 
       # Its own cache: setup.sh and start.sh build release, the test job debug.
       - name: Restore the release cache

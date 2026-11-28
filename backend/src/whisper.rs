@@ -382,12 +382,12 @@ mod engine {
                 pcm
             };
             state.full(p, pcm).map_err(|e| e.to_string())?;
-            let n = state.full_n_segments().map_err(|e| e.to_string())?;
-            (0..n)
+            (0..state.full_n_segments())
                 .map(|i| {
-                    let text = state.full_get_segment_text(i).map_err(|e| e.to_string())?;
+                    let segment = state.get_segment(i).ok_or("no such segment")?;
+                    let text = segment.to_str().map_err(|e| e.to_string())?.to_string();
                     // Timestamps are in centiseconds: 100 per 16000 samples.
-                    let end = state.full_get_segment_t1(i).map_err(|e| e.to_string())?.max(0) as usize * 160;
+                    let end = segment.end_timestamp().max(0) as usize * 160;
                     Ok(Segment { end, text })
                 })
                 .collect()
