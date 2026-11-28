@@ -1957,7 +1957,7 @@ async fn run_process(
             tracing::warn!("agent {agent_id}: could not record its process session: {e}");
         }
     #[cfg(windows)]
-    if let Err(e) = crate::job::join(&state.cfg.storage_dir, agent_id, &child) {
+    if let Err(e) = crate::job::join(&state.cfg.storage_dir, agent_id, &child).await {
         let _ = child.kill().await;
         anyhow::bail!("failed to start `{}` in the agent's job: {e}", state.settings.get().claude_bin);
     }
@@ -2028,9 +2028,15 @@ async fn run_process(
             }
             _ = kill.notified() => {
                 tracing::info!("agent {agent_id}: stopping run {run_id}: stop or restart asked");
-                // Windows has no SIGTERM for claude to end its background work with: the agent's whole job ends.
+                // Windows has no SIGTERM for claude to end its background work with: the agent's whole job ends,
+                // claude and the tree under it with it.
                 #[cfg(windows)]
-                crate::job::terminate(&state.cfg.storage_dir, agent_id);
+                {
+                    let (storage, id) = (state.cfg.storage_dir.clone(), agent_id.to_string());
+                    let _ = tokio::task::spawn_blocking(move || crate::job::terminate(&storage, &id)).await;
+                    let _ = child.kill().await;
+                }
+                #[cfg(unix)]
                 terminate(state, agent_id, &mut child).await;
                 loft_stopped = true;
                 killed = true;

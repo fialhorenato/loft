@@ -14,22 +14,22 @@
 //! A PID is reused once its process has ended and its last handle is closed, so Loft ends a process only through a
 //! handle it opened and then checked (its start time, or that it started after its parent): while Loft holds that
 //! handle the PID stays that process's.
+//!
+//! These calls block (I/O, and the system's process table in some): async code runs them on tokio's blocking threads.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING, WAIT_TIMEOUT};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
-    Thread32Next,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, UNICODE_STRING, WAIT_TIMEOUT};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, GetProcessTimes, OpenProcess, OpenThread, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread, THREAD_SUSPEND_RESUME,
     TerminateProcess, WaitForSingleObject,
 };
@@ -40,6 +40,16 @@ pub const CREATION_FLAGS: u32 = CREATE_SUSPENDED | CREATE_NO_WINDOW;
 
 /// The exit code of a process Loft ended.
 const STOPPED: u32 = 1;
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// Opens the thread of `process` after `thread` (the first one when `thread` is null), with `access`. Windows has
+    /// had it since Vista, though windows-sys doesn't declare it.
+    fn NtGetNextThread(process: HANDLE, thread: HANDLE, access: u32, attributes: u32, flags: u32, next: *mut HANDLE) -> NTSTATUS;
+}
+
+/// What [`NtGetNextThread`] says after the last thread.
+const STATUS_NO_MORE_ENTRIES: NTSTATUS = 0x8000_001A_u32 as NTSTATUS;
 
 /// A handle, closed when dropped.
 struct Handle(HANDLE);
@@ -84,61 +94,76 @@ fn with_job<R>(storage: &Path, agent_id: &str, create: bool, f: impl FnOnce(&Han
 }
 
 /// Puts the suspended `child` (started with [`CREATION_FLAGS`]) in the agent's job, creating the job if Loft holds
-/// none for it, then lets it run. On an error the child has been ended (the caller still waits on it): suspended, it
-/// would never exit.
-pub fn join(storage: &Path, agent_id: &str, child: &tokio::process::Child) -> std::io::Result<()> {
-    join_with(storage, agent_id, child, resume)
+/// none for it, then lets it run, on a blocking thread. On an error the child has been ended (the caller still waits
+/// on it): suspended, it would never exit.
+pub async fn join(storage: &Path, agent_id: &str, child: &tokio::process::Child) -> std::io::Result<()> {
+    join_with(storage, agent_id, child, resume).await
 }
 
 /// [`join`], resuming the child with `resume`.
-fn join_with(storage: &Path, agent_id: &str, child: &tokio::process::Child, resume: impl FnOnce(u32) -> std::io::Result<()>) -> std::io::Result<()> {
-    let (Some(process), Some(pid)) = (child.raw_handle(), child.id()) else {
-        return Err(std::io::Error::other("claude exited before it started"));
-    };
+async fn join_with(storage: &Path, agent_id: &str, child: &tokio::process::Child, resume: impl FnOnce(&Handle) -> std::io::Result<()> + Send + 'static) -> std::io::Result<()> {
+    // A handle of Loft's own on the child: tokio's closes when the child is dropped, which may come first.
+    let process = child.raw_handle().and_then(|h| duplicate(h.cast())).ok_or_else(|| std::io::Error::other("claude exited before it started"))?;
+    let (storage, agent_id) = (storage.to_path_buf(), agent_id.to_string());
+    tokio::task::spawn_blocking(move || join_blocking(&storage, &agent_id, &process, resume)).await.map_err(std::io::Error::other)?
+}
+
+/// A handle on the process `h` refers to, of Loft's own and with the same access.
+fn duplicate(h: HANDLE) -> Option<Handle> {
+    let mut copy: HANDLE = std::ptr::null_mut();
+    // SAFETY: `h` is open (the caller holds the child), the current process's pseudo handle needs no closing, and an
+    // out pointer.
+    let ok = unsafe { DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &mut copy, 0, 0, DUPLICATE_SAME_ACCESS) } != 0;
+    if ok { Handle::new(copy) } else { None }
+}
+
+fn join_blocking(storage: &Path, agent_id: &str, process: &Handle, resume: impl FnOnce(&Handle) -> std::io::Result<()>) -> std::io::Result<()> {
     let joined = (|| {
         if let Some(dir) = marker(storage, agent_id).parent() {
             std::fs::create_dir_all(dir)?;
         }
         let assign = |job: &Handle| {
-            // SAFETY: both handles are open: the job's is Loft's, the child's is tokio's until the child is dropped.
-            if unsafe { AssignProcessToJobObject(job.0, process.cast()) } != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+            // SAFETY: both handles are Loft's own and open.
+            if unsafe { AssignProcessToJobObject(job.0, process.0) } != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
         };
         with_job(storage, agent_id, true, assign)?.unwrap_or_else(|| Err(std::io::Error::other("no job")))?;
-        resume(pid).map_err(|e| std::io::Error::new(e.kind(), format!("could not resume it: {e}")))
+        resume(process).map_err(|e| std::io::Error::new(e.kind(), format!("could not resume it: {e}")))
     })();
     if let Err(e) = joined {
-        // SAFETY: tokio's handle on the child is open until the child is dropped, and the caller still holds it.
-        unsafe { TerminateProcess(process.cast(), STOPPED) };
+        // SAFETY: Loft's own open handle on the child, with the access tokio's has (all of it).
+        unsafe { TerminateProcess(process.0, STOPPED) };
         return Err(e);
     }
     remember(storage, agent_id);
     Ok(())
 }
 
-/// Resumes the threads of `pid`, which was created suspended. An error if one of them can't be resumed, or it has
-/// none.
-fn resume(pid: u32) -> std::io::Result<()> {
-    // SAFETY: no pointers; the snapshot is closed when `snap` is dropped.
-    let snap = Handle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }).ok_or_else(std::io::Error::last_os_error)?;
-    let mut t = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+/// Resumes the threads of `process` (a handle with query access), which was created suspended: only its own, with no
+/// snapshot of the system's. An error if one of them can't be resumed, or it has none.
+fn resume(process: &Handle) -> std::io::Result<()> {
+    let mut thread: Option<Handle> = None;
     let mut resumed = 0;
-    // SAFETY: an open snapshot and an entry whose `dwSize` is set, as Thread32First/Next ask.
-    let mut more = unsafe { Thread32First(snap.0, &mut t) } != 0;
-    while more {
-        if t.th32OwnerProcessID == pid {
-            // SAFETY: no pointers; the thread's handle is closed when `thread` is dropped.
-            let thread = Handle::new(unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, t.th32ThreadID) }).ok_or_else(std::io::Error::last_os_error)?;
-            // SAFETY: a thread handle opened with THREAD_SUSPEND_RESUME.
-            if unsafe { ResumeThread(thread.0) } == u32::MAX {
-                return Err(std::io::Error::last_os_error());
-            }
-            resumed += 1;
+    loop {
+        let mut next: HANDLE = std::ptr::null_mut();
+        let after = thread.as_ref().map_or(std::ptr::null_mut(), |t| t.0);
+        // SAFETY: an open process handle, the open thread it lists after (or null for its first) and an out pointer.
+        let status = unsafe { NtGetNextThread(process.0, after, THREAD_SUSPEND_RESUME, 0, 0, &mut next) };
+        if status == STATUS_NO_MORE_ENTRIES {
+            break;
         }
-        // SAFETY: as Thread32First above.
-        more = unsafe { Thread32Next(snap.0, &mut t) } != 0;
+        if status < 0 {
+            return Err(std::io::Error::other(format!("could not list its threads (NTSTATUS {status:#x})")));
+        }
+        let t = Handle::new(next).ok_or_else(|| std::io::Error::other("no handle on its thread"))?;
+        // SAFETY: a thread handle opened with THREAD_SUSPEND_RESUME.
+        if unsafe { ResumeThread(t.0) } == u32::MAX {
+            return Err(std::io::Error::last_os_error());
+        }
+        resumed += 1;
+        thread = Some(t);
     }
     if resumed == 0 {
-        return Err(std::io::Error::other(format!("process {pid} has no thread")));
+        return Err(std::io::Error::other("the process has no thread"));
     }
     Ok(())
 }
@@ -223,13 +248,25 @@ pub fn pids(storage: &Path, agent_id: &str) -> Vec<u32> {
     pids
 }
 
-/// Records the agent's processes in its file (see the module docs). A file Loft can't write is logged: after a
-/// restart, the processes it should have recorded are nobody's.
+/// Held while an agent's file is written: a run's start or end and the pruner may record the same agent at once, and
+/// the last to write must be the last to look.
+static RECORDING: Mutex<()> = Mutex::new(());
+
+/// Numbers each write's temporary file, so no two writes share one.
+static WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// Records the agent's processes in its file (see the module docs), when they changed. A file Loft can't write is
+/// logged: after a restart, the processes it should have recorded are nobody's.
 pub fn remember(storage: &Path, agent_id: &str) {
+    let _recording = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
     let text: String = pids(storage, agent_id).into_iter().filter_map(|pid| Some(format!("{pid} {}\n", started(pid)?))).collect();
     let path = marker(storage, agent_id);
-    let tmp = path.with_extension("job.tmp");
+    if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+        return;
+    }
+    let tmp = path.with_extension(format!("job.{}.tmp", WRITES.fetch_add(1, Ordering::Relaxed)));
     if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)) {
+        let _ = std::fs::remove_file(&tmp);
         tracing::warn!("agent {agent_id}: could not record its job's processes in {}: {e}", path.display());
     }
 }
@@ -384,7 +421,7 @@ fn details(pid: u32) -> (Option<String>, Option<String>, u64) {
     // SAFETY: a handle opened for limited queries, a buffer of `len` UTF-16 units and its length in and out.
     let exe = (unsafe { QueryFullProcessImageNameW(p.0, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) } != 0).then(|| String::from_utf16_lossy(&buf[..len as usize]));
     // From 1601 to 1970, in FILETIME's steps.
-    let age = started(pid).map_or(0, |ticks| {
+    let age = created(&p).map_or(0, |ticks| {
         let at = SystemTime::UNIX_EPOCH + Duration::from_nanos(ticks.saturating_sub(116_444_736_000_000_000).saturating_mul(100));
         at.elapsed().map_or(0, |d| d.as_secs())
     });
@@ -426,11 +463,11 @@ pub(crate) mod tests {
 
     /// A suspended `cmd` that starts a `ping` (which waits 30 s) in the background and waits on another: a tree two
     /// processes deep, with a child its parent doesn't wait for.
-    pub(crate) fn spawn_tree(storage: &Path, agent_id: &str) -> tokio::process::Child {
+    pub(crate) async fn spawn_tree(storage: &Path, agent_id: &str) -> tokio::process::Child {
         let mut cmd = tokio::process::Command::new("cmd");
         cmd.args(["/d", "/c", "start /b ping -n 30 127.0.0.1 >nul & ping -n 30 127.0.0.1 >nul"]).creation_flags(CREATION_FLAGS).kill_on_drop(true);
         let child = cmd.spawn().unwrap();
-        join(storage, agent_id, &child).unwrap();
+        join(storage, agent_id, &child).await.unwrap();
         child
     }
 
@@ -449,7 +486,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_tree_a_run_starts_is_in_the_agents_job_and_stopping_ends_it() {
         let storage = crate::testdir::for_this_test("job-tree");
-        let child = spawn_tree(&storage, "a1");
+        let child = spawn_tree(&storage, "a1").await;
         let root = child.id().unwrap();
         let pids = wait_for(&storage, "a1", 3);
         assert!(pids.len() >= 3 && pids.contains(&root), "{pids:?}");
@@ -471,8 +508,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn killing_a_tree_leaves_the_jobs_other_processes() {
         let storage = crate::testdir::for_this_test("job-kill-tree");
-        let first = spawn_tree(&storage, "a1");
-        let second = spawn_tree(&storage, "a1");
+        let first = spawn_tree(&storage, "a1").await;
+        let second = spawn_tree(&storage, "a1").await;
         let (one, two) = (first.id().unwrap(), second.id().unwrap());
         let pids = wait_for(&storage, "a1", 6);
         kill_tree(&storage, "a1", one);
@@ -486,7 +523,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn after_a_restart_the_processes_recorded_are_still_the_agents() {
         let storage = crate::testdir::for_this_test("job-restart");
-        let _child = spawn_tree(&storage, "a1");
+        let _child = spawn_tree(&storage, "a1").await;
         let pids = wait_for(&storage, "a1", 3);
         remember(&storage, "a1");
         // A Loft that restarted holds no handle on the job, so it can't reach it.
@@ -506,6 +543,27 @@ pub(crate) mod tests {
         assert!(super::pids(&storage, "a1").is_empty());
     }
 
+    #[tokio::test]
+    async fn the_agents_file_is_written_only_when_its_processes_change() {
+        let storage = crate::testdir::for_this_test("job-remember");
+        let _child = spawn_tree(&storage, "a1").await;
+        wait_for(&storage, "a1", 3);
+        remember(&storage, "a1");
+        let path = marker(&storage, "a1");
+        let (text, at) = (std::fs::read_to_string(&path).unwrap(), std::fs::metadata(&path).unwrap().modified().unwrap());
+        assert!(text.lines().count() >= 3, "{text:?}");
+        std::thread::sleep(Duration::from_millis(50));
+        remember(&storage, "a1");
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), at, "the same processes were written again");
+        // Once they have ended, the file says so; no temporary file is left behind.
+        terminate(&storage, "a1");
+        crate::agents::tests::until("the job's processes to end", 10, || in_job(&storage, "a1").is_empty()).await;
+        remember(&storage, "a1");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        let files: Vec<String> = std::fs::read_dir(path.parent().unwrap()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(files, vec!["a1.job".to_string()]);
+    }
+
     #[test]
     fn the_table_knows_this_process_and_its_executable() {
         let me = std::process::id();
@@ -522,7 +580,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn each_storage_folder_has_its_own_job_for_an_agent() {
         let (one, two) = (crate::testdir::for_this_test("job-storage-one"), crate::testdir::for_this_test("job-storage-two"));
-        let _child = spawn_tree(&one, "a1");
+        let _child = spawn_tree(&one, "a1").await;
         let pids = wait_for(&one, "a1", 3);
         assert!(pids.len() >= 3, "{pids:?}");
         // A test instance's agent of the same id has no job yet, and gets one of its own.
@@ -575,7 +633,7 @@ pub(crate) mod tests {
         let mut cmd = tokio::process::Command::new("cmd");
         cmd.args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"]).creation_flags(CREATION_FLAGS).kill_on_drop(true);
         let mut child = cmd.spawn().unwrap();
-        let e = join_with(&storage, "a1", &child, |_| Err(std::io::Error::other("refused"))).unwrap_err();
+        let e = join_with(&storage, "a1", &child, |_| Err(std::io::Error::other("refused"))).await.unwrap_err();
         assert!(e.to_string().contains("could not resume it: refused"), "{e}");
         let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await.expect("claude was left suspended").unwrap();
         assert_eq!(status.code(), Some(STOPPED as i32));
@@ -585,12 +643,12 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn resuming_a_process_that_has_ended_fails() {
         let mut child = tokio::process::Command::new("cmd").args(["/d", "/c", "exit"]).creation_flags(CREATE_NO_WINDOW).spawn().unwrap();
-        let pid = child.id().unwrap();
+        let process = duplicate(child.raw_handle().unwrap().cast()).unwrap();
         child.wait().await.unwrap();
         drop(child);
-        assert!(resume(pid).is_err());
+        assert!(resume(&process).is_err());
         // A running one resumes: its threads weren't suspended, which ResumeThread doesn't mind.
         let other = stranger();
-        resume(other.id().unwrap()).unwrap();
+        resume(&duplicate(other.raw_handle().unwrap().cast()).unwrap()).unwrap();
     }
 }

@@ -377,7 +377,8 @@ fn quote(s: &str) -> String {
 /// Drops the records of sessions with no process left, so a session id the system hands out again later isn't
 /// taken for the agent's.
 pub fn prune(storage: &Path) {
-    let alive: HashSet<i32> = table().iter().filter_map(|p| session_of(p.pid)).collect();
+    // Windows has no sessions (see job.rs): none is alive there, and its table isn't read for nothing.
+    let alive: HashSet<i32> = if cfg!(windows) { HashSet::new() } else { table().iter().filter_map(|p| session_of(p.pid)).collect() };
     let Ok(dir) = std::fs::read_dir(storage.join(crate::agents::AGENT_FILES)) else { return };
     for agent in dir.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".sessions")) {
         for e in std::fs::read_dir(agent.path()).into_iter().flatten().flatten() {
@@ -405,14 +406,19 @@ pub async fn pruner(storage: PathBuf) {
     }
 }
 
-/// Stops every process the agent owns, when it is deleted (see [`stop`]): on Windows its whole job ends. Its session
-/// records go now.
+/// Stops every process the agent owns, when it is deleted (see [`stop`]): on Windows, where it owns its job's, its
+/// whole job ends, with no process table to read. Its session records go now.
 pub async fn stop_all(storage: &Path, agent_id: &str) {
+    #[cfg(unix)]
     stop(storage, agent_id, || true, false).await;
     #[cfg(windows)]
     {
-        crate::job::terminate(storage, agent_id);
-        crate::job::forget(storage, agent_id);
+        let (storage, id) = (storage.to_path_buf(), agent_id.to_string());
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::job::terminate(&storage, &id);
+            crate::job::forget(&storage, &id);
+        })
+        .await;
     }
     let _ = tokio::fs::remove_dir_all(sessions_dir(storage, agent_id)).await;
 }
@@ -437,6 +443,11 @@ async fn stop(storage: &Path, agent_id: &str, proceed: impl FnOnce() -> bool + S
             return vec![];
         }
         let owners = Owners::load(&storage, if browsers_only { &[] } else { std::slice::from_ref(&id) });
+        // On Windows the agent owns only its job's processes: none, and the table isn't read.
+        #[cfg(windows)]
+        if !owners.jobs.values().any(|a| *a == id) {
+            return vec![];
+        }
         let me = std::process::id() as i32;
         let targets: Vec<(i32, i32, i32, String)> = table()
             .into_iter()
@@ -452,7 +463,8 @@ async fn stop(storage: &Path, agent_id: &str, proceed: impl FnOnce() -> bool + S
     .await
     .unwrap_or_default();
     let stopped = targets.iter().map(|(pid, _, ppid, command)| (*pid, *ppid, command.clone())).collect();
-    if !targets.is_empty() {
+    // On Windows the first stop ended them.
+    if cfg!(unix) && !targets.is_empty() {
         tokio::spawn(async move {
             tokio::time::sleep(STOP_GRACE).await;
             // Only a process still in the session: the PID may belong to another one by now.
@@ -2259,11 +2271,11 @@ mod job_tests {
         }
 
         /// A ping in the agent's job, as a run's command starts one.
-        fn in_job(storage: &Path, agent_id: &str, exe: &Path, ip: &str) -> tokio::process::Child {
+        async fn in_job(storage: &Path, agent_id: &str, exe: &Path, ip: &str) -> tokio::process::Child {
             let mut cmd = tokio::process::Command::new(exe);
             cmd.args(["-n", "30", ip]).stdout(std::process::Stdio::null()).creation_flags(crate::job::CREATION_FLAGS).kill_on_drop(true);
             let child = cmd.spawn().unwrap();
-            crate::job::join(storage, agent_id, &child).unwrap();
+            crate::job::join(storage, agent_id, &child).await.unwrap();
             child
         }
 
@@ -2290,9 +2302,9 @@ mod job_tests {
             let a = crate::tasks::tests::agent(&st, "Builder");
             let storage = st.cfg.storage_dir.clone();
             // Where `loft kill-as` runs: the agent's command, in its job.
-            let shell = in_job(&storage, &a.id, &ping(), &unique_ip());
+            let shell = in_job(&storage, &a.id, &ping(), &unique_ip()).await;
             let caller = pid_of(&shell);
-            let server = in_job(&storage, &a.id, &ping(), &unique_ip());
+            let server = in_job(&storage, &a.id, &ping(), &unique_ip()).await;
             let pid = pid_of(&server).to_string();
             // Checking it is there stops nothing.
             let v = ask(&st, &a.id, caller, "kill", &["-0", &pid]).await;
@@ -2342,10 +2354,10 @@ mod job_tests {
             let a = crate::tasks::tests::agent(&st, "Builder");
             let b = crate::tasks::tests::agent(&st, "Other");
             let storage = st.cfg.storage_dir.clone();
-            let server = in_job(&storage, &a.id, &ping(), &unique_ip());
+            let server = in_job(&storage, &a.id, &ping(), &unique_ip()).await;
             let pid = pid_of(&server).to_string();
             // A command in another agent's job holding this one's kill URL, Loft itself, and no caller.
-            let elsewhere = in_job(&storage, &b.id, &ping(), &unique_ip());
+            let elsewhere = in_job(&storage, &b.id, &ping(), &unique_ip()).await;
             for caller in [pid_of(&elsewhere), std::process::id() as i32, 0] {
                 let asking = tokio::spawn({
                     let (st, id, pid) = (st.clone(), a.id.clone(), pid.clone());
@@ -2361,7 +2373,7 @@ mod job_tests {
                 assert!(alive(pid_of(&server)), "caller {caller} stopped the agent's server");
             }
             // From its own job, taskkill stops it unasked and says so the way taskkill does.
-            let shell = in_job(&storage, &a.id, &ping(), &unique_ip());
+            let shell = in_job(&storage, &a.id, &ping(), &unique_ip()).await;
             let v = ask(&st, &a.id, pid_of(&shell), "taskkill", &["//F", "//PID", &pid]).await;
             assert_eq!(v["code"], 0, "{v}");
             assert_eq!(v["stdout"], format!("SUCCESS: The process with PID {pid} has been terminated.\n"));
@@ -2380,12 +2392,12 @@ mod job_tests {
             let name = format!("ks{}", unique_ip().replace('.', ""));
             let exe = dir.join(format!("{name}.exe"));
             std::fs::copy(ping(), &exe).unwrap();
-            let shell = in_job(&storage, &a.id, &ping(), &unique_ip());
+            let shell = in_job(&storage, &a.id, &ping(), &unique_ip()).await;
             let caller = pid_of(&shell);
 
             // pkill -f by the command line: the agent's, unasked; the other's, left alone.
             let (mine, theirs) = (unique_ip(), unique_ip());
-            let server = in_job(&storage, &a.id, &exe, &mine);
+            let server = in_job(&storage, &a.id, &exe, &mine).await;
             let other = Outsider::start(&exe, &theirs);
             let v = ask(&st, &a.id, caller, "pkill", &["-f", &mine.replace('.', "\\.")]).await;
             assert_eq!(v["code"], 0, "{v}");
@@ -2397,7 +2409,7 @@ mod job_tests {
 
             // killall by the name, with or without .exe: the agent's stops unasked, the other's waits for the user, who
             // doesn't answer.
-            let again = in_job(&storage, &a.id, &exe, &unique_ip());
+            let again = in_job(&storage, &a.id, &exe, &unique_ip()).await;
             let v = ask(&st, &a.id, caller, "killall", &[&format!("{name}.EXE")]).await;
             assert_eq!(v["code"], 1, "{v}");
             assert!(v["stderr"].as_str().unwrap().contains(&format!("Loft didn't stop {}", other.pid())), "{v}");
@@ -2414,7 +2426,7 @@ mod job_tests {
     #[tokio::test]
     async fn a_process_in_an_agent_s_job_is_the_agent_s_and_deleting_the_agent_ends_its_tree() {
         let storage = crate::testdir::for_this_test("processes-job");
-        let _child = crate::job::tests::spawn_tree(&storage, "a1");
+        let _child = crate::job::tests::spawn_tree(&storage, "a1").await;
         let pids = crate::job::tests::wait_for(&storage, "a1", 3);
         let ids = ["a1".to_string(), "b2".to_string()];
         let live = live_processes(&storage, &ids);
@@ -2432,7 +2444,7 @@ mod job_tests {
     #[tokio::test]
     async fn an_idle_stop_ends_the_agent_s_processes_and_signal_zero_checks_one() {
         let storage = crate::testdir::for_this_test("processes-job-stop");
-        let _child = crate::job::tests::spawn_tree(&storage, "a1");
+        let _child = crate::job::tests::spawn_tree(&storage, "a1").await;
         let pids = crate::job::tests::wait_for(&storage, "a1", 3);
         assert!(signal(pids[0] as i32, 0).is_ok());
         let stopped = stop(&storage, "a1", || true, false).await;
