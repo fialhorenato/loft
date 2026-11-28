@@ -6,30 +6,77 @@
 # serves with Windows' own PATH cut down to what Git for Windows adds (its cmd folder) and comes back after a restart
 # and a crash; when schtasks can't create the task, the task's environment stays as it was; a second checkout that
 # takes the task over must stop the first one's Loft and serve its own. start.sh's Loft must come back after a restart.
-# `scripts/test-setup.sh` from a checkout that was never set up (no .loft/settings.json). Uses $LOFT_PORT (7420). On
-# Windows it changes the machine's PATH in the registry while the task runs, so it needs an administrator (the CI's).
+# `scripts/test-setup.sh` from a checkout that was never set up (no .loft/settings.json). Uses $LOFT_PORT, 7450 by
+# default: not Loft's own 7420 or 7421, so it can run beside the Loft that is already running. It refuses a port that
+# answers, and only ever restarts or kills a Loft it started. On Windows it changes the machine's PATH in the registry
+# while the task runs, so it needs an administrator (the CI's), and refuses a machine that has a logon task named Loft.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
-PORT=${LOFT_PORT:-7420}
+PORT=${LOFT_PORT:-7450}
+export LOFT_PORT=$PORT
 [ -e .loft/settings.json ] && { echo "This checkout is already set up (.loft/settings.json); run the test on a fresh one." >&2; exit 2; }
 case "$(uname -s)" in MINGW*|MSYS*) WINDOWS=1 ;; *) WINDOWS=0 ;; esac
-T=$(mktemp -d); START_PID=""; B=""; WIN_PATH=""
-# Stops the Loft start.sh started: the process listening on $PORT. Loft then exits with a plain code and start.sh ends.
+# curl's 7 is "couldn't connect": anything else (an answer, or a listener that hangs) is something already there.
+curl -s -m 2 -o /dev/null "http://127.0.0.1:$PORT/"
+[ $? = 7 ] || { echo "Something already answers on port $PORT (a running Loft?); run the test with LOFT_PORT set to a free port." >&2; exit 2; }
+# The test installs, stops and deletes the logon task named Loft: one already there is someone's Loft.
+[ "$WINDOWS" = 1 ] && MSYS_NO_PATHCONV=1 schtasks /Query /TN Loft >/dev/null 2>&1 \
+  && { echo "There is already a logon task named Loft, which this test would replace; run the test on a machine without one (the CI)." >&2; exit 2; }
+T=$(mktemp -d); START_PID=""; B=""; WIN_PATH=""; TASK_MADE=0
+# The processes listening on $PORT (Windows pids on Windows).
+listeners() {
+  if [ "$WINDOWS" = 1 ]; then netstat -ano | tr -d '\r' | awk -v p=":$PORT" '$2 ~ p"$" && $4 == "LISTENING" {print $5}' | sort -u
+  else lsof -t -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null; fi
+}
+parent() {
+  if [ "$WINDOWS" = 1 ]; then powershell -NoProfile -NonInteractive -Command "(Get-CimInstance Win32_Process -Filter 'ProcessId=$1').ParentProcessId" 2>/dev/null | tr -d '\r'
+  else ps -o ppid= -p "$1" 2>/dev/null | tr -d ' '; fi
+}
+# Whether process $1 is $2 or runs under it (both Windows pids on Windows), so the test never touches what it didn't start.
+under() {
+  local p=$1 _
+  for _ in $(seq 1 12); do
+    [ -n "$p" ] && [ "$p" != 0 ] && [ "$p" != 1 ] || return 1
+    [ "$p" = "$2" ] && return 0
+    p=$(parent "$p")
+  done
+  return 1
+}
+# The pids listening on $PORT that run under process $1, a pid of this shell's (its Windows pid on Windows).
+ours() {
+  local top=$1 pid
+  [ -n "$top" ] || return 0
+  [ "$WINDOWS" = 1 ] && { top=$(cat "/proc/$top/winpid" 2>/dev/null) || return 0; }
+  for pid in $(listeners); do under "$pid" "$top" && echo "$pid"; done
+}
+# Kills the processes listening on $PORT that run under process $1, as a crash would.
+kill_ours() {
+  local pid
+  for pid in $(ours "$1"); do
+    if [ "$WINDOWS" = 1 ]; then taskkill //F //PID "$pid" >/dev/null 2>&1; else kill "$pid"; fi
+  done
+}
+# Asks the Loft listening on $PORT to restart, if it runs under process $1; fails, sending nothing, if it doesn't.
+restart_ours() {
+  [ -n "$(ours "$1")" ] || { echo "    | port $PORT isn't served by the Loft this test started: no restart sent"; return 1; }
+  local code
+  code=$(curl -s -m 5 -o "$T/restart.out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:$PORT/api/restart")
+  [ "$code" = 200 ] || { echo "    | the restart got $code: $(cat "$T/restart.out" 2>/dev/null)"; return 1; }
+}
+# Stops the Loft start.sh started: run-backend.sh (start.sh became it) stops Loft on SIGTERM and ends.
 stop_loft() {
   [ -n "$START_PID" ] || return 0
-  local pid
-  if [ "$WINDOWS" = 1 ]; then
-    for pid in $(netstat -ano | tr -d '\r' | awk -v p=":$PORT" '$2 ~ p"$" && $4 == "LISTENING" {print $5}' | sort -u); do taskkill //F //PID "$pid" >/dev/null 2>&1; done
-  else
-    for pid in $(lsof -t -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null); do kill "$pid"; done
-  fi
+  kill "$START_PID" 2>/dev/null
+  for _ in $(seq 1 20); do kill -0 "$START_PID" 2>/dev/null || break; sleep 0.5; done
+  # Windows: what didn't stop with it, from start.sh's own tree only.
+  if [ "$WINDOWS" = 1 ] && kill -0 "$START_PID" 2>/dev/null; then taskkill //F //T //PID "$(cat "/proc/$START_PID/winpid")" >/dev/null 2>&1; fi
   wait "$START_PID" 2>/dev/null; START_PID=""
 }
 # Stops the logon task's Loft (run-service.sh with all it started, so it can't start Loft again) in this checkout and
-# the second one, and deletes the task.
+# the second one, and deletes the task: only the one this test made.
 remove_task() {
-  [ "$WINDOWS" = 1 ] && MSYS_NO_PATHCONV=1 schtasks /Query /TN Loft >/dev/null 2>&1 || return 0
+  [ "$TASK_MADE" = 1 ] && MSYS_NO_PATHCONV=1 schtasks /Query /TN Loft >/dev/null 2>&1 || return 0
   local r p
   for r in "$ROOT" ${B:+"$B"}; do
     p=$(cat "$r/.loft/service.pid" 2>/dev/null)
@@ -70,11 +117,10 @@ lines() { grep -c "^$2" "$1" 2>/dev/null; }
 # down, so what logs its exit tells that it stopped.
 grows() { for _ in $(seq 1 "$3"); do [ "$(lines "$1" "$2")" -gt "$4" ] && return 0; sleep 1; done; return 1; }
 
-# A machine without Claude Code (the CI) gets a stand-in that is logged in.
-if ! command -v claude >/dev/null; then
-  mkdir -p "$T/bin"; printf '#!/bin/sh\necho %s\n' "'{\"loggedIn\": true}'" > "$T/bin/claude"; chmod +x "$T/bin/claude"
-  export PATH="$T/bin:$PATH"
-fi
+# A stand-in for Claude Code that is logged in, even on a machine that has it: the run Loft starts on its own (lofty's
+# greeting) ends at once, so the test spends no real run and no run holds the restart up.
+mkdir -p "$T/bin"; printf '#!/bin/sh\necho %s\n' "'{\"loggedIn\": true}'" > "$T/bin/claude"; chmod +x "$T/bin/claude"
+export PATH="$T/bin:$PATH"
 
 # The answers: Enter for no backup, then the projects folder, given as Windows writes it on Windows (C:\Users\…).
 mkdir -p "$T/projects"
@@ -157,7 +203,8 @@ if [ "$WINDOWS" = 1 ] && [ "$rc" = 0 ]; then
   # A standard Git for Windows install adds only its cmd folder (git, but no bash, dirname or mkdir) to Windows' PATH.
   win_path cut '%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem;%SystemRoot%\System32\WindowsPowerShell\v1.0\;'"$(cygpath -w /cmd)"
   check "Windows' PATH is cut down to Windows and Git's cmd folder" "$WIN_PATH" cut
-  # Enter for no backup, then yes to the task.
+  # Enter for no backup, then yes to the task. From here on, a task named Loft is this test's (none was there before).
+  TASK_MADE=1
   printf '\ny\n' | bash setup.sh > "$T/task.log" 2>&1
   check "setup.sh with the logon task succeeds" "$?" 0
   check "it says the task is installed" "$(grep -c '✓ installed (task "Loft"' "$T/task.log")" 1
@@ -194,16 +241,18 @@ if [ "$WINDOWS" = 1 ] && [ "$rc" = 0 ]; then
   check "with nothing left over" "$([ -e .loft/service.env.new ] && echo left || echo none)" none
   check "and the task's Loft comes back" "$(wait_for 60 1 && echo 1 || echo 0)" 1
   [ "$(grep -c "schtasks couldn't create the task" "$T/task3.log")" = 1 ] || sed 's/^/    | /' "$T/task3.log" | tail -n 20
+  # The task's run-service.sh, which runs this test's Loft.
+  svc() { cat .loft/service.pid 2>/dev/null; }
   if answers; then
     log=$LOCALAPPDATA/Loft/loft.log
     # A restart from the web app exits with the restart code: the task starts Loft again right away.
     n=$(lines "$log" 'loft: restarting')
-    curl -s -m 5 -o /dev/null -X POST -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:$PORT/api/restart"
+    restart_ours "$(svc)"
     check "a restart stops Loft with the restart code" "$(grows "$log" 'loft: restarting' 20 "$n" && echo 1 || echo 0)" 1
     check "after a restart, Loft is back" "$(wait_for 60 1 && echo 1 || echo 0)" 1
     # A crash (killed): back after run-service.sh's 10 seconds.
     n=$(lines "$log" 'loft: exited with code')
-    for pid in $(netstat -ano | tr -d '\r' | awk -v p=":$PORT" '$2 ~ p"$" && $4 == "LISTENING" {print $5}' | sort -u); do taskkill //F //PID "$pid" >/dev/null 2>&1; done
+    kill_ours "$(svc)"
     check "a crash stops Loft, not as a restart" "$(grows "$log" 'loft: exited with code' 20 "$n" && echo 1 || echo 0)" 1
     check "after a crash, Loft is back" "$(wait_for 60 1 && echo 1 || echo 0)" 1
     grep '^loft: ' "$log" 2>/dev/null | sed 's/^/    log | /'
@@ -221,7 +270,7 @@ if [ "$WINDOWS" = 1 ] && [ "$rc" = 0 ]; then
       check "the task runs the second checkout's run-service.sh" "$(echo "$xml" | grep -cF "\"$(cygpath -m "$B")/scripts/run-service.sh\"")" 1
       check "this checkout's run-service.sh stopped" "$([ -n "$old" ] && [ ! -e "/proc/$old" ] && echo stopped || echo running)" stopped
       wait_for 60 1
-      pid=$(netstat -ano | tr -d '\r' | awk -v p=":$PORT" '$2 ~ p"$" && $4 == "LISTENING" {print $5}' | sort -u | head -1)
+      pid=$(listeners | head -1)
       exe=$([ -n "$pid" ] && powershell -NoProfile -Command "(Get-Process -Id $pid).Path" 2>/dev/null | tr -d '\r')
       check "the second checkout's Loft serves port $PORT" "$([ -n "$exe" ] && [ "$(cygpath -u "$exe")" -ef "$B/backend/target/release/loft.exe" ] && echo second || echo "${exe:-nothing}")" second
       [ "$(grep -c '✓ installed (task "Loft"' "$T/switch.log")" = 1 ] || sed 's/^/    | /' "$T/switch.log" | tail -n 30
@@ -255,7 +304,7 @@ if [ "$rc" = 0 ]; then
   check "start.sh serves Loft on port $PORT" "$up" 1
   [ "$up" = 1 ] || sed 's/^/    | /' "$T/start.log" | tail -n 30
   if [ "$up" = 1 ]; then
-    curl -s -m 5 -o /dev/null -X POST -H 'Content-Type: application/json' -d '{}' "http://127.0.0.1:$PORT/api/restart"
+    restart_ours "$START_PID"
     stopped=$(grows "$T/start.log" 'loft: restarting' 20 0 && echo 1 || echo 0)
     check "a restart stops start.sh's Loft with the restart code" "$stopped" 1
     check "and start.sh runs it again" "$(serves 120 1 && echo 1 || echo 0)" 1
