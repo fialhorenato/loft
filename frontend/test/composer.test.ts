@@ -8,7 +8,8 @@ const chat = readFileSync(new URL("../src/pages/agents/Chat.tsx", import.meta.ur
 const under = chat.slice(chat.indexOf("One line of the keys people need"), chat.indexOf("est. ${agent.total_cost_usd") + 80);
 
 test("the placeholder is only Message {agent}…", () => {
-  assert.match(chat, /: `Message \$\{agent\.name\}…`\n/);
+  // \r?: a Windows checkout has CRLF line endings.
+  assert.match(chat, /: `Message \$\{agent\.name\}…`\r?\n/);
   assert.doesNotMatch(chat, /for commands, @ to mention/);
 });
 
