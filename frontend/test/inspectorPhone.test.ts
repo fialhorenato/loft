@@ -14,7 +14,7 @@ test("the seven days are a grid that keeps 32px chips where they fit and shrinks
 
 test("the two time inputs shrink inside the card instead of running past it", () => {
   assert.match(quiet, /<div className="flex max-w-full items-center gap-1\.5">/);
-  assert.equal(quiet.match(/<input type="time" className="input w-\[6\.5rem\] min-w-0 py-1"/g)?.length, 2);
+  assert.equal(quiet.match(/<input type="time" className="input w-\[6\.5rem\] min-w-0 px-2 py-1"/g)?.length, 2);
 });
 
 test("a memory's title and details break long words, and its tags wrap", () => {

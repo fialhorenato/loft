@@ -43,9 +43,9 @@ export function QuietHours({ value, onChange, interval }: { value: QuietWindow[]
               </div>
               {w.days.length === 0 && <span className="text-[11px] text-fg-3">Never wakes on its own</span>}
               <div className="flex max-w-full items-center gap-1.5">
-                <input type="time" className="input w-[6.5rem] min-w-0 py-1" value={w.start} onChange={(e) => e.target.value && update(i, { start: e.target.value })} />
+                <input type="time" className="input w-[6.5rem] min-w-0 px-2 py-1" value={w.start} onChange={(e) => e.target.value && update(i, { start: e.target.value })} />
                 <span className="text-fg-3">–</span>
-                <input type="time" className="input w-[6.5rem] min-w-0 py-1" value={w.end} onChange={(e) => e.target.value && update(i, { end: e.target.value })} />
+                <input type="time" className="input w-[6.5rem] min-w-0 px-2 py-1" value={w.end} onChange={(e) => e.target.value && update(i, { end: e.target.value })} />
               </div>
               {value.length > 1 && (
                 <button type="button" className="btn-ghost ml-auto p-1" title="Remove hours" onClick={() => onChange(value.filter((_, j) => j !== i))}>
