@@ -47,6 +47,92 @@ pub fn ctime(m: &std::fs::Metadata) -> std::time::SystemTime {
     m.created().unwrap_or(std::time::SystemTime::UNIX_EPOCH)
 }
 
+/// What one look at a path tells, the path as itself: a link, not what it points at.
+#[derive(Debug, Clone, Copy)]
+pub struct Stat {
+    /// A real folder: not a link to one, nor a Windows junction.
+    pub dir: bool,
+    /// A plain file.
+    pub file: bool,
+    /// The disk space it takes: its blocks on Unix, its length on Windows.
+    pub bytes: u64,
+    pub modified: Option<std::time::SystemTime>,
+    /// How many hard links it has.
+    pub links: u64,
+    /// (device or volume, inode or file id), the same for each of its links. None when Windows couldn't open it.
+    pub id: Option<(u64, u64)>,
+}
+
+/// [`Stat`] of `path`, links not followed. On Windows it opens the file once, for its attributes only (which any
+/// sharing allows), and asks the handle everything; one that can't be opened falls back to its folder listing's
+/// metadata, with one link and no id.
+pub fn stat(path: &Path) -> std::io::Result<Stat> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = path.symlink_metadata()?;
+        Ok(Stat { dir: m.is_dir(), file: m.is_file(), bytes: m.blocks() * 512, modified: m.modified().ok(), links: m.nlink(), id: Some((m.dev(), m.ino())) })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem as fs;
+        let info = std::fs::OpenOptions::new()
+            .access_mode(fs::FILE_READ_ATTRIBUTES)
+            .share_mode(fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE)
+            .custom_flags(fs::FILE_FLAG_OPEN_REPARSE_POINT | fs::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()
+            .and_then(|f| file_info(f.as_raw_handle()));
+        let Some(i) = info else {
+            let m = path.symlink_metadata()?;
+            return Ok(Stat { dir: m.is_dir(), file: m.is_file(), bytes: m.len(), modified: m.modified().ok(), links: 1, id: None });
+        };
+        let wide = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+        let attrs = i.dwFileAttributes;
+        let (folder, link) = (attrs & fs::FILE_ATTRIBUTE_DIRECTORY != 0, attrs & fs::FILE_ATTRIBUTE_REPARSE_POINT != 0);
+        Ok(Stat {
+            dir: folder && !link,
+            file: !folder && !link,
+            bytes: wide(i.nFileSizeHigh, i.nFileSizeLow),
+            modified: from_filetime(wide(i.ftLastWriteTime.dwHighDateTime, i.ftLastWriteTime.dwLowDateTime)),
+            links: i.nNumberOfLinks.into(),
+            id: Some((i.dwVolumeSerialNumber.into(), wide(i.nFileIndexHigh, i.nFileIndexLow))),
+        })
+    }
+}
+
+/// What Windows knows of an open file: attributes, times, size, links and id, in one call.
+#[cfg(windows)]
+pub fn file_info(h: std::os::windows::io::RawHandle) -> Option<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    let mut i: fs::BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: an open handle and an out pointer.
+    (unsafe { fs::GetFileInformationByHandle(h, &mut i) } != 0).then_some(i)
+}
+
+/// Whether `a` and `b` are names of one file (hard links).
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    match (stat(a).map(|s| s.id), stat(b).map(|s| s.id)) {
+        (Ok(Some(a)), Ok(Some(b))) => a == b,
+        _ => false,
+    }
+}
+
+/// A Windows file time (100 ns ticks since 1601) as a [`std::time::SystemTime`], the value std's metadata gives;
+/// None for 0, a time the file system doesn't keep.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn from_filetime(ticks: u64) -> Option<std::time::SystemTime> {
+    use std::time::{Duration, SystemTime};
+    const UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+    let ticks_as = |t: u64| Duration::new(t / 10_000_000, (t % 10_000_000) as u32 * 100);
+    match ticks {
+        0 => None,
+        t if t >= UNIX_EPOCH => SystemTime::UNIX_EPOCH.checked_add(ticks_as(t - UNIX_EPOCH)),
+        t => SystemTime::UNIX_EPOCH.checked_sub(ticks_as(UNIX_EPOCH - t)),
+    }
+}
+
 /// [`std::fs::canonicalize`] without the `\\?\` prefix Windows puts on it: the path as the user, Claude Code (which
 /// names a session's folder after it, for `/resume`) and the agents' prompts know it.
 pub fn canonical(p: impl AsRef<Path>) -> std::io::Result<PathBuf> {
@@ -288,6 +374,47 @@ mod tests {
         let dir = crate::testdir::for_this_test("sys-canonical");
         let real = canonical(dir.join(".")).unwrap();
         assert!(real.is_absolute() && real.is_dir() && !real.to_string_lossy().starts_with(r"\\?\"), "{}", real.display());
+    }
+
+    #[test]
+    fn windows_file_times_read_as_std_reads_them() {
+        use std::time::{Duration, SystemTime};
+        assert_eq!(from_filetime(0), None);
+        assert_eq!(from_filetime(116_444_736_000_000_000), Some(SystemTime::UNIX_EPOCH));
+        // 2026-11-28 12:00:00.1234567 UTC, to the tick.
+        assert_eq!(from_filetime(134_403_408_001_234_567), Some(SystemTime::UNIX_EPOCH + Duration::new(1_795_867_200, 123_456_700)));
+        assert_eq!(from_filetime(116_444_735_990_000_000), SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_stat_tells_what_std_metadata_does_and_the_links_and_id_too() {
+        let dir = crate::testdir::for_this_test("sys-stat");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("f"), vec![b'x'; 5000]).unwrap();
+        std::fs::hard_link(dir.join("f"), dir.join("g")).unwrap();
+        let (f, m) = (stat(&dir.join("f")).unwrap(), std::fs::symlink_metadata(dir.join("f")).unwrap());
+        assert!(f.file && !f.dir);
+        assert_eq!((f.links, f.modified), (2, m.modified().ok()));
+        assert!(f.bytes >= if cfg!(windows) { 5000 } else { 4096 }, "{}", f.bytes);
+        assert!(f.id.is_some() && f.id == stat(&dir.join("g")).unwrap().id);
+        assert!(same_file(&dir.join("f"), &dir.join("g")));
+        std::fs::write(dir.join("other"), "x").unwrap();
+        assert!(!same_file(&dir.join("f"), &dir.join("other")));
+        assert!(!same_file(&dir.join("f"), &dir.join("gone")));
+        let sub = stat(&dir.join("sub")).unwrap();
+        assert!(sub.dir && !sub.file);
+        assert!(stat(&dir.join("gone")).is_err());
+        // A link to a folder is the link, not the folder.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("sub"), dir.join("link")).unwrap();
+        #[cfg(windows)]
+        {
+            let back = |p: &Path| p.to_string_lossy().replace('/', "\\");
+            let out = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(back(&dir.join("link"))).arg(back(&dir.join("sub"))).output().unwrap();
+            assert!(out.status.success(), "mklink: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let link = stat(&dir.join("link")).unwrap();
+        assert!(!link.dir && !link.file);
     }
 
     #[test]

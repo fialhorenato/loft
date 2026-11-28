@@ -8,7 +8,8 @@ folder, with its settings in `.loft/settings.json`. It backs both up on its own 
 - **How:** SQLite's `VACUUM INTO`, a consistent copy while Loft writes, then `PRAGMA integrity_check` on the copy.
 - **Where:** `Loft/backups` in the system's data folder (`~/Library/Application Support` on a Mac, `%APPDATA%` on
   Windows, `$XDG_DATA_HOME` or `~/.local/share` on Linux; Linux used `~/Library/Application Support` before, and
-  Loft moves that folder to the new place on its first start when the new one doesn't exist yet), or the folder set in Settings → Backups (a full
+  Loft moves that folder to the new place on its first start when the new one doesn't exist yet; when it can't, as
+  on another disk, it copies the backups there instead, and if that fails too they stay put and keep being pruned), or the folder set in Settings → Backups (a full
   path outside the Loft folder and outside any git repository, symlinks resolved, such as an external disk or an iCloud Drive folder). Settings offers
   **iCloud Drive** in one click, on the web and the iPhone: `~/Library/Mobile Documents/com~apple~CloudDocs/Loft backups`,
   when iCloud Drive is on (`GET /api/backups`'s `icloud`). Each backup is a folder

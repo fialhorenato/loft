@@ -200,7 +200,8 @@ async fn run(state: &AppState, text: &str, prompt: &str, effort: Option<&str>, t
     let name = std::path::Path::new("loft-voice").join(format!("{}.md", uuid::Uuid::new_v4()));
     let file = TempFile(dir.join(&name));
     crate::agents::write_private(&file.0, prompt)?;
-    let mut cmd = Command::new(state.settings.get().claude_bin);
+    // Found the way agents find it: also in Homebrew's and `~/.local/bin` when the service's PATH is short.
+    let mut cmd = Command::new(crate::sys::program(&state.settings.get().claude_bin));
     // No tools, no MCP, none of the user's settings: a single text-in, text-out turn.
     cmd.current_dir(&dir)
         .args(["-p", "--model", "haiku", "--output-format", "text"])

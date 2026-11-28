@@ -70,27 +70,73 @@ pub fn dir(s: &crate::settings::Settings) -> PathBuf {
 /// Where Linux kept the default backups folder before it moved to the system's data folder (under the home folder).
 const OLD_LINUX_DIR: &str = "Library/Application Support/Loft/backups";
 
+/// The old Linux default folder (`OLD_LINUX_DIR`), on Linux when Settings names no backups folder: whether or not it's
+/// still there.
+fn old_default(settings: &crate::settings::Settings) -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") || !settings.backup_dir.trim().is_empty() {
+        return None;
+    }
+    dirs::home_dir().map(|home| home.join(OLD_LINUX_DIR))
+}
+
 /// On Linux, moves the default backups folder from where it used to be to where it is now, once: when the old one
 /// exists and the new one doesn't yet, so retention and restore-backup.sh see the backups made before.
 fn move_old_default(settings: &crate::settings::Settings) {
-    if !cfg!(target_os = "linux") || !settings.backup_dir.trim().is_empty() {
-        return;
-    }
-    if let Some(home) = dirs::home_dir() {
-        move_old(&home.join(OLD_LINUX_DIR), &dir(settings));
+    if let Some(old) = old_default(settings) {
+        move_old(&old, &dir(settings), |from, to| std::fs::rename(from, to));
     }
 }
 
-/// Moves the folder `old` to `new` when `old` is a folder and nothing is at `new` yet.
-fn move_old(old: &Path, new: &Path) {
+/// Moves the folder `old` to `new` when `old` is a folder and nothing is at `new` yet. When `rename` can't (`new` on
+/// another disk), the backups in `old` are copied to `new` and deleted from `old`; when that fails too, they stay in
+/// `old`, which each backup then prunes as well (`run`).
+fn move_old(old: &Path, new: &Path, rename: impl Fn(&Path, &Path) -> std::io::Result<()>) {
     if !old.is_dir() || std::fs::symlink_metadata(new).is_ok() {
         return;
     }
-    let moved = new.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::rename(old, new));
-    match moved {
-        Ok(()) => tracing::info!("moved the backups folder from {} to {}", old.display(), new.display()),
-        Err(e) => tracing::warn!("couldn't move the backups folder from {} to {}: {e}", old.display(), new.display()),
+    let Err(e) = new.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| rename(old, new)) else {
+        tracing::info!("moved the backups folder from {} to {}", old.display(), new.display());
+        return;
+    };
+    let (o, n) = (old.display(), new.display());
+    match copy_backups(old, new) {
+        Ok(count) => tracing::info!("couldn't move the backups folder from {o} to {n} ({e}), so copied its {count} backups there and deleted them from {o}"),
+        Err(c) => tracing::warn!("couldn't move the backups folder from {o} to {n} ({e}) nor copy its backups there ({c:#}): they stay in {o}, which is still pruned"),
     }
+}
+
+/// Copies the backups in `old` to the new folder `new`, all or none, then deletes them from `old`, and `old` itself
+/// once nothing else is in it. How many it copied.
+fn copy_backups(old: &Path, new: &Path) -> Result<usize> {
+    let partial = new.with_extension("partial");
+    let _ = std::fs::remove_dir_all(&partial);
+    let copied = (|| -> Result<Vec<PathBuf>> {
+        crate::owner_only::create_dir(&partial, false).with_context(|| format!("can't create {}", partial.display()))?;
+        let mut copied = vec![];
+        for at in list(old) {
+            let name = at.format(NAME).to_string();
+            let (from, to) = (old.join(&name), partial.join(&name));
+            crate::owner_only::create_dir(&to, false)?;
+            for f in std::fs::read_dir(&from)?.flatten().filter(|f| f.file_type().is_ok_and(|t| t.is_file())) {
+                let file = to.join(f.file_name());
+                std::fs::copy(f.path(), &file).with_context(|| format!("can't copy {}", f.path().display()))?;
+                crate::owner_only::file(&file)?;
+            }
+            copied.push(from);
+        }
+        std::fs::rename(&partial, new)?;
+        Ok(copied)
+    })()
+    .inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&partial);
+    })?;
+    for from in &copied {
+        if let Err(e) = std::fs::remove_dir_all(from) {
+            tracing::warn!("couldn't delete {} after copying it to {}: {e}", from.display(), new.display());
+        }
+    }
+    let _ = std::fs::remove_dir(old);
+    Ok(copied.len())
 }
 
 /// The iCloud Drive choice for this Mac's user: iCloud Drive is Mac-only.
@@ -247,7 +293,10 @@ static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Makes a backup now and prunes old ones, then records the result for Settings and Needs you.
 pub async fn run(state: &AppState) -> Status {
     let _one = RUNNING.lock().await;
-    let root = dir(&state.settings.get());
+    let (root, old) = {
+        let s = state.settings.get();
+        (dir(&s), old_default(&s))
+    };
     let db = state.db.path().unwrap_or_default();
     let settings = db.with_file_name("settings.json");
     let loft = [state.cfg.root.clone(), state.cfg.storage_dir.clone()];
@@ -262,6 +311,10 @@ pub async fn run(state: &AppState) -> Status {
             };
             if made.is_ok() {
                 prune(&root);
+                // Backups left in the old Linux default folder, when Loft couldn't move them (see move_old).
+                if let Some(old) = old.filter(|o| o.is_dir()) {
+                    prune(&old);
+                }
             }
             (made, newest(&root))
         })
@@ -361,17 +414,55 @@ mod tests {
         let (old, new) = (d.join("home/Library/Application Support/Loft/backups"), d.join("data/Loft/backups"));
         std::fs::create_dir_all(old.join("2026-11-08_031500")).unwrap();
         std::fs::write(old.join("2026-11-08_031500/loft.db"), "db").unwrap();
-        move_old(&old, &new);
+        move_old(&old, &new, |a, b| std::fs::rename(a, b));
         assert!(!old.exists());
         assert_eq!(std::fs::read_to_string(new.join("2026-11-08_031500/loft.db")).unwrap(), "db");
         // A new folder already there (backups made since) is left alone, as is the old one then.
         std::fs::create_dir_all(old.join("2026-11-01_031500")).unwrap();
-        move_old(&old, &new);
+        move_old(&old, &new, |a, b| std::fs::rename(a, b));
         assert!(old.join("2026-11-01_031500").is_dir() && !new.join("2026-11-01_031500").exists());
         // No old folder: nothing happens.
         let none = d.join("nothing");
-        move_old(&none, &d.join("other"));
+        move_old(&none, &d.join("other"), |a, b| std::fs::rename(a, b));
         assert!(!d.join("other").exists());
+    }
+
+    #[test]
+    fn when_the_old_folder_cant_be_renamed_its_backups_are_copied() {
+        let d = temp();
+        let (old, new) = (d.join("home/Library/Application Support/Loft/backups"), d.join("data/Loft/backups"));
+        let names = ["2026-11-01_031500", "2026-11-08_031500"];
+        for name in names {
+            std::fs::create_dir_all(old.join(name)).unwrap();
+            std::fs::write(old.join(name).join("loft.db"), name).unwrap();
+            std::fs::write(old.join(name).join("settings.json"), "{}").unwrap();
+        }
+        std::fs::write(old.join("notes.txt"), "mine").unwrap();
+        let other_disk = |_: &Path, _: &Path| Err(std::io::Error::other("Invalid cross-device link"));
+        move_old(&old, &new, other_disk);
+        for name in names {
+            assert_eq!(std::fs::read_to_string(new.join(name).join("loft.db")).unwrap(), name);
+            assert_eq!(std::fs::read_to_string(new.join(name).join("settings.json")).unwrap(), "{}");
+            assert!(!old.join(name).exists(), "deleted from the old folder once copied");
+            #[cfg(unix)]
+            assert_eq!((mode(&new), mode(&new.join(name)), mode(&new.join(name).join("loft.db"))), (0o700, 0o700, 0o600));
+        }
+        // Anything else stays where it was, and so does the folder holding it.
+        assert_eq!(std::fs::read_to_string(old.join("notes.txt")).unwrap(), "mine");
+        assert!(!new.with_extension("partial").exists());
+
+        // A copy that can't finish leaves no half-made folder, and the backups where they were (pruned there).
+        let (old, new) = (d.join("old2"), d.join("taken"));
+        std::fs::create_dir_all(old.join(names[0])).unwrap();
+        std::fs::write(old.join(names[0]).join("loft.db"), "db").unwrap();
+        std::fs::create_dir_all(new.join("something")).unwrap();
+        assert!(copy_backups(&old, &new).is_err());
+        assert!(!new.with_extension("partial").exists() && !new.join(names[0]).exists());
+        assert_eq!(std::fs::read_to_string(old.join(names[0]).join("loft.db")).unwrap(), "db");
+        // Nor when the new folder's parent can't be made: nothing moves.
+        std::fs::write(d.join("file"), "").unwrap();
+        move_old(&old, &d.join("file/backups"), other_disk);
+        assert!(old.join(names[0]).join("loft.db").is_file());
     }
 
     /// A state whose backups go to a temp folder, never the real one.

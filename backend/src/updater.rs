@@ -256,31 +256,9 @@ fn names_of(exe: &Path) -> Vec<PathBuf> {
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.extension() == exe.extension() && p.file_stem().is_some_and(|s| s.to_string_lossy().starts_with(&prefix)))
-            .filter(|p| same_file(p, exe)),
+            .filter(|p| crate::sys::same_file(p, exe)),
     );
     names
-}
-
-/// Whether `a` and `b` are names of one file (hard links).
-#[cfg(unix)]
-fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
-        _ => false,
-    }
-}
-
-#[cfg(windows)]
-fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
-    let id = |p: &Path| {
-        let f = std::fs::File::open(p).ok()?;
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        (unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } != 0).then_some((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
-    };
-    id(a).is_some_and(|a| id(b) == Some(a))
 }
 
 /// The names an update moved aside, as (name, set-aside name).
@@ -810,7 +788,7 @@ mod tests {
         super::set_aside(&exe).unwrap().restore();
         assert_eq!(read(exe.clone()), "running", "a restart runs the build that was running");
         assert_eq!(read(release.join("deps/loft-abc.exe")), "running");
-        assert!(super::same_file(&exe, &release.join("deps/loft-abc.exe")));
+        assert!(crate::sys::same_file(&exe, &release.join("deps/loft-abc.exe")));
         assert!(!release.join("loft.old.exe").exists() && !release.join("deps/loft.old.exe").exists());
     }
 
