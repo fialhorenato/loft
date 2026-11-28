@@ -1045,11 +1045,11 @@ fn trim_deps(root: &Path, id: &str, shared: &Path, mut total: u64, now: SystemTi
     let mut old = vec![];
     for (_, deps) in subdirs(shared).flat_map(|(_, profile)| subdirs(&profile).collect::<Vec<_>>()).filter(|(name, _)| name == "deps") {
         for e in std::fs::read_dir(&deps).into_iter().flatten().flatten() {
-            let Ok(m) = e.path().symlink_metadata() else { continue };
-            let Ok(t) = m.modified() else { continue };
+            let Ok(s) = crate::sys::stat(&e.path()) else { continue };
+            let Some(t) = s.modified else { continue };
             // A file with another link frees nothing (cargo links each binary into its profile too), so it stays.
-            if m.is_file() && hard_links(&e.path(), &m).0 == 1 && now.duration_since(t).unwrap_or_default() >= DEPS_OLD {
-                old.push((t, deps.clone(), e.path(), on_disk(&m)));
+            if s.file && s.links == 1 && now.duration_since(t).unwrap_or_default() >= DEPS_OLD {
+                old.push((t, deps.clone(), e.path(), s.bytes));
             }
         }
     }
@@ -1375,12 +1375,6 @@ mod win {
             .open(path)
     }
 
-    pub fn file_info(h: std::os::windows::io::RawHandle) -> Option<fs::BY_HANDLE_FILE_INFORMATION> {
-        let mut i: fs::BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: an open handle and an out pointer.
-        (unsafe { fs::GetFileInformationByHandle(h as HANDLE, &mut i) } != 0).then_some(i)
-    }
-
     fn is_folder(attrs: u32) -> bool {
         attrs & fs::FILE_ATTRIBUTE_DIRECTORY != 0 && attrs & fs::FILE_ATTRIBUTE_REPARSE_POINT == 0
     }
@@ -1389,7 +1383,7 @@ mod win {
     /// link in its place (reading its list counts for sharing; a process's working folder doesn't stop it).
     pub fn hold(dir: &Path) -> Result<File, String> {
         let f = open(dir, fs::FILE_LIST_DIRECTORY | fs::FILE_READ_ATTRIBUTES, fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE).map_err(|e| e.to_string())?;
-        match file_info(f.as_raw_handle()) {
+        match crate::sys::file_info(f.as_raw_handle()) {
             Some(i) if is_folder(i.dwFileAttributes) => Ok(f),
             Some(_) => Err("symlink".into()),
             None => Err(std::io::Error::last_os_error().to_string()),
@@ -1404,7 +1398,7 @@ mod win {
             Ok(f) => f,
             Err(e) => return left.add(path, e),
         };
-        let Some(info) = file_info(f.as_raw_handle()) else { return left.add(path, std::io::Error::last_os_error()) };
+        let Some(info) = crate::sys::file_info(f.as_raw_handle()) else { return left.add(path, std::io::Error::last_os_error()) };
         if is_folder(info.dwFileAttributes) {
             let before = left.count;
             match std::fs::read_dir(path).and_then(|d| d.map(|e| e.map(|e| e.path())).collect::<Result<Vec<_>, _>>()) {
@@ -1544,57 +1538,20 @@ fn du(path: &Path) -> (u64, Option<SystemTime>) {
 }
 
 /// `du` of `path`, leaving each file with hard links in `links` by (device, inode): links seen, links it has, size.
+/// Each entry is looked at once, which on Windows is one open of it.
 fn du_in(path: &Path, links: &mut HashMap<(u64, u64), (u64, u64, u64)>) -> (u64, Option<SystemTime>) {
-    let Ok(meta) = path.symlink_metadata() else { return (0, None) };
-    let n = on_disk(&meta);
-    if !meta.is_dir() {
-        if let (nlink @ 2.., id) = hard_links(path, &meta) {
-            links.entry(id).or_insert((0, nlink, n)).0 += 1;
-            return (0, meta.modified().ok());
+    let Ok(s) = crate::sys::stat(path) else { return (0, None) };
+    if !s.dir {
+        if let (nlink @ 2.., Some(id)) = (s.links, s.id) {
+            links.entry(id).or_insert((0, nlink, s.bytes)).0 += 1;
+            return (0, s.modified);
         }
-        return (n, meta.modified().ok());
+        return (s.bytes, s.modified);
     }
-    std::fs::read_dir(path).into_iter().flatten().flatten().fold((n, None), |(n, newest), e| {
+    std::fs::read_dir(path).into_iter().flatten().flatten().fold((s.bytes, None), |(n, newest), e| {
         let (b, t) = du_in(&e.path(), links);
         (n + b, newest.max(t))
     })
-}
-
-/// The disk space a file takes: its blocks on Unix, its length on Windows.
-fn on_disk(m: &std::fs::Metadata) -> u64 {
-    #[cfg(unix)]
-    return std::os::unix::fs::MetadataExt::blocks(m) * 512;
-    #[cfg(not(unix))]
-    m.len()
-}
-
-/// How many hard links a file has, and its (volume, file id), the same for each of its links.
-fn hard_links(path: &Path, m: &std::fs::Metadata) -> (u64, (u64, u64)) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let _ = path;
-        (m.nlink(), (m.dev(), m.ino()))
-    }
-    // Windows' metadata from a folder listing doesn't have them: they are asked of the file, opened as itself
-    // (not what a link points at) for its attributes only. One that can't be opened counts as having one link.
-    #[cfg(windows)]
-    {
-        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-        use windows_sys::Win32::Storage::FileSystem as fs;
-        let _ = m;
-        let info = std::fs::OpenOptions::new()
-            .access_mode(fs::FILE_READ_ATTRIBUTES)
-            .share_mode(fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE)
-            .custom_flags(fs::FILE_FLAG_OPEN_REPARSE_POINT | fs::FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)
-            .ok()
-            .and_then(|f| win::file_info(f.as_raw_handle()));
-        match info {
-            Some(i) => (i.nNumberOfLinks.into(), (i.dwVolumeSerialNumber.into(), (u64::from(i.nFileIndexHigh) << 32) | u64::from(i.nFileIndexLow))),
-            None => (1, (0, 0)),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -3032,9 +2989,9 @@ mod tests {
             fs::create_dir_all(root.join("b")).unwrap();
             fs::write(root.join("a/deps/x.rlib"), vec![b'x'; 5000]).unwrap();
             fs::hard_link(root.join("a/deps/x.rlib"), root.join("a/x")).unwrap();
-            let m = fs::symlink_metadata(root.join("a/x")).unwrap();
-            let (n, id) = hard_links(&root.join("a/x"), &m);
-            assert_eq!((n, id), (2, hard_links(&root.join("a/deps/x.rlib"), &m).1));
+            let (x, rlib) = (crate::sys::stat(&root.join("a/x")).unwrap(), crate::sys::stat(&root.join("a/deps/x.rlib")).unwrap());
+            assert_eq!((x.links, x.bytes, x.file, x.dir), (2, 5000, true, false));
+            assert!(x.id.is_some() && x.id == rlib.id, "{:?} {:?}", x.id, rlib.id);
             assert_eq!(du(&root.join("a")).0, 5000, "both links inside: once");
             assert_eq!(du(&root.join("a/deps")).0, 0, "its other link stays");
             fs::write(root.join("b/y"), vec![b'y'; 300]).unwrap();
