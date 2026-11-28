@@ -23,8 +23,9 @@ export function fmtInterval(min: number): string {
 
 export const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
-/** "Mon–Fri", "Sat, Sun", "Mon, Wed–Fri". */
+/** "Mon–Fri", "Sat, Sun", "Mon, Wed–Fri"; "Every day" for all seven. */
 export function fmtDays(days: number[]): string {
+  if (new Set(days).size === 7) return "Every day";
   const parts: string[] = [];
   for (let i = 0; i < days.length; ) {
     let j = i;
@@ -39,7 +40,7 @@ export function fmtDays(days: number[]): string {
 export function fmtQuiet(windows: QuietWindow[]): string {
   const days = windows.filter((w) => w.days.length > 0);
   if (!days.length) return "Never wakes on its own";
-  return "Works " + days.map((w) => `${fmtDays(w.days)} ${w.start === w.end ? "all day" : `${w.start}–${w.end}`}`).join("; ");
+  return "Works " + days.map((w) => `${fmtDays(w.days)} ${w.start === w.end ? "all day" : `${w.start}–${w.end}`}`).join("; ").replace("Every day", "every day");
 }
 
 /** The interval, marked custom when working hours shape it. */
