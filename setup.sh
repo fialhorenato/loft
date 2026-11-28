@@ -231,6 +231,18 @@ if [ "$WINDOWS" = 1 ]; then
   fi
 fi
 
+# Windows and Linux transcribe voice with whisper.cpp, which the backend compiles (docs/voice.md): it needs CMake,
+# a C++ compiler (on Windows, the build tools above) and libclang. A Mac uses Apple's model and needs none of them.
+if [ "$MACOS" = 0 ]; then
+  if command -v cmake >/dev/null; then ok "CMake"; else fail "CMake is missing (it builds the voice engine)"; tip "Run: $(pkg cmake Kitware.CMake)"; fi
+  if [ "$WINDOWS" = 0 ]; then
+    if command -v c++ >/dev/null || command -v g++ >/dev/null || command -v clang++ >/dev/null; then ok "C++ compiler"
+    else fail "A C++ compiler is missing (it builds the voice engine)"; tip "Run: $(pkg build-essential)   (g++ and make)"; fi
+  fi
+  if [ -n "${LIBCLANG_PATH:-}" ] || command -v llvm-config >/dev/null || command -v clang >/dev/null || ls /usr/lib/llvm-*/lib/libclang*.so* /usr/lib*/libclang*.so* >/dev/null 2>&1; then ok "libclang"
+  else warn "libclang wasn't found (the voice engine's bindings need it)"; tip "Run: $(pkg libclang-dev LLVM.LLVM)   (Fedora: clang-devel)"; fi
+fi
+
 node_major=$(node -v 2>/dev/null | sed 's/^v\([0-9]*\).*/\1/')
 if [ -n "$node_major" ] && [ "$node_major" -ge 22 ] && command -v node >/dev/null; then ok "Node $(node -v)"
 else
