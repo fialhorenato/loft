@@ -149,8 +149,14 @@ struct AgentDetailView: View {
                 }
                 if let m = agent.model, !m.isEmpty { LabeledContent("Model", value: [m, agent.effort ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")) }
                 if let mode = agent.permissionMode { LabeledContent("Permissions", value: Self.describe(mode: mode)) }
-                LabeledContent("Schedule", value: (agent.intervalMinutes ?? 0) > 0 ? "Every \(Self.describe(minutes: agent.intervalMinutes!))" : "Only when messaged")
-                if let next = agent.nextRunAt, (agent.intervalMinutes ?? 0) > 0 { LabeledContent("Next wake-up", value: next.formatted(date: .omitted, time: .shortened)) }
+                let interval = agent.intervalMinutes ?? 0
+                if interval > 0, AgentHeader.neverWakes(agent) {
+                    LabeledContent("Schedule", value: "Never wakes on its own")
+                } else {
+                    LabeledContent("Schedule", value: interval > 0 ? "Every \(Self.describe(minutes: interval))" : "Only when messaged")
+                    if let hours = AgentHeader.quietHours(agent) { LabeledContent("Works", value: String(hours.dropFirst("Works ".count))) }
+                    if let next = agent.nextRunAt, interval > 0 { LabeledContent("Next wake-up", value: AgentHeader.nextWake(next)) }
+                }
                 if let last = agent.lastRunAt { LabeledContent("Last run", value: last.formatted(date: .abbreviated, time: .shortened)) }
             }
 

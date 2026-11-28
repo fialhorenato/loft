@@ -35,6 +35,25 @@ final class AgentHeaderTests: XCTestCase {
         XCTAssertEqual(AgentHeader.days([0, 2, 3, 4]), "Mon, Wed–Fri")
     }
 
+    func testNeverWakesWhenNoWindowHasADay() {
+        XCTAssertTrue(AgentHeader.neverWakes(agent(quiet: [QuietWindow(days: [], start: "00:00", end: "00:00")])))
+        XCTAssertFalse(AgentHeader.neverWakes(agent(quiet: [QuietWindow(days: [0], start: "09:00", end: "17:00")])))
+        XCTAssertFalse(AgentHeader.neverWakes(agent()))
+    }
+
+    func testNextWakeNamesTheDayWhenItIsNotToday() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "UTC")!
+        let locale = Locale(identifier: "en_GB")
+        let fri = cal.date(from: DateComponents(year: 2026, month: 11, day: 27, hour: 21, minute: 3))!
+        func at(_ day: Int, _ hour: Int) -> Date { cal.date(from: DateComponents(year: 2026, month: day < 27 ? 12 : 11, day: day, hour: hour))! }
+        func wake(_ d: Date) -> String { AgentHeader.nextWake(d, now: fri, calendar: cal, locale: locale) }
+        XCTAssertEqual(wake(at(27, 22)), "22:00")
+        XCTAssertEqual(wake(at(28, 9)), "Tomorrow 9:00")
+        XCTAssertEqual(wake(at(30, 9)), "Mon 9:00")
+        XCTAssertEqual(wake(at(4, 22)), "4 Dec 22:00")
+    }
+
     func testContextSize() {
         XCTAssertEqual(AgentHeader.context(agent()), "context 84k")
         XCTAssertEqual(AgentHeader.context(agent(ctx: nil)), "context —")

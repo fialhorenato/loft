@@ -18,9 +18,28 @@ public enum AgentHeader {
     /// "Works Mon–Fri 22:00–07:00": its working hours, when it may wake up on its own ("Never wakes on its own" when no window has a day); nil without any.
     public static func quietHours(_ a: Agent) -> String? {
         guard (a.intervalMinutes ?? 0) > 0, let q = a.quietHours, !q.isEmpty else { return nil }
+        if neverWakes(a) { return "Never wakes on its own" }
         let working = q.filter { !$0.days.isEmpty }
-        if working.isEmpty { return "Never wakes on its own" }
         return "Works " + working.map { "\(days($0.days)) \($0.start == $0.end ? "all day" : "\($0.start)–\($0.end)")" }.joined(separator: "; ")
+    }
+
+    /// Whether its working hours leave no time to wake up: it has windows, and none has a day.
+    public static func neverWakes(_ a: Agent) -> Bool {
+        guard let q = a.quietHours, !q.isEmpty else { return false }
+        return q.allSatisfy { $0.days.isEmpty }
+    }
+
+    /// "9:00" today, "Tomorrow 9:00", "Mon 9:00" within the week, "30 Nov 9:00" later: a wake-up time that names its day.
+    public static func nextWake(_ date: Date, now: Date = Date(), calendar: Calendar = .current, locale: Locale = .current) -> String {
+        var time = Date.FormatStyle(date: .omitted, time: .shortened, locale: locale, calendar: calendar)
+        time.timeZone = calendar.timeZone
+        let t = date.formatted(time)
+        if calendar.isDate(date, inSameDayAs: now) { return t }
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: now), to: calendar.startOfDay(for: date)).day ?? 0
+        if days == 1 { return "Tomorrow \(t)" }
+        var day = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
+        day = days > 1 && days < 7 ? day.weekday(.abbreviated) : day.day().month(.abbreviated)
+        return "\(date.formatted(day)) \(t)"
     }
 
     /// Whether it has a Session: one to compact or clear. Older servers don't send the id; a known size still means one.
