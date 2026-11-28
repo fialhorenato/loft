@@ -277,14 +277,17 @@ fn only_removes(input: &str, output: &str) -> bool {
     words(output).iter().all(|w| said.contains(w))
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// A voice session's audio: 16 kHz mono 16-bit PCM, so about 19 MB for ten minutes.
 const MAX_AUDIO_BYTES: u64 = 10 * 60 * 16_000 * 2;
 
+#[cfg(any(target_os = "macos", test))]
 /// How long transcribing a session of `bytes` may take: each chunk transcribes all the audio so far, so the limit
 /// grows with it, 30 s plus the audio's own length.
 fn transcribe_timeout(bytes: u64) -> Duration {
     Duration::from_secs(30 + bytes / (16_000 * 2))
 }
+#[cfg(target_os = "macos")]
 /// A session nobody finished (the page closed mid-talk) is deleted after this long.
 const ABANDONED: Duration = Duration::from_secs(3600);
 
@@ -312,11 +315,17 @@ pub async fn transcribe(State(state): State<AppState>, Query(q): Query<Transcrib
     if !audio.len().is_multiple_of(2) {
         return Err(bad("audio must be 16-bit PCM: an even number of bytes"));
     }
+    // Windows and Linux transcribe with Whisper, on this machine (whisper.rs).
+    #[cfg(not(target_os = "macos"))]
+    return crate::whisper::transcribe(&state, q.session, audio, q.last).await;
+    #[cfg(target_os = "macos")]
+    transcribe_on_mac(&state, q, audio).await
+}
+
+#[cfg(target_os = "macos")]
+async fn transcribe_on_mac(state: &AppState, q: TranscribeQuery, audio: Bytes) -> Result<Json<Value>, ApiError> {
     let unavailable = |reason: &str| ApiError(StatusCode::SERVICE_UNAVAILABLE, reason.to_string());
-    if !cfg!(target_os = "macos") {
-        return Err(unavailable("Voice is transcribed on a Mac, and this Loft doesn't run on one."));
-    }
-    let helper = helper(&state);
+    let helper = helper(state);
     if !helper.is_file() {
         return Err(unavailable("This Mac hasn't built Loft's transcriber yet: run ./setup.sh, or let Loft update."));
     }
@@ -373,10 +382,14 @@ async fn status_within(state: &AppState, reuse: Duration) -> Value {
         return v.clone();
     }
     let (speech, cleanup) = tokio::join!(speech_status(state), cleanup_status());
-    let v = json!({
+    let mut v = json!({
         "speech": { "ready": speech.is_ok(), "text": speech.unwrap_or_else(|e| e) },
         "cleanup": { "on_device": cleanup.is_ok(), "text": cleanup.unwrap_or_else(|e| e) },
     });
+    // Windows and Linux: the Whisper model's state, with progress while it downloads.
+    if !cfg!(target_os = "macos") {
+        v["whisper"] = crate::whisper::status(&crate::whisper::dir(state));
+    }
     last.insert(helper, (std::time::Instant::now(), v.clone()));
     v
 }
@@ -403,7 +416,8 @@ async fn check(bin: &std::path::Path, args: &[&str]) -> Result<String, (Option<i
 /// The transcribe helper's own status ("Ready"), or why it can't run here and what to do.
 async fn speech_status(state: &AppState) -> Result<String, String> {
     if !cfg!(target_os = "macos") {
-        return Err("Voice is transcribed on a Mac, and this Loft doesn't run on one.".into());
+        let (ready, text) = crate::whisper::summary(&crate::whisper::status(&crate::whisper::dir(state)));
+        return if ready { Ok(text) } else { Err(text) };
     }
     let helper = helper(state);
     if !helper.is_file() {
@@ -446,6 +460,7 @@ fn model_status(reason: &str) -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
 /// Adds `audio` to the session's file, readable only by this user; returns its size.
 fn append(file: &std::path::Path, audio: &[u8]) -> Result<u64, ApiError> {
     use std::io::Write;
@@ -460,6 +475,7 @@ fn append(file: &std::path::Path, audio: &[u8]) -> Result<u64, ApiError> {
 }
 
 /// Deletes sessions' audio untouched for `ABANDONED`.
+#[cfg(target_os = "macos")]
 fn forget_abandoned(dir: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
@@ -622,6 +638,7 @@ esac
         }
     }
 
+    #[cfg(target_os = "macos")]
     async fn status_call(st: &AppState) -> Value {
         status_within(st, Duration::ZERO).await
     }
