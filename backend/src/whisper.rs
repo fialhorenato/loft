@@ -395,11 +395,12 @@ pub fn run(session: &str, engine: &dyn Engine, audio: &[u8], last: bool) -> Resu
     }
     // Transcribing takes a while: not under the lock that every session shares.
     drop(all);
-    let text = s.push(engine, audio, last).map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("Transcribing failed: {e}")))?;
-    if !last {
+    let text = s.push(engine, audio, last);
+    // A failed chunk keeps the session, so the next one carries on with all the earlier text.
+    if text.is_err() || !last {
         SESSIONS.lock().unwrap().insert(session.to_string(), s);
     }
-    Ok(text)
+    text.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("Transcribing failed: {e}")))
 }
 
 // ---- endpoints ------------------------------------------------------------------------------------------------
@@ -421,7 +422,8 @@ fn mac() -> ApiError {
 }
 
 /// `POST /api/voice/model/download { model? }`: starts downloading a model (the chosen one by default) and chooses it.
-pub async fn download(State(state): State<AppState>, Json(p): Json<Pick>) -> Result<Json<Value>, ApiError> {
+pub async fn download(State(state): State<AppState>, p: Option<Json<Pick>>) -> Result<Json<Value>, ApiError> {
+    let p = p.map(|Json(p)| p).unwrap_or(Pick { model: None });
     if cfg!(target_os = "macos") {
         return Err(mac());
     }
@@ -645,6 +647,25 @@ mod tests {
         let err = fetch(&url, &dir, "m.bin", &sha(&data), 9_000, &AtomicU64::new(0), &AtomicBool::new(false)).await.unwrap_err();
         assert!(err.contains("more than"), "{err}");
         assert!(!dir.join("m.bin").exists() && !dir.join("m.bin.part").exists());
+    }
+
+    /// An engine that fails on its first call.
+    struct Flaky(Mutex<usize>, Fake);
+    impl Engine for Flaky {
+        fn transcribe(&self, pcm: &[f32]) -> Result<Vec<Segment>, String> {
+            let mut n = self.0.lock().unwrap();
+            *n += 1;
+            if *n == 2 { Err("out of memory".into()) } else { self.1.transcribe(pcm) }
+        }
+    }
+
+    #[test]
+    fn a_failed_chunk_keeps_the_session() {
+        let eng = Flaky(Mutex::new(0), Fake(Mutex::new(vec![])));
+        assert_eq!(run("s-flaky", &eng, &pcm(1..5), false).unwrap(), "w1 w2 w3 w4");
+        assert_eq!(run("s-flaky", &eng, &pcm(5..6), false).unwrap_err().0, StatusCode::BAD_GATEWAY);
+        // The next chunk still has w1..w4 and the audio of the failed one.
+        assert_eq!(run("s-flaky", &eng, &pcm(6..7), true).unwrap(), "w1 w2 w3 w4 w5 w6");
     }
 
     #[test]
