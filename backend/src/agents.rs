@@ -2891,7 +2891,7 @@ pub(crate) mod tests {
     /// Stands in for `claude -p`: logs each prompt to `prompts.log` and system prompt to `system.log` in the
     /// workspace (a compaction for `/compact`), replies, and then
     /// for "linger" keeps a background task alive, for "hang" stays up with none, like the stuck runs did;
-    /// "busy" never replies, "slow" replays an empty result first, "fail" ends in an error, "ask" replies with a question,
+    /// "busy" never replies (with the PIDs of itself and its background child in `pids`, Windows' PIDs under Git Bash), "slow" replays an empty result first, "fail" ends in an error, "ask" replies with a question,
     /// "delegate" starts an Explore subagent, which starts one of its own, and waits for a `go` file before the
 /// subagent returns and for `go2` before the reply; "orphan" replies with a subagent that never returned.
 /// "bg-agent" launches two background subagents next to a shell and a monitor; the task list drops one subagent at
@@ -2915,9 +2915,27 @@ pub(crate) mod tests {
     /// "/goal clear" as the prompt clears it, without a model turn; both then wait for their stdin to close.
     /// "/context" answers with no turns and nothing in its result, then waits for its stdin to close too.
     /// "api-down" ends in an error with no turns and no `result`, as when the first API call fails, then waits the same way.
-    /// It records SIGTERM in `terminated`, as claude would end its background shells then.
+    /// It records SIGTERM in `terminated`, as claude would end its background shells then (Unix only: Windows has no
+    /// SIGTERM, and Loft ends the agent's job instead).
+    /// On Windows it runs in Git Bash, which Loft needs there anyway, so it is the same script on every system.
     const FAKE_CLAUDE: &str = r#"#!/bin/sh
+winpid() { cat "/proc/$1/winpid" 2>/dev/null || echo "$1"; }
+if perl -MJSON::PP -e 1 2>/dev/null; then
 text() { perl -CO -MJSON::PP -ne 'my $c = JSON::PP->new->utf8->decode($_)->{message}{content}; print ref $c ? join("", map { $_->{text} // "" } @$c) : $c'; }
+else
+# Git for Windows' perl may come without JSON::PP: the strings of the text blocks (or a string content), unescaped.
+text() { awk '{ s = $0; out = ""
+  while (match(s, /"(text|content)":"/)) {
+    s = substr(s, RSTART + RLENGTH)
+    while (s != "") {
+      c = substr(s, 1, 1); s = substr(s, 2)
+      if (c == "\"") break
+      if (c == "\\") { c = substr(s, 1, 1); s = substr(s, 2); if (c == "n") c = "\n"; else if (c == "t") c = "\t"; else if (c == "u") { c = "?"; s = substr(s, 5) } }
+      out = out c
+    }
+  }
+  printf "%s", out }'; }
+fi
 IFS= read -r line
 prompt=$(printf '%s\n' "$line" | text)
 printf '%s\n' "$line" > input.json
@@ -3051,6 +3069,7 @@ esac
 case "$prompt" in *busy*)
   trap 'kill $!; exit 143' TERM
   sleep 600 &
+  echo "$(winpid $$) $(winpid $!)" > pids.tmp && mv pids.tmp pids
   wait;;
 esac
 case "$prompt" in *slow*)
@@ -3150,13 +3169,24 @@ case "$prompt" in *linger*|*hang*)
 esac
 "#;
 
-    #[cfg(unix)]
     pub(crate) fn fake_claude_state() -> (AppState, Agent) {
         let mut st = crate::tasks::tests::state();
         let dir = st.cfg.root.as_path().to_path_buf();
-        let bin = dir.join("fake-claude");
-        std::fs::write(&bin, FAKE_CLAUDE).unwrap();
-        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let script = dir.join("fake-claude");
+        std::fs::write(&script, FAKE_CLAUDE).unwrap();
+        #[cfg(unix)]
+        let bin = {
+            std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            script
+        };
+        // Windows runs no `#!` script: a batch file next to it hands it to Git Bash, the way `claude.cmd` hands
+        // the real one to node.
+        #[cfg(windows)]
+        let bin = {
+            let bin = dir.join("fake-claude.cmd");
+            std::fs::write(&bin, format!("@\"{}\" \"%~dp0fake-claude\" %*\r\n", git_bash().display())).unwrap();
+            bin
+        };
         st.settings = Arc::new(crate::settings::Store::load(&dir).unwrap());
         let mut s = st.settings.get();
         s.claude_bin = bin.to_string_lossy().into();
@@ -3164,6 +3194,22 @@ esac
         st.settings.save(s).unwrap();
         let a = crate::tasks::tests::agent(&st, "Worker");
         (st, a)
+    }
+
+    /// Git for Windows' bash (its `bin\bash.exe`, which puts its own tools on PATH), found from git: not the
+    /// `bash.exe` in System32, which is WSL's.
+    #[cfg(windows)]
+    fn git_bash() -> PathBuf {
+        let git = crate::sys::find_tool("git").expect("git on PATH");
+        git.ancestors().map(|d| d.join("bin").join("bash.exe")).find(|b| b.is_file()).unwrap_or_else(|| panic!("no Git Bash above {}", git.display()))
+    }
+
+    /// Whether the process `pid` (a Windows PID there) is still running.
+    fn alive(pid: u32) -> bool {
+        #[cfg(unix)]
+        return unsafe { libc::kill(pid as i32, 0) } == 0;
+        #[cfg(windows)]
+        return crate::job::alive(pid);
     }
 
     pub(crate) async fn until(what: &str, secs: u64, f: impl Fn() -> bool) {
@@ -3206,7 +3252,6 @@ esac
         assert!(!system.contains("never with `pkill -f`"));
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_run_s_end_is_saved_so_the_idle_time_survives_a_restart() {
         let (st, a) = fake_claude_state();
@@ -3804,7 +3849,6 @@ esac
         assert_eq!(msgs.iter().filter(|m| m.kind == "run_end").count(), 1, "the empty result doesn't count as a finished run");
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn stop_keeps_the_queue() {
         let (st, a) = fake_claude_state();
@@ -3820,7 +3864,23 @@ esac
         assert!(msgs.iter().any(|m| m.kind == "notice" && m.content == "Stopped by user. The queued message runs next."));
     }
 
-    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopping_a_run_ends_claude_and_its_background_child() {
+        let (st, a) = fake_claude_state();
+        let ws = workspace(&st, &a.id);
+        enqueue(&st, &a.id, Some("busy".into()), "user");
+        until("the background child to start", 60, || ws.join("pids").exists()).await;
+        let pids: Vec<u32> = std::fs::read_to_string(ws.join("pids")).unwrap().split_whitespace().map(|p| p.parse().unwrap()).collect();
+        assert_eq!(pids.len(), 2, "{pids:?}");
+        assert!(pids.iter().all(|p| alive(*p)), "{pids:?}");
+        assert!(stop(&st, &a.id));
+        idle(&st, &a.id).await;
+        until("claude and its child to end", 10, || pids.iter().all(|p| !alive(*p))).await;
+        let msgs = st.db.list_messages(&a.id, 50, None).unwrap();
+        assert!(msgs.iter().any(|m| m.kind == "notice" && m.content.starts_with("Stopped by user")), "{msgs:?}");
+        assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().status, "idle");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn five_turns_in_a_row_without_a_tool_stop_the_run_and_the_queue_goes_on() {
         let (st, a) = fake_claude_state();
@@ -3829,6 +3889,7 @@ esac
         until("the run to start", 60, || ws.join("prompts.log").exists()).await;
         enqueue(&st, &a.id, Some("BANANA-42".into()), "user");
         until("the queue to drain", 60, || !is_running(&st, &a.id) && std::fs::read_to_string(ws.join("prompts.log")).unwrap().contains("BANANA-42")).await;
+        #[cfg(unix)]
         assert!(ws.join("terminated").exists(), "claude was stopped");
         let msgs = st.db.list_messages(&a.id, 100, None).unwrap();
         let asks = msgs.iter().filter(|m| m.kind == "text" && m.content == "What is the password?").count();
@@ -3847,7 +3908,6 @@ esac
         st.db.list_messages(id, 100, None).unwrap().iter().filter(|m| m.content == "What is the password?").count() >= n
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn send_now_delivers_the_users_queued_message_into_the_run_in_progress() {
         let (st, a) = fake_claude_state();
