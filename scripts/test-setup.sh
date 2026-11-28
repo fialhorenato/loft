@@ -173,9 +173,11 @@ if [ "$WINDOWS" = 1 ] && [ "$rc" = 0 ]; then
   bare false
   check "with nothing installed, setup stops" "$?" 1
   check "but finds git" "$(has '✓ git')" 1
-  for id in Rustlang.Rustup OpenJS.NodeJS.LTS Anthropic.ClaudeCode GitHub.cli; do
+  for id in Rustlang.Rustup OpenJS.NodeJS.LTS Anthropic.ClaudeCode GitHub.cli Kitware.CMake; do
     check "and tells how to install $id" "$(has "Run: winget install -e --id $id")" 1
   done
+  # The runner's LLVM is in its default folder, off this PATH, as right after winget installs it.
+  check "and finds libclang in LLVM's own folder" "$(has '✓ libclang')" 1
   check "git's long paths off: it warns" "$(has '! long paths are off in git')" 1
   check "and tells how to turn them on" "$(has 'Run: git config --global core.longpaths true')" 1
   # Windows' own switch can't be flipped here (it's the machine's): the check must say what the registry says.

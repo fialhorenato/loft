@@ -601,7 +601,7 @@ export default function SettingsPage() {
   const sections = SECTIONS.filter(([id]) => {
     const feature = MAC_ONLY_CARDS[id];
     return !feature || offers[feature];
-  });
+  }).map(([id, label]) => [id, id === "voice" && mac !== "Mac" ? "Voice on this machine" : label] as const);
   const [view, setView] = useState<SettingsView | null>(null);
   const [draft, setDraft] = useState<Settings | null>(null);
   // Write-only: undefined keeps the saved token, "" clears it.
