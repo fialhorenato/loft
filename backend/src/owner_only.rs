@@ -90,7 +90,6 @@ fn set_mode(path: &Path, _mode: u32) -> Result<()> {
 #[cfg(windows)]
 mod acl {
     use std::io::{Error, Result};
-    use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use std::sync::OnceLock;
 
@@ -173,7 +172,7 @@ mod acl {
     /// workspace. A file system without ACLs (FAT, exFAT) has nothing to set, as chmod there.
     pub(super) fn apply(path: &Path, dir: bool) -> Result<()> {
         let d = descriptor(dir).ok_or_else(|| Error::other("couldn't build an owner-only ACL for the current user"))?;
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let wide = crate::sys::wide(path.as_os_str());
         let psd = (&*d.sd as *const SECURITY_DESCRIPTOR).cast_mut().cast();
         if unsafe { SetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION, psd) } != 0 {
             return Ok(());
@@ -201,8 +200,7 @@ pub(crate) mod tests {
 
     /// `path`'s DACL as (protected, [(allowed, the current user, mask, flags)]).
     pub(crate) fn dacl(path: &Path) -> (bool, Vec<(bool, bool, u32, u32)>) {
-        use std::os::windows::ffi::OsStrExt;
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let wide = crate::sys::wide(path.as_os_str());
         let user = super::acl::user().unwrap().as_ptr() as *mut core::ffi::c_void;
         unsafe {
             let (mut pacl, mut psd): (*mut ACL, PSECURITY_DESCRIPTOR) = (std::ptr::null_mut(), std::ptr::null_mut());

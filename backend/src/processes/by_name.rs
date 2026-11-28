@@ -8,7 +8,9 @@
 
 use std::collections::HashSet;
 
-use super::{Output, Plan, SIGKILL, SIGTERM, names, signal_of};
+use super::os::{SIGKILL, SIGTERM};
+use super::{Output, Plan, names, signal_of};
+use crate::sys::program_name;
 
 /// A process as these tools see it.
 pub(super) struct Named<'a> {
@@ -237,11 +239,7 @@ pub(super) fn taskkill(args: &[String], procs: &[Named], caller_side: &HashSet<i
 
 /// Whether a process named `name` (`node.exe`) is the `wanted` one: the same name, or the same without `.exe`.
 fn same_name(name: &str, wanted: &str) -> bool {
-    let bare = |s: &str| {
-        let lower = s.to_lowercase();
-        lower.strip_suffix(".exe").map(String::from).unwrap_or(lower)
-    };
-    bare(name) == bare(wanted)
+    program_name(name) == program_name(wanted)
 }
 
 /// taskkill's `/IM`: `*` matches any run of characters, whatever their case; without `.exe` the name matches too.
@@ -254,7 +252,7 @@ fn wildcard(pattern: &str, name: &str) -> bool {
         }
     }
     let (p, n): (Vec<char>, Vec<char>) = (pattern.to_lowercase().chars().collect(), name.to_lowercase().chars().collect());
-    let bare: Vec<char> = name.to_lowercase().strip_suffix(".exe").unwrap_or(&name.to_lowercase()).chars().collect();
+    let bare: Vec<char> = program_name(name).chars().collect();
     glob(&p, &n) || glob(&p, &bare)
 }
 
@@ -277,7 +275,7 @@ impl Pattern {
 
     /// A process's name, with or without `.exe`.
     pub(super) fn matches_name(&self, name: &str) -> bool {
-        self.is_match(name) || name.to_lowercase().strip_suffix(".exe").is_some_and(|bare| self.is_match(bare))
+        self.is_match(name) || self.is_match(&program_name(name))
     }
 
     /// A command line, also with `/` for `\`, so a pattern written the way Git Bash writes paths matches too.
