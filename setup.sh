@@ -362,7 +362,7 @@ else
   dir=$(cd "$dir" && pwd)
   # Loft on Windows reads C:/Users/…, not Git Bash's /c/Users/….
   [ "$WINDOWS" = 1 ] && dir=$(cygpath -m "$dir")
-  mkdir -p .loft && owner_only .loft >/dev/null
+  mkdir -p .loft && { owner_only .loft >/dev/null || warn "couldn't make .loft owner-only; loft does when it starts"; }
   printf '{\n  "projects_dir": "%s"\n}\n' "$(printf '%s' "$dir" | sed 's/\\/\\\\/g; s/"/\\"/g')" > "$SETTINGS"
   ok "$dir ${D}(saved to $SETTINGS)${N}"
 fi

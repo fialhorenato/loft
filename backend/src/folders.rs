@@ -41,7 +41,8 @@ pub struct Suggestion {
 
 /// Folders for `typed`: first the ones in its parent folder whose name starts with its last part (`~` is `home`; a
 /// relative path is taken from `home`), then the ones under `home` named like that last part that hold a git repo.
-/// On Windows `\` separates folders too, so `C:\Users\me\pro` and `~\pro` are paths, not names.
+/// On Windows `\` separates folders too, so `C:\Users\me\pro` and `~\pro` are paths, not names. A share or device
+/// path (`\\host\share`, `\\?\…`) gets nothing: listing it would reach out to a host the caller picks.
 pub fn suggest(typed: &str, home: &Path) -> Vec<Suggestion> {
     let sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
     let typed = typed.trim();
@@ -49,6 +50,9 @@ pub fn suggest(typed: &str, home: &Path) -> Vec<Suggestion> {
         Some(rest) if rest.is_empty() || rest.starts_with(sep) => format!("{}{rest}", home.display()),
         _ => typed.to_string(),
     };
+    if crate::sys::remote_or_device(&expanded) {
+        return Vec::new();
+    }
     let (parent, part) = match expanded.rfind(sep) {
         Some(i) => (Some(home.join(&expanded[..=i])), &expanded[i + 1..]),
         None => (None, expanded.as_str()),
@@ -243,5 +247,20 @@ mod tests {
         let tools = crate::mcp::tools(&st);
         let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(!names.is_empty() && !names.iter().any(|n| n.contains("folder")), "no agent tool reads the user's folders: {names:?}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    /// A share is refused by its name, never listed: a host that doesn't exist would give nothing too, but only after
+    /// Windows tried to reach it.
+    #[test]
+    fn shares_and_device_paths_get_nothing_before_they_are_listed() {
+        let home = crate::testdir::TempDir::new("folders_windows");
+        std::fs::create_dir_all(home.join("share/work/.git")).unwrap();
+        for q in [r"\\loft-test-no-such-host.invalid\share\", "//loft-test-no-such-host.invalid/share/", r"\\loft-test-no-such-host.invalid\share\w", r"\\?\UNC\loft-test-no-such-host.invalid\share\", r"\\?\C:\Windows\", r"\\.\C:\", r"\??\C:\Windows\"] {
+            assert_eq!(super::suggest(q, &home), vec![], "{q}");
+        }
+        assert_eq!(super::suggest(r"~\sh", &home).len(), 1, "a local path still gets its folders");
     }
 }
