@@ -2,7 +2,8 @@
 //! once no agent is running, pull, rebuild and restart into the new binary.
 //!
 //! On Windows, Loft restarts by exiting with `RESTART_CODE` (it can't replace a running process with `exec`): whatever
-//! runs it starts it again, the logon task's scripts/run-service.sh or start.sh's scripts/run-backend.sh. Both export
+//! runs it starts it again, the logon task's scripts/run-service.sh or start.sh's scripts/run-backend.sh, both running
+//! the build on disk without building it again (an update builds before it restarts). Both export
 //! `LOFT_RESTART_BY_EXIT=1`, and under them Loft exits that way on every system. Elsewhere it `exec`s the build on
 //! disk, as before: an older start.sh ran `exec cargo run`, with no loop to start Loft again, and launchd's service
 //! keeps its process.
@@ -567,37 +568,120 @@ mod tests {
         }
     }
 
-    /// start.sh's loop with a fake cargo that exits with the given codes in turn: how many times it ran, the
-    /// `LOFT_RESTART_BY_EXIT` and args it got, and the script's own exit code.
+    /// Fakes in `dir` for the scripts that run Loft: a `cargo` that logs its args to `built` and exits with `build`,
+    /// Loft's builds at `release/loft` and `debug/loft` (CARGO_TARGET_DIR points at `dir`) that log
+    /// `LOFT_RESTART_BY_EXIT` and their args to `runs` and then run `loft`, a `pnpm` whose `run dev` writes its pid to
+    /// `vite` and sleeps, and a `node`. Returns the PATH that finds them first.
     #[cfg(unix)]
-    fn run_backend(codes: &[i32]) -> (usize, String, Option<i32>) {
+    fn fakes(dir: &std::path::Path, build: i32, loft: &str) -> String {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("loft-run-backend-{}-{}", std::process::id(), codes.len()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.display();
+        let run = format!("echo \"$LOFT_RESTART_BY_EXIT $*\" >> '{d}/runs'\n{loft}");
+        for (file, body) in [
+            ("cargo", format!("echo \"$*\" >> '{d}/built'\nexit {build}")),
+            ("release/loft", run.clone()),
+            ("debug/loft", run),
+            ("pnpm", format!("[ \"$1\" != --version ] || echo 10.0.0\n[ \"$*\" != 'run dev' ] || {{ echo $$ > '{d}/vite'; exec sleep 30; }}")),
+            ("node", String::new()),
+        ] {
+            std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(file), format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(dir.join(file), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        format!("{d}:{}", std::env::var("PATH").unwrap_or_default())
+    }
+
+    /// The repo's `script`, run with the fakes in `dir` and the given args.
+    #[cfg(unix)]
+    fn script(dir: &std::path::Path, path: &str, script: &str, args: &[&str]) -> std::process::Command {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(script)).args(args);
+        cmd.env("PATH", path).env("CARGO_TARGET_DIR", dir).env_remove("LOFT_RESTART_BY_EXIT");
+        cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        // dev.sh stops its whole process group on the way out: its own, not this test's.
+        cmd.process_group(0);
+        cmd
+    }
+
+    /// start.sh's loop with a cargo that exits with `build` and a Loft that exits with the given codes in turn: the
+    /// args cargo got, how many times Loft ran, the `LOFT_RESTART_BY_EXIT` and args it got, and the script's own exit
+    /// code.
+    #[cfg(unix)]
+    fn run_backend(build: i32, codes: &[i32]) -> (String, usize, String, Option<i32>) {
+        let dir = crate::testdir::TempDir::new("run-backend");
         let codes = codes.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
-        let cargo = dir.join("cargo");
-        std::fs::write(
-            &cargo,
-            format!("#!/bin/sh\necho \"$LOFT_RESTART_BY_EXIT $*\" >> '{d}/runs'\nn=$(wc -l < '{d}/runs')\nset -- {codes}\nshift $((n - 1))\nexit \"$1\"\n", d = dir.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/run-backend.sh");
-        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
-        let status = std::process::Command::new("bash").arg(script).arg("--release").env("PATH", path).env_remove("LOFT_RESTART_BY_EXIT").stderr(std::process::Stdio::null()).status().unwrap();
-        let runs = std::fs::read_to_string(dir.join("runs")).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&dir);
-        (runs.lines().count(), runs.lines().next().unwrap_or_default().to_string(), status.code())
+        let path = fakes(&dir, build, &format!("n=$(wc -l < '{}/runs')\nset -- {codes}\nshift $((n - 1))\nexit \"$1\"", dir.display()));
+        let status = script(&dir, &path, "scripts/run-backend.sh", &["--release"]).status().unwrap();
+        let (cargo, runs) = (read(dir.join("built")), read(dir.join("runs")));
+        (cargo, runs.lines().count(), runs.lines().next().unwrap_or_default().to_string(), status.code())
     }
 
     #[cfg(unix)]
     #[test]
     fn start_sh_runs_loft_again_after_a_restart_and_ends_on_any_other_exit() {
         let code = super::RESTART_CODE;
-        assert_eq!(run_backend(&[code, code, 0]), (3, "1 run --release".into(), Some(0)));
-        assert_eq!(run_backend(&[1]), (1, "1 run --release".into(), Some(1)), "an error ends it instead of restarting");
-        assert_eq!(run_backend(&[code, 101, 0, 0]), (2, "1 run --release".into(), Some(101)));
+        let built = "build --release\n".to_string();
+        assert_eq!(run_backend(0, &[code, code, 0]), (built.clone(), 3, "1 ".into(), Some(0)), "built once, then run as built");
+        assert_eq!(run_backend(0, &[1]), (built.clone(), 1, "1 ".into(), Some(1)), "an error ends it instead of restarting");
+        assert_eq!(run_backend(0, &[code, 101, 0, 0]), (built.clone(), 2, "1 ".into(), Some(101)));
+        assert_eq!(run_backend(101, &[0]), (built, 0, String::new(), Some(101)), "a build that fails ends it");
+    }
+
+    #[cfg(unix)]
+    fn alive(pid: i32) -> bool {
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// Whether `f` holds within 20 seconds.
+    #[cfg(unix)]
+    fn soon(mut f: impl FnMut() -> bool) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !f() {
+            if std::time::Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        true
+    }
+
+    /// Starts the repo's `name` (start.sh or dev.sh) with a Loft that keeps running, sends the script (only its own
+    /// process, as `kill <pid>` does) `signal` once Loft is up, and returns its exit code. Fails unless Loft, and
+    /// dev.sh's Vite, are gone by then.
+    #[cfg(unix)]
+    fn stopped(name: &str, signal: i32) -> Option<i32> {
+        let dir = crate::testdir::TempDir::new("stopped");
+        let path = fakes(&dir, 0, &format!("echo $$ > '{}/loft-pid'\nexec sleep 30", dir.display()));
+        let mut child = script(&dir, &path, name, &[]).spawn().unwrap();
+        let pid = |file: &str| read(dir.join(file)).trim().parse::<i32>().unwrap_or(0);
+        let started = soon(|| pid("loft-pid") > 0 && (name != "dev.sh" || pid("vite") > 0));
+        unsafe { libc::kill(child.id() as i32, signal) };
+        let mut status = None;
+        let ended = soon(|| {
+            status = child.try_wait().unwrap();
+            status.is_some()
+        });
+        if !ended {
+            let _ = child.kill();
+        }
+        for file in ["loft-pid", "vite"] {
+            if pid(file) > 0 && !soon(|| !alive(pid(file))) {
+                unsafe { libc::kill(pid(file), libc::SIGKILL) };
+                panic!("{name}: {file} still runs after signal {signal}");
+            }
+        }
+        assert!(started && ended, "{name}: started {started}, ended {ended}");
+        status.unwrap().code()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigterm_or_sigint_stop_loft_and_end_start_sh_and_dev_sh() {
+        assert_eq!(stopped("start.sh", libc::SIGTERM), Some(143));
+        assert_eq!(stopped("start.sh", libc::SIGINT), Some(130));
+        assert_eq!(stopped("dev.sh", libc::SIGTERM), Some(143));
+        assert_eq!(stopped("dev.sh", libc::SIGINT), Some(130));
     }
 
     /// A cargo output folder: `release/loft.exe`, hard-linked from `release/deps/loft-abc.exe` as cargo leaves it, and
