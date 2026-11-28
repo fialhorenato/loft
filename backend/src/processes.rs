@@ -25,11 +25,25 @@
 //! is in the agent's job. The script, in Git Bash, also makes `taskkill` a function and a command first on PATH, and
 //! turns the Git Bash PIDs `kill` is given (`$!`) into Windows ones. Windows has no `pgrep` or `killall`, so Loft finds
 //! what `pkill`, `killall` and `taskkill` name itself (by_name.rs).
+//!
+//! What differs between the systems (the process table, ownership, signals, finding by name) is in unix.rs and
+//! windows.rs, which offer the same functions.
 
 // Windows uses it; every OS tests it.
 #[cfg(any(windows, test))]
-#[cfg_attr(not(windows), allow(dead_code))]
 mod by_name;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(unix)]
+use unix as os;
+#[cfg(windows)]
+use windows as os;
+
+#[cfg(unix)]
+pub use unix::record;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -43,32 +57,18 @@ use serde_json::{Value, json};
 
 use crate::db::Agent;
 use crate::state::AppState;
-use crate::sys::Canonical;
+use os::{Owners, Proc, SIGTERM, TOOLS, signal, table};
 
 /// The argument that makes this binary run as an agent's `kill`, `pkill` or `killall`.
 pub const ARG: &str = "kill-as";
 /// Where `loft kill-as` asks Loft: `http://127.0.0.1:<port>/kill/<agent id>`, in claude's environment.
 pub const URL_VAR: &str = "LOFT_KILL_URL";
 
-/// The tools Loft scopes, and the real command each stands for.
-#[cfg(unix)]
-const TOOLS: &[(&str, &str)] = &[("kill", "/bin/kill"), ("pkill", "/usr/bin/pkill"), ("killall", "/usr/bin/killall")];
-/// On Windows only taskkill is a real command (in System32): Git Bash's kill is its builtin, and it has no pkill or
-/// killall, which Loft emulates.
-#[cfg(windows)]
-const TOOLS: &[(&str, &str)] = &[("kill", ""), ("pkill", ""), ("killall", ""), ("taskkill", "taskkill.exe")];
-
 /// How long a kill of someone else's process waits for the user.
 #[cfg(not(test))]
 const ASK_TIMEOUT: Duration = crate::agents::PERMISSION_TIMEOUT;
 #[cfg(test)]
 const ASK_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// How long a deleted agent's processes get to exit after SIGTERM, before SIGKILL.
-#[cfg(not(test))]
-const STOP_GRACE: Duration = Duration::from_secs(5);
-#[cfg(test)]
-const STOP_GRACE: Duration = Duration::from_millis(300);
 
 /// A session recorded this recently is kept even with no process yet: its shell may not show in the table taken.
 const PRUNE_AFTER: Duration = Duration::from_secs(60);
@@ -77,118 +77,6 @@ const PRUNE_AFTER: Duration = Duration::from_secs(60);
 
 fn sessions_dir(storage: &Path, agent_id: &str) -> PathBuf {
     storage.join(crate::agents::AGENT_FILES).join(format!("{agent_id}.sessions"))
-}
-
-/// Records process session `sid` as the agent's.
-#[cfg(unix)]
-pub fn record(storage: &Path, agent_id: &str, sid: u32) -> anyhow::Result<()> {
-    let dir = sessions_dir(storage, agent_id);
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join(sid.to_string()), "")?;
-    Ok(())
-}
-
-/// The process sessions the agent's runs used.
-pub fn sessions(storage: &Path, agent_id: &str) -> HashSet<i32> {
-    let Ok(dir) = std::fs::read_dir(sessions_dir(storage, agent_id)) else { return HashSet::new() };
-    dir.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
-}
-
-/// Every recorded session, and the agent it belongs to.
-fn session_owners(storage: &Path) -> HashMap<i32, String> {
-    let mut owners = HashMap::new();
-    let Ok(dir) = std::fs::read_dir(storage.join(crate::agents::AGENT_FILES)) else { return owners };
-    for e in dir.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if let Some(id) = name.strip_suffix(".sessions") {
-            owners.extend(sessions(storage, id).into_iter().map(|sid| (sid, id.to_string())));
-        }
-    }
-    owners
-}
-
-/// Who owns a process: the agent whose session it runs in, else the agent of the nearest process it runs under that
-/// is in an agent's session, else the agent whose workspace holds its working folder. On Windows, the agent whose
-/// job it is in (see job.rs).
-#[cfg_attr(windows, allow(dead_code))]
-struct Owners {
-    sessions: HashMap<i32, String>,
-    /// Each agent's workspace, resolved (a process's working folder comes resolved), and its id.
-    workspaces: Vec<(PathBuf, String)>,
-    uid: u32,
-    /// The processes in each agent's job, and the agent.
-    #[cfg(windows)]
-    jobs: HashMap<i32, String>,
-}
-
-impl Owners {
-    /// The recorded sessions, and the workspaces of `agents`: every agent's, or only the one whose processes count.
-    /// On Windows, every agent's job.
-    fn load(storage: &Path, agents: &[String]) -> Self {
-        let workspaces = agents.iter().filter_map(|id| Some((storage.join(id).canonical().ok()?, id.clone()))).collect();
-        #[cfg(windows)]
-        let jobs = crate::job::agents(storage).into_iter().flat_map(|id| crate::job::pids(storage, &id).into_iter().map(move |pid| (pid as i32, id.clone()))).collect();
-        Owners {
-            sessions: session_owners(storage),
-            workspaces,
-            uid: crate::sys::uid(),
-            #[cfg(windows)]
-            jobs,
-        }
-    }
-
-    /// The agent `p` is: the one of its session, else the one of the nearest session above it before Loft or a GUI
-    /// app (a child that left its parent's session, like node's `detached` or Python's `start_new_session`, while
-    /// that parent runs), else, for a process of the user's with no terminal that runs under neither Loft nor a GUI
-    /// app, the one whose workspace holds its working folder.
-    fn of(&self, p: &Proc) -> Option<&String> {
-        #[cfg(windows)]
-        return self.jobs.get(&p.pid);
-        #[cfg(not(windows))]
-        {
-            let sid = session_of(p.pid)?;
-            if let Some(id) = std::iter::once(&sid).chain(&p.sessions_above).find_map(|s| self.sessions.get(s)) {
-                return Some(id);
-            }
-            if self.workspaces.is_empty() || p.uid != self.uid || p.tty || p.under_app {
-                return None;
-            }
-            let cwd = cwd_of(p.pid)?;
-            self.workspaces.iter().find(|(w, _)| cwd.starts_with(w)).map(|(_, id)| id)
-        }
-    }
-}
-
-/// The working folder of `pid`, if Loft may read it (a process of the user's).
-#[cfg(target_os = "macos")]
-fn cwd_of(pid: i32) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as i32;
-    let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, (&raw mut info).cast(), size) };
-    if got != size {
-        return None;
-    }
-    let path = unsafe { std::ffi::CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr().cast()) };
-    (!path.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())))
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn cwd_of(pid: i32) -> Option<PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
-}
-
-/// Xcode's helper daemons, which `xcrun` and `xcodebuild` start and which never exit. They run in the agent's
-/// session but aren't its processes: Clean doesn't list them, and the idle stop and Stop them leave them alone.
-#[cfg(unix)]
-const HELPERS: [&str; 4] = ["DTServiceHub", "DTDeviceKit", "XCBBuildService", "SWBBuildService"];
-
-/// Whether `comm`, a process's executable path with no arguments (`ps -o comm=`), is one of the helpers inside an
-/// app bundle: decided from the executable, not from the arguments. `comm` is argv[0] on macOS, so an agent can
-/// still spoof the name (`exec -a`, a symlink) and hide a process from Clean; that low risk is accepted.
-#[cfg(unix)]
-fn is_helper(comm: &str) -> bool {
-    comm.contains(".app/") && HELPERS.contains(&comm.rsplit('/').next().unwrap_or_default())
 }
 
 /// Whether `comm`, a process's executable path, is a test browser: one of Playwright's (in its cache,
@@ -211,7 +99,7 @@ pub fn live_processes(storage: &Path, agents: &[String]) -> HashMap<String, Vec<
     let owners = Owners::load(storage, agents);
     let me = std::process::id() as i32;
     let mut live: HashMap<String, Vec<Live>> = HashMap::new();
-    for p in table().into_iter().filter(|p| p.pid != me && !p.helper) {
+    for p in table().into_iter().filter(|p| p.pid != me && !p.left_alone()) {
         if let Some(id) = owners.of(&p) {
             live.entry(id.clone()).or_default().push(Live { pid: p.pid, command: p.command, age_secs: p.age_secs });
         }
@@ -224,48 +112,6 @@ fn agent_ids(state: &AppState) -> Vec<String> {
     state.db.list_agents().unwrap_or_default().into_iter().map(|a| a.id).collect()
 }
 
-/// The process session of `pid`, if it is alive. Windows has no sessions: none there.
-fn session_of(pid: i32) -> Option<i32> {
-    #[cfg(unix)]
-    {
-        let sid = unsafe { libc::getsid(pid) };
-        (sid > 0).then_some(sid)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        None
-    }
-}
-
-/// The process group of `pid`, if it is alive. None on Windows.
-fn group_of(pid: i32) -> Option<i32> {
-    #[cfg(unix)]
-    {
-        let pgid = unsafe { libc::getpgid(pid) };
-        (pgid >= 0).then_some(pgid)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        None
-    }
-}
-
-/// Sends `signal` to `pid`. Windows has no signals: there signal 0 checks the process is alive, and any other ends it.
-fn signal(pid: i32, signal: i32) -> std::io::Result<()> {
-    #[cfg(unix)]
-    return if unsafe { libc::kill(pid, signal) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
-    #[cfg(windows)]
-    {
-        let pid = u32::try_from(pid).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-        if signal != 0 {
-            return crate::job::kill(pid);
-        }
-        if crate::job::alive(pid) { Ok(()) } else { Err(std::io::Error::from(std::io::ErrorKind::NotFound)) }
-    }
-}
-
 /// The script claude runs in each Bash command's shell before the command (`CLAUDE_ENV_FILE`): it records the
 /// shell's session (Claude Code makes the shell a session leader, so `$$` is its id) and sends kills through Loft.
 /// A job (`kill %1`) is the shell's own child, so a call naming only jobs (after the signal option) stays with the
@@ -274,7 +120,7 @@ fn signal(pid: i32, signal: i32) -> std::io::Result<()> {
 /// Loft too, Git Bash leaves the arguments as they are (`MSYS_NO_PATHCONV`: it would read `/PID` as a path), and
 /// during an update's build the kills go through the build it set aside ([`pick_loft`]).
 pub fn env_script(storage: &Path, agent_id: &str, exe: &Path) -> String {
-    env_script_on(storage, agent_id, exe, cfg!(windows))
+    env_script_on(storage, agent_id, exe, os::GIT_BASH)
 }
 
 /// On Windows, the shell code that turns each Git Bash PID among the arguments (`$!`, what Git Bash's `ps` shows
@@ -353,7 +199,7 @@ pub fn write_shims(storage: &Path, exe: &Path) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(&dir)?;
     for (tool, _) in TOOLS {
         let path = dir.join(tool);
-        let text = shim(tool, exe, cfg!(windows));
+        let text = shim(tool, exe, os::GIT_BASH);
         if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
             std::fs::write(&path, text)?;
         }
@@ -405,13 +251,7 @@ fn costs(storage: &Path, what: &str) -> usize {
 /// Drops the records of sessions with no process left, so a session id the system hands out again later isn't
 /// taken for the agent's.
 pub fn prune(storage: &Path) {
-    // Windows has no sessions (see job.rs): none is alive there, and its table isn't read for nothing.
-    let alive: HashSet<i32> = if cfg!(windows) {
-        HashSet::new()
-    } else {
-        cost(storage, "table");
-        table().iter().filter_map(|p| session_of(p.pid)).collect()
-    };
+    let alive = os::live_sessions(storage);
     let Ok(dir) = std::fs::read_dir(storage.join(crate::agents::AGENT_FILES)) else { return };
     for agent in dir.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".sessions")) {
         for e in std::fs::read_dir(agent.path()).into_iter().flatten().flatten() {
@@ -431,9 +271,7 @@ pub async fn pruner(storage: PathBuf) {
         let storage = storage.clone();
         let _ = tokio::task::spawn_blocking(move || {
             prune(&storage);
-            // On Windows, what a Loft that restarts knows of each agent's job (see job.rs).
-            #[cfg(windows)]
-            crate::job::remember_all(&storage);
+            os::remember_jobs(&storage);
         })
         .await;
     }
@@ -442,17 +280,7 @@ pub async fn pruner(storage: PathBuf) {
 /// Stops every process the agent owns, when it is deleted (see [`stop`]): on Windows, where it owns its job's, its
 /// whole job ends, with no process table to read. Its session records go now.
 pub async fn stop_all(storage: &Path, agent_id: &str) {
-    #[cfg(unix)]
-    stop(storage, agent_id, || true, false).await;
-    #[cfg(windows)]
-    {
-        let (storage, id) = (storage.to_path_buf(), agent_id.to_string());
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::job::terminate(&storage, &id);
-            crate::job::forget(&storage, &id);
-        })
-        .await;
-    }
+    os::stop_all(storage, agent_id).await;
     let _ = tokio::fs::remove_dir_all(sessions_dir(storage, agent_id)).await;
 }
 
@@ -476,18 +304,15 @@ async fn stop(storage: &Path, agent_id: &str, proceed: impl FnOnce() -> bool + S
             return vec![];
         }
         let owners = Owners::load(&dir, if browsers_only { &[] } else { std::slice::from_ref(&id) });
-        // On Windows the agent owns only its job's processes: none, and the table isn't read.
-        #[cfg(windows)]
-        if !owners.jobs.values().any(|a| *a == id) {
+        if !owners.may_own(&id) {
             return vec![];
         }
         let me = std::process::id() as i32;
         cost(&dir, "table");
-        let targets: Vec<(i32, i32, i32, String)> = table()
+        let targets: Vec<(i32, os::Mark, i32, String)> = table()
             .into_iter()
-            .filter(|p| p.pid != me && !p.helper && (p.browser || !browsers_only) && owners.of(p) == Some(&id))
-            // On Windows the first stop ends the process: no session to check before a second.
-            .filter_map(|p| Some((p.pid, if cfg!(windows) { 0 } else { session_of(p.pid)? }, p.ppid, p.command)))
+            .filter(|p| p.pid != me && !p.left_alone() && (p.browser || !browsers_only) && owners.of(p) == Some(&id))
+            .filter_map(|p| Some((p.pid, os::mark(p.pid)?, p.ppid, p.command)))
             .collect();
         for (pid, _, _, _) in &targets {
             let _ = signal(*pid, SIGTERM);
@@ -497,19 +322,7 @@ async fn stop(storage: &Path, agent_id: &str, proceed: impl FnOnce() -> bool + S
     .await
     .unwrap_or_default();
     let stopped = targets.iter().map(|(pid, _, ppid, command)| (*pid, *ppid, command.clone())).collect();
-    // On Windows the first stop ended them.
-    if cfg!(unix) && !targets.is_empty() {
-        cost(storage, "grace");
-        tokio::spawn(async move {
-            tokio::time::sleep(STOP_GRACE).await;
-            // Only a process still in the session: the PID may belong to another one by now.
-            for (pid, sid, _, _) in targets {
-                if session_of(pid) == Some(sid) {
-                    let _ = signal(pid, SIGKILL);
-                }
-            }
-        });
-    }
+    os::grace(storage, targets.into_iter().map(|(pid, mark, _, _)| (pid, mark)).collect());
     stopped
 }
 
@@ -588,132 +401,6 @@ pub async fn stop_left_running(State(state): State<AppState>, UrlPath(id): UrlPa
 
 // ---- the process table ------------------------------------------------
 
-#[cfg_attr(windows, allow(dead_code))]
-struct Proc {
-    pid: i32,
-    ppid: i32,
-    uid: u32,
-    /// Seconds since it started.
-    age_secs: u64,
-    command: String,
-    /// One of Xcode's helpers, by its executable.
-    helper: bool,
-    /// A test browser, by its executable (see [`is_test_browser`]).
-    browser: bool,
-    /// It has a terminal: the user's shell, or something run in it.
-    tty: bool,
-    /// It, or a process it runs under, is Loft or a GUI app: never an agent's by its working folder.
-    under_app: bool,
-    /// The sessions of the processes it runs under, nearest first, up to Loft or a GUI app (or launchd).
-    sessions_above: Vec<i32>,
-    /// Its executable's path (`command` is its command line).
-    #[cfg(windows)]
-    exe: String,
-}
-
-/// `ps`'s elapsed time, `[[dd-]hh:]mm:ss`, in seconds.
-#[cfg(unix)]
-fn etime(s: &str) -> Option<u64> {
-    let (days, rest) = s.split_once('-').map_or((0, s), |(d, r)| (d.parse().unwrap_or(0), r));
-    let parts: Vec<u64> = rest.split(':').map(|x| x.parse().ok()).collect::<Option<_>>()?;
-    Some(days * 86400 + parts.iter().fold(0, |t, x| t * 60 + x))
-}
-
-/// Every process on Windows, from the system's snapshot: no terminals, user ids or sessions there, and ownership is by
-/// job. Its command is its command line, or its executable when Loft may not read that.
-#[cfg(windows)]
-fn table() -> Vec<Proc> {
-    crate::job::table()
-        .into_iter()
-        .map(|e| {
-            let browser = is_test_browser(&e.exe.replace('\\', "/"));
-            let command = e.command.filter(|c| !c.trim().is_empty()).unwrap_or_else(|| e.exe.clone());
-            Proc { pid: e.pid as i32, ppid: e.ppid as i32, uid: 0, age_secs: e.age_secs, command, helper: false, browser, tty: false, under_app: false, sessions_above: vec![], exe: e.exe }
-        })
-        .collect()
-}
-
-/// Every process on the Mac, from `ps`.
-#[cfg(unix)]
-fn table() -> Vec<Proc> {
-    let Ok(out) = crate::sys::command("/bin/ps").args(["-axww", "-o", "pid=,ppid=,uid=,etime=,tty=,command="]).output() else {
-        return vec![];
-    };
-    // The executable on its own: `command` mixes it with arguments the agent chooses.
-    let (mut helpers, mut apps, mut browsers) = (HashSet::new(), HashSet::new(), HashSet::new());
-    if let Ok(o) = crate::sys::command("/bin/ps").args(["-axww", "-o", "pid=,comm="]).output() {
-        for l in String::from_utf8_lossy(&o.stdout).lines() {
-            let (pid, comm) = field(l);
-            let Ok(pid) = pid.parse::<i32>() else { continue };
-            if is_helper(comm) {
-                helpers.insert(pid);
-            }
-            if is_gui_app(comm) {
-                apps.insert(pid);
-            }
-            if is_test_browser(comm) {
-                browsers.insert(pid);
-            }
-        }
-    }
-    apps.insert(std::process::id() as i32);
-    let mut procs: Vec<Proc> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| {
-            let (pid, rest) = field(line);
-            let (ppid, rest) = field(rest);
-            let (uid, rest) = field(rest);
-            let (age, rest) = field(rest);
-            let (tty, command) = field(rest);
-            let pid: i32 = pid.parse().ok()?;
-            let tty = !matches!(tty, "??" | "?" | "-");
-            Some(Proc { pid, ppid: ppid.parse().ok()?, uid: uid.parse().ok()?, age_secs: etime(age).unwrap_or(0), command: command.to_string(), helper: helpers.contains(&pid), browser: browsers.contains(&pid), tty, under_app: false, sessions_above: vec![] })
-        })
-        .collect();
-    mark_under_app(&mut procs, &apps, session_of);
-    procs
-}
-
-/// Whether `comm`, a process's executable path, is a GUI app's (the app's own or a helper app's, like VS Code's
-/// `Code Helper (Plugin)`), installed in /Applications or ~/Applications (where JetBrains Toolbox puts its IDEs).
-/// Postgres.app's `postgres` isn't: it's in `bin`, not `MacOS`.
-#[cfg(unix)]
-fn is_gui_app(comm: &str) -> bool {
-    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty()).map(|h| format!("{}/Applications/", h.trim_end_matches('/')));
-    (comm.starts_with("/Applications/") || home.is_some_and(|h| comm.starts_with(&h))) && comm.contains(".app/Contents/MacOS/")
-}
-
-/// Marks the processes that are, or run under, one of `apps` (Loft and the GUI apps), and lists the sessions
-/// (`sid_of`) of the processes each one runs under, up to the first app.
-#[cfg(unix)]
-fn mark_under_app(procs: &mut [Proc], apps: &HashSet<i32>, sid_of: impl Fn(i32) -> Option<i32>) {
-    let parents: HashMap<i32, i32> = procs.iter().map(|p| (p.pid, p.ppid)).collect();
-    let mut sids: HashMap<i32, Option<i32>> = HashMap::new();
-    for p in procs.iter_mut() {
-        let (mut pid, mut seen) = (p.pid, HashSet::new());
-        while pid > 1 && seen.insert(pid) {
-            if apps.contains(&pid) {
-                p.under_app = true;
-                break;
-            }
-            if pid != p.pid {
-                let sid = *sids.entry(pid).or_insert_with(|| sid_of(pid));
-                if let Some(sid) = sid.filter(|s| p.sessions_above.last() != Some(s)) {
-                    p.sessions_above.push(sid);
-                }
-            }
-            pid = parents.get(&pid).copied().unwrap_or(0);
-        }
-    }
-}
-
-/// The first whitespace-separated field of `s`, and the rest.
-fn field(s: &str) -> (&str, &str) {
-    let s = s.trim_start();
-    let end = s.find(char::is_whitespace).unwrap_or(s.len());
-    (&s[..end], s[end..].trim_start())
-}
-
 /// `pid` and the processes it runs under, up to launchd.
 fn ancestors(procs: &[Proc], mut pid: i32) -> HashSet<i32> {
     let parents: HashMap<i32, i32> = procs.iter().map(|p| (p.pid, p.ppid)).collect();
@@ -726,52 +413,6 @@ fn ancestors(procs: &[Proc], mut pid: i32) -> HashSet<i32> {
 
 // ---- signals ----------------------------------------------------------
 
-#[cfg(unix)]
-const SIGTERM: i32 = libc::SIGTERM;
-#[cfg(unix)]
-const SIGKILL: i32 = libc::SIGKILL;
-#[cfg(not(unix))]
-const SIGTERM: i32 = 15;
-#[cfg(not(unix))]
-const SIGKILL: i32 = 9;
-
-#[cfg(unix)]
-const SIGNALS: &[(&str, i32)] = &[
-    ("HUP", libc::SIGHUP),
-    ("INT", libc::SIGINT),
-    ("QUIT", libc::SIGQUIT),
-    ("ILL", libc::SIGILL),
-    ("TRAP", libc::SIGTRAP),
-    ("ABRT", libc::SIGABRT),
-    ("FPE", libc::SIGFPE),
-    ("KILL", libc::SIGKILL),
-    ("BUS", libc::SIGBUS),
-    ("SEGV", libc::SIGSEGV),
-    ("SYS", libc::SIGSYS),
-    ("PIPE", libc::SIGPIPE),
-    ("ALRM", libc::SIGALRM),
-    ("TERM", libc::SIGTERM),
-    ("URG", libc::SIGURG),
-    ("STOP", libc::SIGSTOP),
-    ("TSTP", libc::SIGTSTP),
-    ("CONT", libc::SIGCONT),
-    ("CHLD", libc::SIGCHLD),
-    ("TTIN", libc::SIGTTIN),
-    ("TTOU", libc::SIGTTOU),
-    ("IO", libc::SIGIO),
-    ("XCPU", libc::SIGXCPU),
-    ("XFSZ", libc::SIGXFSZ),
-    ("VTALRM", libc::SIGVTALRM),
-    ("PROF", libc::SIGPROF),
-    ("WINCH", libc::SIGWINCH),
-    ("USR1", libc::SIGUSR1),
-    ("USR2", libc::SIGUSR2),
-];
-
-/// Windows has no signals: the names kill takes, with the usual numbers.
-#[cfg(not(unix))]
-const SIGNALS: &[(&str, i32)] = &[("HUP", 1), ("INT", 2), ("QUIT", 3), ("KILL", SIGKILL), ("TERM", SIGTERM)];
-
 /// A signal by number (`9`) or name (`KILL`, `SIGKILL`, `term`).
 fn signal_of(s: &str) -> Option<i32> {
     if let Ok(n) = s.parse::<i32>() {
@@ -779,7 +420,7 @@ fn signal_of(s: &str) -> Option<i32> {
     }
     let up = s.to_ascii_uppercase();
     let name = up.strip_prefix("SIG").unwrap_or(&up);
-    SIGNALS.iter().find(|(n, _)| *n == name).map(|(_, sig)| *sig)
+    os::SIGNALS.iter().find(|(n, _)| *n == name).map(|(_, sig)| *sig)
 }
 
 // ---- the agent's side: `loft kill-as <tool> <args>` --------------------
@@ -794,7 +435,7 @@ pub fn cli() -> ! {
         eprintln!("loft {ARG}: expected {}", TOOLS.iter().map(|(t, _)| *t).collect::<Vec<_>>().join(", "));
         std::process::exit(2);
     };
-    let Ok(url) = std::env::var(URL_VAR) else { real_command(&tool, real, &args) };
+    let Ok(url) = std::env::var(URL_VAR) else { os::real_command(&tool, real, &args) };
     // Where the command runs: a relative path in an option (`pkill -F server.pid`) is read from there.
     let cwd = std::env::current_dir().ok();
     let body = json!({ "tool": tool, "args": args, "caller": std::process::id(), "cwd": cwd });
@@ -807,32 +448,6 @@ pub fn cli() -> ! {
         Err(e) => {
             eprintln!("{tool}: nothing was stopped: Loft, which checks that the processes are yours, didn't answer ({e}).");
             std::process::exit(1);
-        }
-    }
-}
-
-/// Runs the real command, outside an agent.
-#[cfg(unix)]
-fn real_command(tool: &str, real: &str, args: &[String]) -> ! {
-    let e = crate::sys::exec(crate::sys::command(real).args(args));
-    eprintln!("{tool}: {e}");
-    std::process::exit(126);
-}
-
-/// Runs the real command, outside an agent: Windows' taskkill, from System32 (not the shim of that name on PATH). There
-/// is none for the others.
-#[cfg(windows)]
-fn real_command(tool: &str, real: &str, args: &[String]) -> ! {
-    if real.is_empty() {
-        eprintln!("{tool}: Loft's {tool} works only in an agent's command.");
-        std::process::exit(126);
-    }
-    let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-    match crate::sys::command(root.join("System32").join(real)).args(args).status() {
-        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-        Err(e) => {
-            eprintln!("{tool}: {e}");
-            std::process::exit(126);
         }
     }
 }
@@ -858,18 +473,6 @@ pub fn post(url: &str, body: &str) -> anyhow::Result<Value> {
 }
 
 // ---- Kill rules -------------------------------------------------------
-
-/// The real executable path of `pid` from the kernel, not `ps`'s argv[0], which a process can set to anything.
-#[cfg(target_os = "macos")]
-fn exe_of(pid: i32) -> Option<String> {
-    let mut buf = vec![0u8; 4096];
-    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
-}
-#[cfg(not(target_os = "macos"))]
-fn exe_of(_pid: i32) -> Option<String> {
-    None
-}
 
 /// A folder Xcode names `<Name>-<hash>` in DerivedData: 28 lowercase letters after the dash.
 fn is_build_folder(part: &str) -> bool {
@@ -994,10 +597,10 @@ async fn kill(state: &AppState, a: &Agent, req: KillRequest) -> Output {
     // The URL names the agent, but only a caller in one of its sessions (on Windows, in its job) speaks for it: a
     // command holding another agent's kill URL (a stale environment, a hand-written curl, a shell in its workspace)
     // gets none of that agent's processes as its own.
-    let inside = caller > 0 && caller_agent(&owners, caller) == Some(&a.id);
+    let inside = caller > 0 && owners.caller(caller) == Some(&a.id);
     // Signal 0 only checks the process exists. A PID with no process gets the tool's own error.
     let (own, foreign): (Vec<i32>, Vec<i32>) =
-        pids.into_iter().partition(|&pid| signal == 0 || gone(pid, &by_pid) || (inside && pid != me && owner(pid) == Some(&a.id)));
+        pids.into_iter().partition(|&pid| signal == 0 || os::gone(pid, &by_pid) || (inside && pid != me && owner(pid) == Some(&a.id)));
     send(&own, signal, &tool, &mut out);
     if foreign.is_empty() {
         return out;
@@ -1020,7 +623,7 @@ async fn kill(state: &AppState, a: &Agent, req: KillRequest) -> Output {
         list.push(format!("and {} more", foreign.len() - SHOWN));
     }
     // Their programs, unless one is another agent's live process, Loft's own, or not asked about as this agent's run.
-    let exes: Option<Vec<String>> = (inside && foreign.iter().all(|&pid| pid != me && owner(pid).is_none())).then(|| foreign.iter().filter_map(|&pid| exe_of(pid)).collect()).filter(|e: &Vec<String>| e.len() == foreign.len());
+    let exes: Option<Vec<String>> = (inside && foreign.iter().all(|&pid| pid != me && owner(pid).is_none())).then(|| foreign.iter().filter_map(|&pid| os::exe_of(pid)).collect()).filter(|e: &Vec<String>| e.len() == foreign.len());
     if exes.as_ref().is_some_and(|e| e.iter().all(|x| rule_allows(&a.allowed_tools, x))) {
         send(&foreign, signal, &tool, &mut out);
         return out;
@@ -1055,26 +658,6 @@ async fn kill(state: &AppState, a: &Agent, req: KillRequest) -> Output {
     out
 }
 
-/// The agent a kill's caller runs for: the one whose session it is in, on Windows whose job.
-fn caller_agent(owners: &Owners, caller: i32) -> Option<&String> {
-    #[cfg(windows)]
-    return owners.jobs.get(&caller);
-    #[cfg(not(windows))]
-    session_of(caller).and_then(|sid| owners.sessions.get(&sid))
-}
-
-/// Whether no process has the PID. On Windows, one that isn't in the table taken and isn't running either (it may
-/// have started since).
-fn gone(pid: i32, table: &HashMap<i32, &Proc>) -> bool {
-    #[cfg(windows)]
-    return !table.contains_key(&pid) && signal(pid, 0).is_err();
-    #[cfg(not(windows))]
-    {
-        let _ = table;
-        session_of(pid).is_none()
-    }
-}
-
 fn clip(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max).collect::<String>()) }
 }
@@ -1088,18 +671,7 @@ fn send(pids: &[i32], signal: i32, tool: &str, out: &mut Output) {
             }
             continue;
         };
-        let why = match e.raw_os_error() {
-            #[cfg(unix)]
-            Some(libc::ESRCH) => "No such process".to_string(),
-            #[cfg(unix)]
-            Some(libc::EPERM) => "Operation not permitted".to_string(),
-            // ERROR_INVALID_PARAMETER: OpenProcess has no such process. ERROR_ACCESS_DENIED.
-            #[cfg(windows)]
-            Some(87) => "No such process".to_string(),
-            #[cfg(windows)]
-            Some(5) => "Operation not permitted".to_string(),
-            _ => e.to_string(),
-        };
+        let why = os::reason(&e).map_or_else(|| e.to_string(), String::from);
         out.stderr += &if tool == "taskkill" { format!("ERROR: The process with PID {pid} could not be terminated.\nReason: {why}.\n") } else { format!("{tool}: {pid}: {why}\n") };
         out.code = 1;
     }
@@ -1109,27 +681,9 @@ fn plan(req: &KillRequest, procs: &[Proc]) -> Plan {
     let caller_side = ancestors(procs, req.caller);
     // Without a directory that exists, Loft's own, as before.
     let cwd = req.cwd.as_deref().filter(|d| d.is_absolute() && d.is_dir());
-    #[cfg(windows)]
-    {
-        let _ = cwd;
-        let named: Vec<by_name::Named> = procs
-            .iter()
-            .map(|p| by_name::Named { pid: p.pid, ppid: p.ppid, age_secs: p.age_secs, name: p.exe.rsplit(['\\', '/']).next().unwrap_or_default(), command: &p.command })
-            .collect();
-        match req.tool.as_str() {
-            "kill" => plan_kill(&req.args, req.caller, procs),
-            "pkill" => by_name::pkill(&req.args, &named, &caller_side),
-            "killall" => by_name::killall(&req.args, &named, &caller_side),
-            "taskkill" => by_name::taskkill(&req.args, &named, &caller_side),
-            t => Plan::Done(Output::error(2, format!("{t}: not a kill command\n"))),
-        }
-    }
-    #[cfg(not(windows))]
     match req.tool.as_str() {
         "kill" => plan_kill(&req.args, req.caller, procs),
-        "pkill" => plan_pkill(&req.args, &caller_side, cwd),
-        "killall" => plan_killall(&req.args, &caller_side, cwd),
-        t => Plan::Done(Output::error(2, format!("{t}: not a kill command\n"))),
+        t => os::plan_by_name(t, &req.args, procs, &caller_side, cwd).unwrap_or_else(|| Plan::Done(Output::error(2, format!("{t}: not a kill command\n")))),
     }
 }
 
@@ -1143,9 +697,7 @@ fn plan_kill(args: &[String], caller: i32, procs: &[Proc]) -> Plan {
     let mut rest = args;
     match args.first().map(String::as_str) {
         None => return Plan::Done(Output::error(2, KILL_USAGE.into())),
-        // Windows has no /bin/kill to list its signals: Loft's few.
-        Some("-l" | "-L") if cfg!(windows) => return Plan::Done(Output { stdout: format!("{}\n", names()), ..Default::default() }),
-        Some("-l" | "-L") => return Plan::Done(run("/bin/kill", args, None)),
+        Some("-l" | "-L") => return Plan::Done(os::list_signals(args)),
         Some("-s" | "-n") => {
             let Some(s) = args.get(1) else { return Plan::Done(Output::error(2, KILL_USAGE.into())) };
             let Some(sig) = signal_of(s) else { return bad_signal(s) };
@@ -1165,20 +717,17 @@ fn plan_kill(args: &[String], caller: i32, procs: &[Proc]) -> Plan {
     }
     let mut out = Output::default();
     let mut pids = vec![];
-    let group = |pgid: Option<i32>| -> Vec<i32> { procs.iter().map(|p| p.pid).filter(|&p| pgid.is_some() && group_of(p) == pgid).collect() };
-    let uid = crate::sys::uid();
     for a in rest {
         let found = match a.parse::<i32>() {
             Ok(pid) if pid > 0 => vec![pid],
-            // Windows has no process groups, and every process there would count as the user's.
-            Ok(_) if cfg!(windows) => {
-                out.stderr += &format!("kill: {a}: Windows has no process groups: name each process by its PID\n");
-                out.code = 1;
-                continue;
-            }
-            Ok(0) => group(group_of(caller)),
-            Ok(-1) => procs.iter().filter(|p| p.uid == uid && p.pid != caller && p.pid > 1).map(|p| p.pid).collect(),
-            Ok(n) => group(Some(-n)),
+            Ok(n) => match os::group(n, caller, procs) {
+                Ok(found) => found,
+                Err(why) => {
+                    out.stderr += &format!("kill: {a}: {why}\n");
+                    out.code = 1;
+                    continue;
+                }
+            },
             Err(_) => {
                 out.stderr += &format!("kill: illegal process id: {a}\n");
                 out.code = 1;
@@ -1195,73 +744,14 @@ fn plan_kill(args: &[String], caller: i32, procs: &[Proc]) -> Plan {
 }
 
 fn names() -> String {
-    SIGNALS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(" ")
+    os::SIGNALS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(" ")
 }
 
-/// `pkill [-signal] <pgrep options> pattern`: the processes `pgrep` finds with the same options, but the caller and
-/// what it runs under, which pkill leaves out too.
-#[cfg_attr(windows, allow(dead_code))]
-fn plan_pkill(args: &[String], caller_side: &HashSet<i32>, cwd: Option<&Path>) -> Plan {
-    let (signal, rest) = match args.first().and_then(|a| signal_of(a.strip_prefix('-')?)) {
-        Some(sig) => (sig, &args[1..]),
-        None => (SIGTERM, args),
-    };
-    // `-I` asks before each kill, which no one can answer here.
-    let rest: Vec<String> = rest.iter().filter(|a| *a != "-I").cloned().collect();
-    let found = run("/usr/bin/pgrep", &rest, cwd);
-    if found.code != 0 {
-        return Plan::Done(Output { stdout: String::new(), stderr: found.stderr.replace("pgrep", "pkill"), code: found.code });
-    }
-    let pids = found.stdout.lines().filter_map(|l| field(l).0.parse().ok()).filter(|p| !caller_side.contains(p)).collect();
-    Plan::Signal { signal, pids, out: Output::default() }
-}
-
-/// `killall [-signal] [options] name...`: what `killall -s` (show only) lists with the same options, but the caller
-/// and what it runs under. `-s` and `-l` themselves only print.
-#[cfg_attr(windows, allow(dead_code))]
-fn plan_killall(args: &[String], caller_side: &HashSet<i32>, cwd: Option<&Path>) -> Plan {
-    if args.iter().any(|a| a == "-s" || a == "-l") {
-        return Plan::Done(run("/usr/bin/killall", args, cwd));
-    }
-    let shown = run("/usr/bin/killall", &[&["-s".to_string()], args].concat(), cwd);
-    if shown.code != 0 {
-        return Plan::Done(shown);
-    }
-    // One `kill -<signal> <pid>` line a process.
-    let mut signal = SIGTERM;
-    let mut pids = vec![];
-    for line in shown.stdout.lines() {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        if let ["kill", sig, pid] = words[..]
-            && let (Some(s), Ok(p)) = (signal_of(sig.trim_start_matches('-')), pid.parse::<i32>()) {
-                signal = s;
-                if !caller_side.contains(&p) {
-                    pids.push(p);
-                }
-            }
-    }
-    Plan::Signal { signal, pids, out: Output::default() }
-}
-
-/// Runs a command that only looks processes up or prints (`pgrep`, `killall -s`, `kill -l`), in `cwd` if given.
-fn run(bin: &str, args: &[String], cwd: Option<&Path>) -> Output {
-    let mut cmd = crate::sys::command(bin);
-    if let Some(d) = cwd {
-        cmd.current_dir(d);
-    }
-    match cmd.args(args).output() {
-        Ok(o) => Output {
-            code: o.status.code().unwrap_or(1),
-            stdout: String::from_utf8_lossy(&o.stdout).into(),
-            stderr: String::from_utf8_lossy(&o.stderr).into(),
-        },
-        Err(e) => Output::error(1, format!("{bin}: {e}\n")),
-    }
-}
 
 // Unix only: they start processes in sessions of their own and signal them.
 #[cfg(all(test, unix))]
 mod tests {
+    use super::unix::*;
     use super::*;
     use crate::agents::tests::{fake_claude_state, until};
     use crate::agents::{enqueue, is_running, workspace};
@@ -1463,8 +953,7 @@ mod tests {
 
     #[test]
     fn a_process_under_loft_or_a_gui_app_runs_under_an_app() {
-        use super::{is_gui_app, mark_under_app};
-        let code = "/Applications/Visual Studio Code.app/Contents/MacOS/Electron";
+                let code = "/Applications/Visual Studio Code.app/Contents/MacOS/Electron";
         let plugin = "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)";
         assert!(is_gui_app(code) && is_gui_app(plugin) && is_gui_app("/Applications/Cursor.app/Contents/MacOS/Cursor"));
         assert!(!is_gui_app("/Applications/Postgres.app/Contents/Versions/16/bin/postgres"), "a daemon from an app bundle");
@@ -1485,7 +974,6 @@ mod tests {
 
     #[test]
     fn a_child_that_left_an_agent_s_session_is_the_agent_s() {
-        use super::mark_under_app;
         let p = |pid, ppid| Proc { pid, ppid, uid: 501, age_secs: 0, command: String::new(), helper: false, browser: false, tty: false, under_app: false, sessions_above: vec![] };
         // Loft 100 runs claude 110, whose Bash shell 120 (session 120, recorded) runs a dev server 121; the dev server
         // starts a worker 130 in a session of its own (node `detached`), and the worker runs 131. Loft's git 101 is
@@ -1653,7 +1141,6 @@ mod tests {
 
     #[test]
     fn a_helper_is_its_executable_in_an_app_never_the_arguments() {
-        use super::is_helper;
         assert!(is_helper("/Applications/Xcode.app/Contents/SharedFrameworks/DTServiceHub"));
         assert!(is_helper("/Applications/Xcode beta.app/Contents/Developer/DTServiceHub"));
         assert!(!is_helper("/usr/bin/DTServiceHub"));

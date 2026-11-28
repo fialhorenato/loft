@@ -27,14 +27,6 @@ pub fn hostname() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_default().to_ascii_lowercase()
 }
 
-/// The user this process runs as. Windows has no numeric user id: there it is 0, for every process.
-pub fn uid() -> u32 {
-    #[cfg(unix)]
-    return unsafe { libc::getuid() };
-    #[cfg(not(unix))]
-    0
-}
-
 /// When the file's metadata last changed (ctime), which an edit can't set back. Windows has none: there it is when
 /// the file was created, which a copy (keeping the old mtime) also sets to the day it arrived.
 pub fn ctime(m: &std::fs::Metadata) -> std::time::SystemTime {
@@ -134,6 +126,13 @@ pub fn file_info(h: std::os::windows::io::RawHandle) -> Option<windows_sys::Win3
     let mut i: fs::BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: an open handle and an out pointer.
     (unsafe { fs::GetFileInformationByHandle(h, &mut i) } != 0).then_some(i)
+}
+
+/// `s` as the NUL-terminated UTF-16 string Windows' `…W` calls take.
+#[cfg(windows)]
+pub fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain([0]).collect()
 }
 
 /// Whether `a` and `b` are names of one file (hard links). Links are not followed: a symlink is its own file, not
@@ -254,6 +253,12 @@ fn windows_form(s: &str) -> std::borrow::Cow<'_, str> {
 pub fn forward_slashes(p: &Path) -> String {
     let s = p.to_string_lossy();
     if cfg!(windows) { s.replace('\\', "/") } else { s.into_owned() }
+}
+
+/// A program's name the way Windows matches one: lowercased, without `.exe` (`Node.EXE` is `node`).
+pub fn program_name(name: &str) -> String {
+    let lower = name.to_lowercase();
+    lower.strip_suffix(".exe").map(String::from).unwrap_or(lower)
 }
 
 /// The program `bin` names, as [`find_tool`] finds it: on Windows `claude` is `claude.exe` or `claude.cmd`. When

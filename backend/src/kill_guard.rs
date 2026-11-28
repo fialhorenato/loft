@@ -2160,8 +2160,7 @@ fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
 
 /// A command name as Windows finds it: its last part (after `/`, `\\` or a drive's `:`), lowercased, without `.exe`.
 fn program(name: &str) -> String {
-    let last = name.rsplit(['/', '\\', ':']).next().unwrap_or_default().to_lowercase();
-    last.strip_suffix(".exe").map(String::from).unwrap_or(last)
+    crate::sys::program_name(name.rsplit(['/', '\\', ':']).next().unwrap_or_default())
 }
 
 /// The kill tool a command name runs, by any spelling (see [`program`]).

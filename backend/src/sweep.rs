@@ -226,9 +226,8 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         let dir = path.ancestors().find(|p| p.exists())?;
-        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let wide = crate::sys::wide(dir.as_os_str());
         let mut free = 0u64;
         // SAFETY: a NUL-terminated path and an out pointer; the other two totals aren't asked for.
         let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
