@@ -271,7 +271,8 @@ fn signal(pid: i32, signal: i32) -> std::io::Result<()> {
 /// A job (`kill %1`) is the shell's own child, so a call naming only jobs (after the signal option) stays with the
 /// builtin; one that mixes jobs and PIDs is refused, or the builtin would signal the PIDs too. On Windows the shell is
 /// already in the agent's job (see job.rs), so nothing is recorded, the paths are Git Bash's, `taskkill` goes through
-/// Loft too, and Git Bash leaves the arguments as they are (`MSYS_NO_PATHCONV`: it would read `/PID` as a path).
+/// Loft too, Git Bash leaves the arguments as they are (`MSYS_NO_PATHCONV`: it would read `/PID` as a path), and
+/// during an update's build the kills go through the build it set aside ([`pick_loft`]).
 pub fn env_script(storage: &Path, agent_id: &str, exe: &Path) -> String {
     env_script_on(storage, agent_id, exe, cfg!(windows))
 }
@@ -297,7 +298,7 @@ shift "$n"
 fn env_script_on(storage: &Path, agent_id: &str, exe: &Path, windows: bool) -> String {
     let loft = quote(&crate::sys::bash_path(exe));
     let (record, run, to_windows, taskkill) = if windows {
-        let run = format!("MSYS_NO_PATHCONV=1 {loft}");
+        let run = format!("local {}MSYS_NO_PATHCONV=1 \"$l\"", pick_loft(exe));
         let pids = windows_pids("local a ").lines().map(|l| format!("    {l}\n")).collect::<String>();
         let taskkill = format!("taskkill() {{ {run} {ARG} taskkill \"$@\"; }}\n");
         ("# Loft: sends kills through Loft.".to_string(), run, pids, taskkill)
@@ -333,6 +334,14 @@ export PATH
     )
 }
 
+/// Shell code (Git Bash's, on Windows) that sets `l` to the Loft binary `exe` the agents run or, while an update
+/// builds the next one, to the running build it set aside: Windows' update moves `loft.exe` to `loft.old.exe` and cargo
+/// writes the new one only once it's built (see updater.rs), so a run that starts meanwhile keeps its hook and kills.
+pub fn pick_loft(exe: &Path) -> String {
+    let (exe, old) = (crate::sys::bash_path(exe), crate::sys::bash_path(&crate::updater::old_of(exe)));
+    format!("l={}; [ -f \"$l\" ] || l={}; ", quote(&exe), quote(&old))
+}
+
 fn shims_dir(storage: &Path) -> PathBuf {
     storage.join(crate::agents::AGENT_FILES).join("bin")
 }
@@ -353,15 +362,15 @@ pub fn write_shims(storage: &Path, exe: &Path) -> anyhow::Result<PathBuf> {
     Ok(dir)
 }
 
-/// The shim for `tool`: on Windows it turns Git Bash PIDs into Windows ones for `kill`, and keeps Git Bash from
-/// reading the arguments as paths (see [`env_script`]).
+/// The shim for `tool`: on Windows it turns Git Bash PIDs into Windows ones for `kill`, keeps Git Bash from reading
+/// the arguments as paths, and runs the set-aside build during an update's build (see [`env_script`]).
 fn shim(tool: &str, exe: &Path, windows: bool) -> String {
     let loft = quote(&crate::sys::bash_path(exe));
     if !windows {
         return format!("#!/bin/sh\nexec {loft} {ARG} {tool} \"$@\"\n");
     }
     let pids = if tool == "kill" { windows_pids("") } else { String::new() };
-    format!("#!/bin/sh\n{pids}MSYS_NO_PATHCONV=1\nexport MSYS_NO_PATHCONV\nexec {loft} {ARG} {tool} \"$@\"\n")
+    format!("#!/bin/sh\n{pids}MSYS_NO_PATHCONV=1\nexport MSYS_NO_PATHCONV\n{}exec \"$l\" {ARG} {tool} \"$@\"\n", pick_loft(exe))
 }
 
 /// `s` as one shell word: quoted when it holds anything but plain characters.
@@ -2206,7 +2215,8 @@ mod job_tests {
         assert!(!windows.contains("sessions") && !windows.contains("$$"), "{windows}");
         // The kills still go through Loft, taskkill too, with their arguments as written (`//PID`, `/IM`).
         for tool in ["pkill", "killall", "taskkill"] {
-            assert!(windows.contains(&format!("{tool}() {{ MSYS_NO_PATHCONV=1 '/opt/loft/loft' kill-as {tool} \"$@\"; }}")), "{windows}");
+            let pick = "local l='/opt/loft/loft'; [ -f \"$l\" ] || l='/opt/loft/loft.old'; ";
+            assert!(windows.contains(&format!("{tool}() {{ {pick}MSYS_NO_PATHCONV=1 \"$l\" kill-as {tool} \"$@\"; }}")), "{windows}");
         }
         // kill turns Git Bash PIDs into Windows ones.
         assert!(windows.contains("/proc/$a/winpid"), "{windows}");
@@ -2248,9 +2258,35 @@ mod job_tests {
         let exe = Path::new("/c/loft/loft.exe");
         assert_eq!(shim("pkill", exe, false), "#!/bin/sh\nexec '/c/loft/loft.exe' kill-as pkill \"$@\"\n");
         let taskkill = shim("taskkill", exe, true);
-        assert!(taskkill.ends_with("MSYS_NO_PATHCONV=1\nexport MSYS_NO_PATHCONV\nexec '/c/loft/loft.exe' kill-as taskkill \"$@\"\n"), "{taskkill}");
+        let pick = "l='/c/loft/loft.exe'; [ -f \"$l\" ] || l='/c/loft/loft.old.exe'; ";
+        assert!(taskkill.ends_with(&format!("MSYS_NO_PATHCONV=1\nexport MSYS_NO_PATHCONV\n{pick}exec \"$l\" kill-as taskkill \"$@\"\n")), "{taskkill}");
         assert!(!taskkill.contains("winpid"));
         assert!(shim("kill", exe, true).contains("/proc/$a/winpid"));
+    }
+
+    /// While an update builds on Windows, `loft.exe` is gone (moved to `loft.old.exe`, the build still running) until
+    /// cargo writes the new one: the kills run the set-aside build meanwhile, and the new one once it's there.
+    #[cfg(unix)]
+    #[test]
+    fn during_an_update_s_build_the_kills_run_the_set_aside_build() {
+        let dir = crate::testdir::for_this_test("kills-set-aside");
+        let (exe, old, storage) = (dir.join("loft"), dir.join("loft.old"), dir.join("storage"));
+        let fake = |p: &Path, name: &str| {
+            std::fs::write(p, format!("#!/bin/sh\nprintf '%s,' {name} \"$@\"\n")).unwrap();
+            crate::owner_only::executable(p).unwrap();
+        };
+        fake(&old, "old");
+        let env = env_script_on(&storage, "a1", &exe, true);
+        let shim_file = dir.join("killall");
+        std::fs::write(&shim_file, shim("killall", &exe, true)).unwrap();
+        crate::owner_only::executable(&shim_file).unwrap();
+        let run = || {
+            let out = std::process::Command::new("/bin/bash").arg("-c").arg(format!("{env}\nkill 77; pkill -f vite; taskkill //IM x; '{}' node", shim_file.display())).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert_eq!(run(), "old,kill-as,kill,77,old,kill-as,pkill,-f,vite,old,kill-as,taskkill,//IM,x,old,kill-as,killall,node,");
+        fake(&exe, "new");
+        assert_eq!(run(), "new,kill-as,kill,77,new,kill-as,pkill,-f,vite,new,kill-as,taskkill,//IM,x,new,kill-as,killall,node,");
     }
 
     /// On Windows: the agent's own processes are those in its job, and a kill stops them without asking, while any other

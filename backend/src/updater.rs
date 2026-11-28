@@ -88,8 +88,21 @@ fn running_agents(state: &AppState) -> usize {
     state.rt.lock().unwrap().running.len()
 }
 
+/// The program the updater runs for `bin`: on Windows the file Loft finds for it (see `sys::find_tool`), since pnpm,
+/// corepack and npm are `.cmd` files there, which `Command` doesn't find by their bare name. Elsewhere `bin` itself.
+fn tool(bin: &str) -> PathBuf {
+    if cfg!(windows) { crate::sys::program(bin) } else { PathBuf::from(bin) }
+}
+
 async fn run(dir: &Path, program: &str, args: &[&str]) -> Result<String> {
-    let out = Command::new(program).args(args).current_dir(dir).env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0").output().await?;
+    run_file(dir, program, &tool(program), args).await
+}
+
+/// Runs `file`, the program `program` names, with no console window on Windows (Loft may have none of its own).
+async fn run_file(dir: &Path, program: &str, file: &Path, args: &[&str]) -> Result<String> {
+    let mut cmd = Command::new(file);
+    crate::sys::no_window(cmd.as_std_mut());
+    let out = cmd.args(args).current_dir(dir).env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0").output().await?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let lines: Vec<&str> = err.lines().collect();
@@ -139,11 +152,12 @@ fn blocked(state: &AppState, head: &str, why: String) {
 
 /// The pinned pnpm (`packageManager` in frontend/package.json): an installed pnpm, else corepack's, else fetched
 /// through `npm exec`. Never plain `npm install`: that would resolve the dependencies fresh, with no lockfile.
-/// Keep in step with scripts/frontend-pm.sh.
-async fn pnpm(dir: &Path) -> Result<(&'static str, Vec<String>)> {
+/// Keep in step with scripts/frontend-pm.sh. `tool` is where each program is ([`tool`], in tests a folder's).
+async fn pnpm(dir: &Path, tool: &(dyn Fn(&str) -> PathBuf + Sync)) -> Result<(&'static str, PathBuf, Vec<String>)> {
     for (program, pre) in [("pnpm", &[][..]), ("corepack", &["pnpm"][..])] {
-        if run(dir, program, &[pre, &["--version"]].concat()).await.is_ok() {
-            return Ok((program, pre.iter().map(|s| s.to_string()).collect()));
+        let file = tool(program);
+        if run_file(dir, program, &file, &[pre, &["--version"]].concat()).await.is_ok() {
+            return Ok((program, file, pre.iter().map(|s| s.to_string()).collect()));
         }
     }
     let pkg: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("package.json"))?)?;
@@ -151,7 +165,20 @@ async fn pnpm(dir: &Path) -> Result<(&'static str, Vec<String>)> {
     let Some(version) = version.filter(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.')) else {
         bail!("frontend/package.json has no pinned pnpm in `packageManager`");
     };
-    Ok(("npm", ["exec", "--yes", &format!("pnpm@{version}"), "--"].map(String::from).to_vec()))
+    Ok(("npm", tool("npm"), ["exec", "--yes", &format!("pnpm@{version}"), "--"].map(String::from).to_vec()))
+}
+
+/// Installs the frontend's dependencies from the lockfile and builds it, in `frontend`.
+async fn build_frontend(frontend: &Path, tool: &(dyn Fn(&str) -> PathBuf + Sync)) -> Result<()> {
+    let (pm, file, pre) = pnpm(frontend, tool).await?;
+    let pre: Vec<&str> = pre.iter().map(String::as_str).collect();
+    let modules = frontend.join("node_modules");
+    if modules.is_dir() && stale_modules(modules.join(".modules.yaml").is_file()) {
+        std::fs::remove_dir_all(&modules)?;
+    }
+    run_file(frontend, pm, &file, &[&pre[..], &["install", "--frozen-lockfile", "--ignore-workspace"]].concat()).await?;
+    run_file(frontend, pm, &file, &[&pre[..], &["run", "build"]].concat()).await?;
+    Ok(())
 }
 
 /// node_modules made by npm: pnpm leaves a `.modules.yaml` there, npm doesn't. pnpm won't reuse npm's without a
@@ -175,15 +202,7 @@ async fn install(root: &Path) -> Result<()> {
     // A failed build leaves the running build where a restart finds it.
     aside.restore();
     built?;
-    let frontend = root.join("frontend");
-    let (pm, pre) = pnpm(&frontend).await?;
-    let pre: Vec<&str> = pre.iter().map(String::as_str).collect();
-    let modules = frontend.join("node_modules");
-    if modules.is_dir() && stale_modules(modules.join(".modules.yaml").is_file()) {
-        std::fs::remove_dir_all(&modules)?;
-    }
-    run(&frontend, pm, &[&pre[..], &["install", "--frozen-lockfile", "--ignore-workspace"]].concat()).await?;
-    run(&frontend, pm, &[&pre[..], &["run", "build"]].concat()).await?;
+    build_frontend(&root.join("frontend"), &tool).await?;
     // The Herdr UI client, once it was set up: rebuilt so new chat tabs run the new version.
     let herdr = root.join("herdr");
     if herdr.join("target").join("release").join("loft-herdr").is_file()
@@ -206,7 +225,7 @@ fn running_build() -> Option<PathBuf> {
 }
 
 /// Where an update sets `exe` aside: `loft.old.exe` beside `loft.exe`.
-fn old_of(exe: &Path) -> PathBuf {
+pub(crate) fn old_of(exe: &Path) -> PathBuf {
     let mut name = exe.file_stem().unwrap_or_default().to_os_string();
     name.push(".old");
     if let Some(ext) = exe.extension() {
@@ -702,6 +721,45 @@ mod tests {
     fn node_modules_made_by_npm_is_stale() {
         assert!(super::stale_modules(false));
         assert!(!super::stale_modules(true));
+    }
+
+    /// The frontend step finds pnpm, else corepack, else npm the way Loft finds tools, and runs it: on Windows each is
+    /// a `.cmd` file (as npm installs them), elsewhere a script. The fakes log what they're run with.
+    #[tokio::test]
+    async fn the_frontend_builds_with_pnpm_corepack_or_npm_installed_as_cmd_files() {
+        let dir = crate::testdir::for_this_test("updater-frontend-tools");
+        let (bin, frontend) = (dir.join("bin"), dir.join("frontend"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&frontend).unwrap();
+        std::fs::write(frontend.join("package.json"), r#"{"packageManager":"pnpm@9.1.0+sha512.abc"}"#).unwrap();
+        let fake = |name: &str| {
+            if cfg!(windows) {
+                std::fs::write(bin.join(format!("{name}.cmd")), format!("@echo off\r\n>>\"%~dp0log.txt\" echo {name} %*\r\n")).unwrap();
+            } else {
+                std::fs::write(bin.join(name), format!("#!/bin/sh\necho \"{name} $*\" >> \"$(dirname \"$0\")/log.txt\"\n")).unwrap();
+                crate::owner_only::executable(&bin.join(name)).unwrap();
+            }
+        };
+        let remove = |name: &str| std::fs::remove_file(bin.join(if cfg!(windows) { format!("{name}.cmd") } else { name.to_string() })).unwrap();
+        // Only the test's folder, so a pnpm on this machine isn't found instead.
+        let path = std::env::join_paths([&bin]).unwrap();
+        let tool = |b: &str| crate::sys::find_tool_on(b, Some(path.clone())).unwrap_or_else(|| dir.join("missing").join(b));
+        let log = || {
+            let text = std::fs::read_to_string(bin.join("log.txt")).unwrap_or_default();
+            std::fs::remove_file(bin.join("log.txt")).ok();
+            text.lines().map(str::trim_end).collect::<Vec<_>>().join("\n")
+        };
+        for name in ["pnpm", "corepack", "npm"] {
+            fake(name);
+        }
+        super::build_frontend(&frontend, &tool).await.unwrap();
+        assert_eq!(log(), "pnpm --version\npnpm install --frozen-lockfile --ignore-workspace\npnpm run build");
+        remove("pnpm");
+        super::build_frontend(&frontend, &tool).await.unwrap();
+        assert_eq!(log(), "corepack pnpm --version\ncorepack pnpm install --frozen-lockfile --ignore-workspace\ncorepack pnpm run build");
+        remove("corepack");
+        super::build_frontend(&frontend, &tool).await.unwrap();
+        assert_eq!(log(), "npm exec --yes pnpm@9.1.0 -- install --frozen-lockfile --ignore-workspace\nnpm exec --yes pnpm@9.1.0 -- run build");
     }
 
     use std::time::{Duration, SystemTime};

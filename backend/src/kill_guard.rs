@@ -77,9 +77,18 @@ pub fn hook() -> ! {
 }
 
 /// The `hooks` of a settings file that installs the hook, run as `exe kill-guard` (by its Git Bash path on Windows, where
-/// Claude Code runs hooks in Git Bash). It may wait for the user that long.
+/// Claude Code runs hooks in Git Bash, and by the build an update set aside while it builds the next one, see
+/// `processes::pick_loft`). It may wait for the user that long.
 pub fn hooks(exe: &std::path::Path) -> Value {
-    let command = format!("'{}' {ARG}", crate::sys::bash_path(exe).replace('\'', r"'\''"));
+    hooks_on(exe, cfg!(windows))
+}
+
+fn hooks_on(exe: &std::path::Path, windows: bool) -> Value {
+    let command = if windows {
+        format!("{}\"$l\" {ARG}", crate::processes::pick_loft(exe))
+    } else {
+        format!("'{}' {ARG}", crate::sys::bash_path(exe).replace('\'', r"'\''"))
+    };
     let timeout = crate::agents::TOOL_WAIT.as_secs();
     json!({ "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": command, "timeout": timeout }] }] })
 }
@@ -3792,6 +3801,25 @@ mod tests {
         assert_eq!(hook["hooks"][0]["command"], r"'/Apps/it'\''s here/loft' kill-guard");
         // It may wait for the user about a change to their checkout.
         assert_eq!(hook["hooks"][0]["timeout"], crate::agents::TOOL_WAIT.as_secs());
+    }
+
+    /// While an update builds on Windows, `loft.exe` is gone (moved to `loft.old.exe`, the build still running) until
+    /// cargo writes the new one: the hook runs the set-aside build meanwhile, and the new one once it's there.
+    #[cfg(unix)]
+    #[test]
+    fn during_an_update_s_build_the_hook_runs_the_set_aside_build() {
+        let dir = crate::testdir::for_this_test("hook-set-aside");
+        let (exe, old) = (dir.join("it's loft"), dir.join("it's loft.old"));
+        let fake = |p: &std::path::Path, name: &str| {
+            std::fs::write(p, format!("#!/bin/sh\nprintf '%s,' {name} \"$@\"\n")).unwrap();
+            crate::owner_only::executable(p).unwrap();
+        };
+        let command = hooks_on(&exe, true)["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap().to_string();
+        let run = || String::from_utf8_lossy(&std::process::Command::new("/bin/bash").arg("-c").arg(&command).output().unwrap().stdout).into_owned();
+        fake(&old, "old");
+        assert_eq!(run(), "old,kill-guard,");
+        fake(&exe, "new");
+        assert_eq!(run(), "new,kill-guard,");
     }
 
     // A user's checkout and an agent's clone of it, as the Loft workspace sits inside the user's repo. Unix paths:

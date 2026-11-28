@@ -160,9 +160,19 @@ pub fn find_tool(bin: &str) -> Option<PathBuf> {
 /// Every copy of the tool `bin` [`find_tool`] would find, in the order it looks: for a tool whose first copy may not
 /// answer (a CLI on PATH that can't reach the app installed elsewhere).
 pub fn find_tools(bin: &str) -> Vec<PathBuf> {
-    let exts = if cfg!(windows) { run_extensions(std::env::var("PATHEXT").ok()) } else { vec![] };
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    locate_all(bin, std::env::var_os("PATH"), &exts, &install_paths(bin, std::env::consts::OS, &env))
+    locate_all(bin, std::env::var_os("PATH"), &tool_extensions(), &install_paths(bin, std::env::consts::OS, &env))
+}
+
+/// The tool `bin` in the folders `path` lists, the way [`find_tool`] looks in each, and nowhere else.
+#[cfg(test)]
+pub fn find_tool_on(bin: &str, path: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    locate(bin, path, &tool_extensions(), &[])
+}
+
+/// The extensions a tool's file may have: Windows' run extensions there, none elsewhere.
+fn tool_extensions() -> Vec<String> {
+    if cfg!(windows) { run_extensions(std::env::var("PATHEXT").ok()) } else { vec![] }
 }
 
 /// Sets `cmd` to start without a console window on Windows, where a console program started by Loft (which may
