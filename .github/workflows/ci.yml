@@ -1,9 +1,11 @@
 # Builds and tests the backend and the web app on Linux and Windows, side by side, for pull requests into develop
-# (spec PRs included) that touch them. No macOS: the team's agents test on a Mac already. Alongside, a fresh Windows
-# checkout runs setup.sh in Git Bash, answered through stdin, and start.sh (scripts/test-setup.sh).
+# (spec PRs included) that touch them. No macOS: the team's agents test on a Mac already. Alongside, a fresh checkout
+# runs setup.sh (in Git Bash on Windows), answered through stdin, and start.sh (scripts/test-setup.sh): only when what
+# it tests changed (the scripts, the updater, Cargo.* or this workflow), since its release builds are the slow part.
 #
-# The Rust cache is keyed by Cargo.lock and saved only on pushes to develop, so pull requests only read it; after
-# such a push, only the newest cache of each system is kept.
+# The Rust caches (debug for the tests, release for setup) are keyed by system and Cargo.lock and saved only on pushes
+# to develop, so pull requests only read them; after such a push, only the newest cache of each kind is kept.
+# Actions are pinned by commit, and checkouts keep no credentials while the branch's code runs.
 name: CI
 
 on:
@@ -30,6 +32,11 @@ on:
       - site/install.sh
       - .github/workflows/ci.yml
   workflow_dispatch:
+    inputs:
+      setup:
+        description: Run setup.sh and start.sh too (scripts/test-setup.sh)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -43,6 +50,44 @@ defaults:
     shell: bash
 
 jobs:
+  # Whether the setup job runs: the files the pull request or the push changed, from the API (no checkout). When they
+  # can't be listed (a new branch, an API error, a push of more files than the compare lists), it runs.
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      setup: ${{ steps.filter.outputs.setup }}
+    steps:
+      - name: Does it touch what setup tests?
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          ASKED: ${{ inputs.setup }}
+        run: |
+          setup=true
+          case "$EVENT" in
+            pull_request) files=$(gh api --paginate "repos/$GH_REPO/pulls/$PR/files" --jq '.[].filename') || files="" ;;
+            push) [[ $BEFORE =~ ^0+$ ]] || files=$(gh api "repos/$GH_REPO/compare/$BEFORE...$AFTER" --jq 'if (.files // [] | length) < 300 then (.files // [])[].filename else empty end') || files="" ;;
+            workflow_dispatch) [ "$ASKED" = false ] && setup=false; files="" ;;
+          esac
+          if [ -n "${files:-}" ]; then
+            setup=false
+            while read -r f; do
+              case "$f" in
+                scripts/*|setup.sh|start.sh|dev.sh|site/install.sh|backend/src/updater.rs|backend/Cargo.*|.github/workflows/ci.yml) setup=true ;;
+              esac
+            done <<< "$files"
+          fi
+          echo "setup=$setup" | tee -a "$GITHUB_OUTPUT"
+
   test:
     name: ${{ matrix.os == 'windows-latest' && 'Windows' || 'Linux' }}
     runs-on: ${{ matrix.os }}
@@ -54,9 +99,11 @@ jobs:
       CARGO_INCREMENTAL: 0
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
 
@@ -71,7 +118,7 @@ jobs:
 
       - name: Restore the Rust cache
         id: rust-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -81,10 +128,7 @@ jobs:
           key: rust-${{ runner.os }}-${{ hashFiles('backend/Cargo.lock') }}
           restore-keys: rust-${{ runner.os }}-
 
-      - name: Backend build
-        working-directory: backend
-        run: cargo build --locked
-
+      # One cargo command: the tests build the binary too (tests/arguments.rs runs it).
       - name: Backend tests
         working-directory: backend
         run: cargo test --locked
@@ -99,7 +143,7 @@ jobs:
 
       - name: Save the Rust cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/develop' && steps.rust-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -110,6 +154,8 @@ jobs:
 
   setup:
     name: ${{ matrix.os == 'windows-latest' && 'Windows' || 'Linux' }} setup
+    needs: changes
+    if: needs.changes.outputs.setup == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -119,36 +165,61 @@ jobs:
       CARGO_INCREMENTAL: 0
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
 
       - name: Rust stable
         run: rustup update stable --no-self-update && rustup default stable
 
-      # setup.sh's release build and start.sh; no Rust cache: the test job's holds debug builds.
+      # Its own cache: setup.sh and start.sh build release, the test job debug.
+      - name: Restore the release cache
+        id: release-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            backend/target
+          key: rust-release-${{ runner.os }}-${{ hashFiles('backend/Cargo.lock') }}
+          restore-keys: rust-release-${{ runner.os }}-
+
       - name: setup.sh and start.sh
         run: bash scripts/test-setup.sh
 
+      - name: Save the release cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/develop' && steps.release-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            backend/target
+          key: ${{ steps.release-cache.outputs.cache-primary-key }}
+
   prune-caches:
     name: Keep the newest Rust caches
-    needs: test
+    needs: [test, setup]
     if: always() && github.event_name == 'push' && github.ref == 'refs/heads/develop'
     runs-on: ubuntu-latest
     permissions:
       actions: write
     steps:
-      - name: Delete all but the newest Rust cache of each system
+      - name: Delete all but the newest Rust cache of each kind and system
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          for os in Linux Windows; do
-            gh cache list --key "rust-$os-" --sort created_at --order desc --limit 100 --json id --jq '.[1:][].id' |
+          for kind in rust-Linux rust-Windows rust-release-Linux rust-release-Windows; do
+            gh cache list --key "$kind-" --sort created_at --order desc --limit 100 --json id --jq '.[1:][].id' |
               while read -r id; do
-                echo "Deleting cache $id (rust-$os)"
+                echo "Deleting cache $id ($kind)"
                 gh cache delete "$id"
               done
           done
