@@ -462,10 +462,11 @@ pub(crate) mod tests {
     use super::*;
 
     /// A suspended `cmd` that starts a `ping` (which waits 30 s) in the background and waits on another: a tree two
-    /// processes deep, with a child its parent doesn't wait for.
+    /// processes deep, with a child its parent doesn't wait for. `ping` by its full path: under `cargo test` the PATH
+    /// starts with every folder of whisper.cpp's build (whisper-rs-sys's link paths), too long for cmd to search.
     pub(crate) async fn spawn_tree(storage: &Path, agent_id: &str) -> tokio::process::Child {
         let mut cmd = tokio::process::Command::new("cmd");
-        cmd.args(["/d", "/c", "start /b ping -n 30 127.0.0.1 >nul & ping -n 30 127.0.0.1 >nul"]).creation_flags(CREATION_FLAGS).kill_on_drop(true);
+        cmd.args(["/d", "/c", r"start /b %SystemRoot%\System32\PING.EXE -n 30 127.0.0.1 >nul & %SystemRoot%\System32\PING.EXE -n 30 127.0.0.1 >nul"]).creation_flags(CREATION_FLAGS).kill_on_drop(true);
         let child = cmd.spawn().unwrap();
         join(storage, agent_id, &child).await.unwrap();
         child
