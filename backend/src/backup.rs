@@ -89,7 +89,7 @@ fn move_old_default(settings: &crate::settings::Settings) {
 
 /// Moves the folder `old` to `new` when `old` is a folder and nothing is at `new` yet. When `rename` can't (`new` on
 /// another disk), the backups in `old` are copied to `new` and deleted from `old`; when that fails too, they stay in
-/// `old`, which each backup then prunes as well (`run`).
+/// `old`, which each backup then prunes together with `new` (`prune`).
 fn move_old(old: &Path, new: &Path, rename: impl Fn(&Path, &Path) -> std::io::Result<()>) {
     if !old.is_dir() || std::fs::symlink_metadata(new).is_ok() {
         return;
@@ -276,12 +276,15 @@ fn keep(mut times: Vec<NaiveDateTime>) -> HashSet<NaiveDateTime> {
     kept
 }
 
-/// Deletes the backups in `root` that `keep` doesn't keep.
-pub fn prune(root: &Path) {
-    let times = list(root);
-    let kept = keep(times.clone());
-    for t in times.into_iter().filter(|t| !kept.contains(t)) {
-        if let Err(e) = std::fs::remove_dir_all(root.join(t.format(NAME).to_string())) {
+/// Deletes the backups that `keep` doesn't keep from `root` and, when it's a folder, from `old` (the old Linux default
+/// folder, when Loft couldn't move it: see `move_old`). Both are kept as one set, so the backups in `old` age out as
+/// newer ones land in `root`.
+pub fn prune(root: &Path, old: Option<&Path>) {
+    let folders = std::iter::once(root).chain(old.filter(|o| o.is_dir() && *o != root));
+    let all: Vec<(&Path, NaiveDateTime)> = folders.flat_map(|f| list(f).into_iter().map(move |t| (f, t))).collect();
+    let kept = keep(all.iter().map(|(_, t)| *t).collect());
+    for (folder, t) in all.into_iter().filter(|(_, t)| !kept.contains(t)) {
+        if let Err(e) = std::fs::remove_dir_all(folder.join(t.format(NAME).to_string())) {
             tracing::warn!("deleting an old backup: {e}");
         }
     }
@@ -310,11 +313,7 @@ pub async fn run(state: &AppState) -> Status {
                 make(&db, &settings, &root, Local::now().naive_local())
             };
             if made.is_ok() {
-                prune(&root);
-                // Backups left in the old Linux default folder, when Loft couldn't move them (see move_old).
-                if let Some(old) = old.filter(|o| o.is_dir()) {
-                    prune(&old);
-                }
+                prune(&root, old.as_deref());
             }
             (made, newest(&root))
         })
@@ -628,10 +627,44 @@ mod tests {
         }
         std::fs::write(root.join("notes.txt"), "mine").unwrap();
         std::fs::create_dir_all(root.join("2020-01-01_000000.partial")).unwrap();
-        prune(&root);
+        prune(&root, None);
         assert_eq!(list(&root).len(), 10, "7 days + the 3 earlier weeks");
         assert!(root.join("notes.txt").exists() && root.join("2020-01-01_000000.partial").exists(), "anything else is left alone");
         assert_eq!(newest(&root).unwrap().at.naive_local(), end);
+    }
+
+    #[test]
+    fn backups_left_in_the_old_folder_age_out_with_the_new_ones() {
+        let d = temp();
+        let (root, old) = (d.join("new"), d.join("old"));
+        let add = |folder: &Path, at: NaiveDateTime| {
+            let b = folder.join(at.format(NAME).to_string());
+            std::fs::create_dir_all(&b).unwrap();
+            std::fs::write(b.join("loft.db"), "x").unwrap();
+        };
+        // 30 days of backups the move couldn't take along, then a daily backup in the new folder from 2026-11-01.
+        for day in 1..=30 {
+            add(&old, t(&format!("2026-10-{day:02} 03:00")));
+        }
+        std::fs::write(old.join("notes.txt"), "mine").unwrap();
+        let mut olds: Vec<usize> = vec![];
+        for day in 1..=29 {
+            add(&root, t(&format!("2026-11-{day:02} 03:00")));
+            prune(&root, Some(&old));
+            olds.push(list(&old).len());
+        }
+        // Pruned as one set: on Sunday 2026-11-01 the old folder keeps its last 6 days (10-25..30, the last one this
+        // week's too) and the newest of 2 earlier weeks (10-11, 10-18)...
+        assert_eq!(olds[0], 6 + 2);
+        // ...and once the new folder holds 7 days and 4 weeks of its own (up to Sunday 2026-11-29), nothing old is kept.
+        assert_eq!(list(&old), vec![]);
+        assert_eq!(list(&root).len(), 7 + 3, "7 days + the 3 earlier weeks, all in the new folder");
+        assert!(olds.windows(2).all(|w| w[1] <= w[0]), "the old folder only shrinks: {olds:?}");
+        assert!(old.join("notes.txt").exists(), "anything else is left alone");
+        // No old folder, or the same folder twice: just the new one is pruned.
+        prune(&root, Some(&d.join("gone")));
+        prune(&root, Some(&root));
+        assert_eq!(list(&root).len(), 10);
     }
 
     #[test]
