@@ -1,5 +1,5 @@
 # Builds and tests the backend and the web app on Linux and Windows, side by side, for pull requests into develop
-# (spec PRs included) that touch them. No macOS: the team's agents test on a Mac already. Alongside, a fresh checkout
+# (spec PRs included) or into a spec branch that touch them. No macOS: the team's agents test on a Mac already. Alongside, a fresh checkout
 # runs setup.sh (in Git Bash on Windows), answered through stdin, and start.sh (scripts/test-setup.sh): only when what
 # it tests changed (the scripts, the updater, Cargo.* or this workflow), since its release builds are the slow part.
 #
@@ -10,7 +10,7 @@ name: CI
 
 on:
   pull_request:
-    branches: [develop]
+    branches: [develop, 'spec/**']
     paths:
       - backend/**
       - frontend/**
