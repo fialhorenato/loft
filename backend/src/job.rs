@@ -4,12 +4,16 @@
 //! leave it. A detached server (`nohup … &`) or a daemon stays in it, whatever its parent. Stopping an agent ends its
 //! whole job at once: Windows has no SIGTERM to let its processes clean up.
 //!
-//! A job's name lasts only while a handle to it is open (its processes don't hold one), so Loft keeps a handle on each
-//! agent's job for as long as it runs. A Loft that restarted can't reach the jobs of the one before, so the agent's
+//! The job has no name, so no other process can make it first or open it: Loft reaches it only through the handle it
+//! keeps for as long as it runs. A Loft that restarted can't reach the jobs of the one before, so the agent's
 //! `<id>.job` file in the agents' files records the job's processes (PID and start time) when a run starts and ends
 //! and every minute: after a restart those still running are the agent's too, and stopping it ends them. What they
 //! start after the restart, and what started in the minute before it, isn't known: those are nobody's. The agent's
 //! next run gets a new job.
+//!
+//! A PID is reused once its process has ended and its last handle is closed, so Loft ends a process only through a
+//! handle it opened and then checked (its start time, or that it started after its parent): while Loft holds that
+//! handle the PID stays that process's.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -25,8 +29,9 @@ use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, GetProcessTimes, OpenProcess, OpenThread, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread, THREAD_SUSPEND_RESUME, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, GetProcessTimes, OpenProcess, OpenThread, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread, THREAD_SUSPEND_RESUME,
+    TerminateProcess, WaitForSingleObject,
 };
 
 /// How a run's claude is created: suspended until it is in the agent's job, and with no console window (Loft may run
@@ -45,80 +50,97 @@ impl Handle {
     }
 }
 
-// A kernel handle may be used and closed from any thread.
+// SAFETY: a kernel handle may be used and closed from any thread.
 unsafe impl Send for Handle {}
 
 impl Drop for Handle {
     fn drop(&mut self) {
+        // SAFETY: the handle is open (`new` refuses the invalid ones) and only this owner closes it.
         unsafe { CloseHandle(self.0) };
     }
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// The job's name: in this Windows session's namespace, unique to the storage folder (a test instance's agents have
-/// jobs of their own) and the agent.
-fn name(storage: &Path, agent_id: &str) -> Vec<u16> {
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(storage.to_string_lossy().as_bytes());
-    let hash: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
-    wide(&format!(r"Local\loft-{hash}-{agent_id}"))
 }
 
 fn marker(storage: &Path, agent_id: &str) -> PathBuf {
     storage.join(crate::agents::AGENT_FILES).join(format!("{agent_id}.job"))
 }
 
-/// Loft's handle on each agent's job, by the job's name.
-static JOBS: Mutex<Vec<(Vec<u16>, Handle)>> = Mutex::new(Vec::new());
+/// Loft's handle on each agent's job, by storage folder (a test instance's agents have jobs of their own) and agent.
+static JOBS: Mutex<Vec<(PathBuf, String, Handle)>> = Mutex::new(Vec::new());
 
 /// Runs `f` on the agent's job: the one Loft holds, else with `create` a new one (which Loft then holds).
 fn with_job<R>(storage: &Path, agent_id: &str, create: bool, f: impl FnOnce(&Handle) -> R) -> std::io::Result<Option<R>> {
-    let name = name(storage, agent_id);
     let mut jobs = JOBS.lock().unwrap();
-    if let Some((_, job)) = jobs.iter().find(|(n, _)| *n == name) {
+    if let Some((_, _, job)) = jobs.iter().find(|(s, a, _)| s == storage && a == agent_id) {
         return Ok(Some(f(job)));
     }
     if !create {
         return Ok(None);
     }
-    let job = Handle::new(unsafe { CreateJobObjectW(std::ptr::null(), name.as_ptr()) }).ok_or_else(std::io::Error::last_os_error)?;
+    // SAFETY: no security attributes and no name, both of which may be null.
+    let job = Handle::new(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) }).ok_or_else(std::io::Error::last_os_error)?;
     let r = f(&job);
-    jobs.push((name, job));
+    jobs.push((storage.to_path_buf(), agent_id.to_string(), job));
     Ok(Some(r))
 }
 
 /// Puts the suspended `child` (started with [`CREATION_FLAGS`]) in the agent's job, creating the job if Loft holds
-/// none for it, then lets it run. On an error the child is still suspended: the caller ends it.
+/// none for it, then lets it run. On an error the child has been ended (the caller still waits on it): suspended, it
+/// would never exit.
 pub fn join(storage: &Path, agent_id: &str, child: &tokio::process::Child) -> std::io::Result<()> {
+    join_with(storage, agent_id, child, resume)
+}
+
+/// [`join`], resuming the child with `resume`.
+fn join_with(storage: &Path, agent_id: &str, child: &tokio::process::Child, resume: impl FnOnce(u32) -> std::io::Result<()>) -> std::io::Result<()> {
     let (Some(process), Some(pid)) = (child.raw_handle(), child.id()) else {
         return Err(std::io::Error::other("claude exited before it started"));
     };
-    if let Some(dir) = marker(storage, agent_id).parent() {
-        std::fs::create_dir_all(dir)?;
+    let joined = (|| {
+        if let Some(dir) = marker(storage, agent_id).parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let assign = |job: &Handle| {
+            // SAFETY: both handles are open: the job's is Loft's, the child's is tokio's until the child is dropped.
+            if unsafe { AssignProcessToJobObject(job.0, process.cast()) } != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+        };
+        with_job(storage, agent_id, true, assign)?.unwrap_or_else(|| Err(std::io::Error::other("no job")))?;
+        resume(pid).map_err(|e| std::io::Error::new(e.kind(), format!("could not resume it: {e}")))
+    })();
+    if let Err(e) = joined {
+        // SAFETY: tokio's handle on the child is open until the child is dropped, and the caller still holds it.
+        unsafe { TerminateProcess(process.cast(), STOPPED) };
+        return Err(e);
     }
-    let assign = |job: &Handle| if unsafe { AssignProcessToJobObject(job.0, process.cast()) } != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
-    with_job(storage, agent_id, true, assign)?.unwrap_or_else(|| Err(std::io::Error::other("no job")))?;
-    resume(pid);
     remember(storage, agent_id);
     Ok(())
 }
 
-/// Resumes the threads of `pid`, which was created suspended.
-fn resume(pid: u32) {
-    let Some(snap) = Handle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }) else { return };
+/// Resumes the threads of `pid`, which was created suspended. An error if one of them can't be resumed, or it has
+/// none.
+fn resume(pid: u32) -> std::io::Result<()> {
+    // SAFETY: no pointers; the snapshot is closed when `snap` is dropped.
+    let snap = Handle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }).ok_or_else(std::io::Error::last_os_error)?;
     let mut t = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+    let mut resumed = 0;
+    // SAFETY: an open snapshot and an entry whose `dwSize` is set, as Thread32First/Next ask.
     let mut more = unsafe { Thread32First(snap.0, &mut t) } != 0;
     while more {
-        if t.th32OwnerProcessID == pid
-            && let Some(thread) = Handle::new(unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, t.th32ThreadID) })
-        {
-            unsafe { ResumeThread(thread.0) };
+        if t.th32OwnerProcessID == pid {
+            // SAFETY: no pointers; the thread's handle is closed when `thread` is dropped.
+            let thread = Handle::new(unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, t.th32ThreadID) }).ok_or_else(std::io::Error::last_os_error)?;
+            // SAFETY: a thread handle opened with THREAD_SUSPEND_RESUME.
+            if unsafe { ResumeThread(thread.0) } == u32::MAX {
+                return Err(std::io::Error::last_os_error());
+            }
+            resumed += 1;
         }
+        // SAFETY: as Thread32First above.
         more = unsafe { Thread32Next(snap.0, &mut t) } != 0;
     }
+    if resumed == 0 {
+        return Err(std::io::Error::other(format!("process {pid} has no thread")));
+    }
+    Ok(())
 }
 
 /// The agents that have had a job.
@@ -139,7 +161,9 @@ fn process_ids(job: &Handle) -> Vec<u32> {
     loop {
         let mut buf = vec![0usize; first + room];
         let size = (buf.len() * std::mem::size_of::<usize>()) as u32;
+        // SAFETY: an open job handle and a buffer of `size` bytes, aligned for the list (its IDs are usize).
         let ok = unsafe { QueryInformationJobObject(job.0, JobObjectBasicProcessIdList, buf.as_mut_ptr().cast(), size, std::ptr::null_mut()) } != 0;
+        // SAFETY: the buffer is aligned and big enough for the list's header, zeroed if the call wrote nothing.
         let list: &JOBOBJECT_BASIC_PROCESS_ID_LIST = unsafe { &*buf.as_ptr().cast() };
         let (assigned, listed) = (list.NumberOfAssignedProcesses as usize, (list.NumberOfProcessIdsInList as usize).min(room));
         if (ok && listed >= assigned) || room >= 1 << 16 {
@@ -149,24 +173,41 @@ fn process_ids(job: &Handle) -> Vec<u32> {
     }
 }
 
-/// When `pid` started (FILETIME's 100 ns steps since 1601), while it runs.
-fn started(pid: u32) -> Option<u64> {
-    let p = Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) })?;
-    if unsafe { WaitForSingleObject(p.0, 0) } != WAIT_TIMEOUT {
-        return None;
-    }
+/// `pid`, opened with `access` (and for limited queries and waiting), while it runs.
+fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Option<Handle> {
+    let p = open_any(pid, access)?;
+    // SAFETY: a process handle opened with PROCESS_SYNCHRONIZE.
+    (unsafe { WaitForSingleObject(p.0, 0) } == WAIT_TIMEOUT).then_some(p)
+}
+
+/// `pid`, opened as [`open`] does, even if it has ended: a process whose handle someone still holds keeps its place.
+fn open_any(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Option<Handle> {
+    // SAFETY: no pointers; the handle is closed when dropped.
+    Handle::new(unsafe { OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) })
+}
+
+/// When the process `p` (opened by [`open`]) started, in FILETIME's 100 ns steps since 1601.
+fn created(p: &Handle) -> Option<u64> {
     let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    // SAFETY: a handle opened for limited queries and four out pointers.
     (unsafe { GetProcessTimes(p.0, &mut created, &mut exited, &mut kernel, &mut user) } != 0).then(|| ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
 }
 
-/// The processes the agent's file records that still run: the same PID, started at the same time.
-fn recorded(storage: &Path, agent_id: &str) -> Vec<u32> {
+/// When `pid` started, while it runs.
+fn started(pid: u32) -> Option<u64> {
+    created(&open(pid, 0)?)
+}
+
+/// The processes the agent's file records that still run (the same PID, started at the same time), opened with
+/// `access`: what Loft does through these handles reaches them, even if they end meanwhile and their PID is reused.
+fn recorded(storage: &Path, agent_id: &str, access: PROCESS_ACCESS_RIGHTS) -> Vec<(u32, Handle)> {
     let text = std::fs::read_to_string(marker(storage, agent_id)).unwrap_or_default();
     text.lines()
         .filter_map(|l| {
             let (pid, at) = l.split_once(' ')?;
-            let (pid, at) = (pid.parse().ok()?, at.parse().ok()?);
-            (started(pid) == Some(at)).then_some(pid)
+            let (pid, at) = (pid.parse().ok()?, at.parse::<u64>().ok()?);
+            let p = open(pid, access)?;
+            (created(&p) == Some(at)).then_some((pid, p))
         })
         .collect()
 }
@@ -174,7 +215,7 @@ fn recorded(storage: &Path, agent_id: &str) -> Vec<u32> {
 /// The agent's processes: those in its job, and those recorded before Loft restarted that still run.
 pub fn pids(storage: &Path, agent_id: &str) -> Vec<u32> {
     let mut pids = in_job(storage, agent_id);
-    for pid in recorded(storage, agent_id) {
+    for (pid, _) in recorded(storage, agent_id, 0) {
         if !pids.contains(&pid) {
             pids.push(pid);
         }
@@ -182,13 +223,14 @@ pub fn pids(storage: &Path, agent_id: &str) -> Vec<u32> {
     pids
 }
 
-/// Records the agent's processes in its file (see the module docs).
+/// Records the agent's processes in its file (see the module docs). A file Loft can't write is logged: after a
+/// restart, the processes it should have recorded are nobody's.
 pub fn remember(storage: &Path, agent_id: &str) {
     let text: String = pids(storage, agent_id).into_iter().filter_map(|pid| Some(format!("{pid} {}\n", started(pid)?))).collect();
     let path = marker(storage, agent_id);
     let tmp = path.with_extension("job.tmp");
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)) {
+        tracing::warn!("agent {agent_id}: could not record its job's processes in {}: {e}", path.display());
     }
 }
 
@@ -199,20 +241,22 @@ pub fn remember_all(storage: &Path) {
     }
 }
 
-/// Ends every process of the agent: its whole job, and those recorded before Loft restarted. Whether it had any.
+/// Ends every process of the agent: its whole job, and those recorded before Loft restarted, opened before the job
+/// ends so that a PID reused once it has ended is never theirs. Whether it had any.
 pub fn terminate(storage: &Path, agent_id: &str) -> bool {
-    let left = recorded(storage, agent_id);
+    let left = recorded(storage, agent_id, PROCESS_TERMINATE);
+    // SAFETY: Loft's open handle on the job.
     let ended = with_job(storage, agent_id, false, |job| unsafe { TerminateJobObject(job.0, STOPPED) } != 0).ok().flatten() == Some(true);
-    for &pid in &left {
-        let _ = kill(pid);
+    for (_, p) in &left {
+        // SAFETY: a process handle opened with PROCESS_TERMINATE. One the job's end ended already refuses, which is fine.
+        unsafe { TerminateProcess(p.0, STOPPED) };
     }
     ended || !left.is_empty()
 }
 
 /// Forgets the agent's job, when the agent is deleted (after [`terminate`]).
 pub fn forget(storage: &Path, agent_id: &str) {
-    let name = name(storage, agent_id);
-    JOBS.lock().unwrap().retain(|(n, _)| *n != name);
+    JOBS.lock().unwrap().retain(|(s, a, _)| !(s == storage && a == agent_id));
     let _ = std::fs::remove_file(marker(storage, agent_id));
 }
 
@@ -221,26 +265,76 @@ pub fn forget(storage: &Path, agent_id: &str) {
 /// shells.
 pub fn kill_tree(storage: &Path, agent_id: &str, root: u32) {
     let in_job: std::collections::HashSet<u32> = pids(storage, agent_id).into_iter().collect();
-    let procs = table();
-    let mut tree = vec![root];
+    // claude may have exited already: the handle the caller holds on it keeps its PID, and the start time, its own.
+    let Some(root_process) = open_any(root, PROCESS_TERMINATE) else { return };
+    let Some(root_at) = created(&root_process) else { return };
+    // The job's processes, opened now and held until they are ended.
+    let opened: Vec<(u32, u32, u64, Handle)> = parents()
+        .into_iter()
+        .filter(|&(pid, _)| pid != root && in_job.contains(&pid))
+        .filter_map(|(pid, ppid)| {
+            let p = open(pid, PROCESS_TERMINATE)?;
+            Some((pid, ppid, created(&p)?, p))
+        })
+        .collect();
+    let procs: Vec<(u32, u32, u64)> = opened.iter().map(|&(pid, ppid, at, _)| (pid, ppid, at)).collect();
+    let tree = tree(root, root_at, &procs);
+    // SAFETY: a process handle opened with PROCESS_TERMINATE.
+    unsafe { TerminateProcess(root_process.0, STOPPED) };
+    for (pid, _, _, p) in &opened {
+        if tree.contains(pid) {
+            // SAFETY: as for the root.
+            unsafe { TerminateProcess(p.0, STOPPED) };
+        }
+    }
+}
+
+/// The processes under `root` (which started at `root_at`) among `procs` (PID, parent PID, start), `root` first. A
+/// child must have started after its parent: one that started before has a parent that ended and whose PID was reused,
+/// so it isn't under it. Windows gives start times in steps of the system clock, so a child may share its parent's.
+fn tree(root: u32, root_at: u64, procs: &[(u32, u32, u64)]) -> Vec<u32> {
+    let mut tree = vec![(root, root_at)];
     let mut i = 0;
     while i < tree.len() {
-        let parent = tree[i];
-        let children: Vec<u32> = procs.iter().filter(|p| p.ppid == parent && in_job.contains(&p.pid) && !tree.contains(&p.pid)).map(|p| p.pid).collect();
+        let (parent, parent_at) = tree[i];
+        let children: Vec<(u32, u64)> =
+            procs.iter().filter(|&&(pid, ppid, at)| ppid == parent && at >= parent_at && !tree.iter().any(|&(p, _)| p == pid)).map(|&(pid, _, at)| (pid, at)).collect();
         tree.extend(children);
         i += 1;
     }
-    for pid in tree {
-        let _ = kill(pid);
+    tree.into_iter().map(|(pid, _)| pid).collect()
+}
+
+/// Every process's PID and its parent's.
+fn parents() -> Vec<(u32, u32)> {
+    snapshot().into_iter().map(|e| (e.th32ProcessID, e.th32ParentProcessID)).collect()
+}
+
+/// The system's process table, as ToolHelp lists it.
+fn snapshot() -> Vec<PROCESSENTRY32W> {
+    // SAFETY: no pointers; the snapshot is closed when `snap` is dropped.
+    let Some(snap) = Handle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else { return vec![] };
+    let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    let mut list = vec![];
+    // SAFETY: an open snapshot and an entry whose `dwSize` is set, as Process32FirstW/NextW ask.
+    let mut more = unsafe { Process32FirstW(snap.0, &mut e) } != 0;
+    while more {
+        list.push(e);
+        // SAFETY: as Process32FirstW above.
+        more = unsafe { Process32NextW(snap.0, &mut e) } != 0;
     }
+    list
 }
 
 /// Ends `pid`. A process that has already ended, which a handle someone holds keeps in the table's place, is no
 /// process (ERROR_INVALID_PARAMETER, as OpenProcess says), not a refusal: TerminateProcess says access denied.
 pub fn kill(pid: u32) -> std::io::Result<()> {
+    // SAFETY: no pointers; the handle is closed when dropped.
     let p = Handle::new(unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) }).ok_or_else(std::io::Error::last_os_error)?;
+    // SAFETY: a process handle opened with PROCESS_TERMINATE.
     if unsafe { TerminateProcess(p.0, STOPPED) } == 0 {
         let e = std::io::Error::last_os_error();
+        // SAFETY: a process handle opened with PROCESS_SYNCHRONIZE.
         if unsafe { WaitForSingleObject(p.0, 0) } != WAIT_TIMEOUT {
             return Err(std::io::Error::from_raw_os_error(87));
         }
@@ -251,7 +345,10 @@ pub fn kill(pid: u32) -> std::io::Result<()> {
 
 /// Whether `pid` is a running process.
 pub fn alive(pid: u32) -> bool {
-    Handle::new(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) }).is_some_and(|p| unsafe { WaitForSingleObject(p.0, 0) } == WAIT_TIMEOUT)
+    // SAFETY: no pointers; the handle is closed when dropped.
+    let Some(p) = Handle::new(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) }) else { return false };
+    // SAFETY: a process handle opened with PROCESS_SYNCHRONIZE.
+    unsafe { WaitForSingleObject(p.0, 0) == WAIT_TIMEOUT }
 }
 
 /// A process in the system's table.
@@ -267,25 +364,24 @@ pub struct Entry {
 
 /// Every process.
 pub fn table() -> Vec<Entry> {
-    let Some(snap) = Handle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else { return vec![] };
-    let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-    let mut list = vec![];
-    let mut more = unsafe { Process32FirstW(snap.0, &mut e) } != 0;
-    while more {
-        let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-        let file = String::from_utf16_lossy(&e.szExeFile[..len]);
-        let (exe, command, age_secs) = details(e.th32ProcessID);
-        list.push(Entry { pid: e.th32ProcessID, ppid: e.th32ParentProcessID, exe: exe.unwrap_or(file), command, age_secs });
-        more = unsafe { Process32NextW(snap.0, &mut e) } != 0;
-    }
-    list
+    snapshot()
+        .into_iter()
+        .map(|e| {
+            let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            let file = String::from_utf16_lossy(&e.szExeFile[..len]);
+            let (exe, command, age_secs) = details(e.th32ProcessID);
+            Entry { pid: e.th32ProcessID, ppid: e.th32ParentProcessID, exe: exe.unwrap_or(file), command, age_secs }
+        })
+        .collect()
 }
 
 /// The full path of `pid`'s executable, its command line and how long it has run, when Loft may open it.
 fn details(pid: u32) -> (Option<String>, Option<String>, u64) {
+    // SAFETY: no pointers; the handle is closed when dropped.
     let Some(p) = Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }) else { return (None, None, 0) };
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
+    // SAFETY: a handle opened for limited queries, a buffer of `len` UTF-16 units and its length in and out.
     let exe = (unsafe { QueryFullProcessImageNameW(p.0, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) } != 0).then(|| String::from_utf16_lossy(&buf[..len as usize]));
     // From 1601 to 1970, in FILETIME's steps.
     let age = started(pid).map_or(0, |ticks| {
@@ -303,12 +399,16 @@ fn command_line(p: &Handle) -> Option<String> {
         let mut buf = vec![0usize; room.div_ceil(std::mem::size_of::<usize>())];
         let size = (buf.len() * std::mem::size_of::<usize>()) as u32;
         let mut needed = 0u32;
+        // SAFETY: a handle opened for limited queries, a buffer of `size` bytes aligned for a UNICODE_STRING, and an out
+        // pointer.
         let status = unsafe { NtQueryInformationProcess(p.0, ProcessCommandLineInformation, buf.as_mut_ptr().cast(), size, &mut needed) };
         if status >= 0 {
+            // SAFETY: on success the buffer starts with the UNICODE_STRING.
             let text: &UNICODE_STRING = unsafe { &*buf.as_ptr().cast() };
             if text.Buffer.is_null() {
                 return None;
             }
+            // SAFETY: its text, `Length` bytes, is in `buf`, which outlives the copy made here.
             let chars = unsafe { std::slice::from_raw_parts(text.Buffer, text.Length as usize / 2) };
             return Some(String::from_utf16_lossy(chars));
         }
@@ -390,8 +490,7 @@ pub(crate) mod tests {
         let pids = wait_for(&storage, "a1", 3);
         remember(&storage, "a1");
         // A Loft that restarted holds no handle on the job, so it can't reach it.
-        let name = name(&storage, "a1");
-        JOBS.lock().unwrap().retain(|(n, _)| *n != name);
+        JOBS.lock().unwrap().retain(|(s, a, _)| !(*s == storage && a == "a1"));
         assert!(in_job(&storage, "a1").is_empty());
         let known = super::pids(&storage, "a1");
         assert!(pids.iter().all(|p| known.contains(p)), "{pids:?} vs {known:?}");
@@ -420,11 +519,78 @@ pub(crate) mod tests {
         assert!(alive(me));
     }
 
+    #[tokio::test]
+    async fn each_storage_folder_has_its_own_job_for_an_agent() {
+        let (one, two) = (crate::testdir::for_this_test("job-storage-one"), crate::testdir::for_this_test("job-storage-two"));
+        let _child = spawn_tree(&one, "a1");
+        let pids = wait_for(&one, "a1", 3);
+        assert!(pids.len() >= 3, "{pids:?}");
+        // A test instance's agent of the same id has no job yet, and gets one of its own.
+        assert!(super::pids(&two, "a1").is_empty());
+        assert!(!terminate(&two, "a1"));
+        assert!(pids.iter().all(|&p| alive(p)));
+        terminate(&one, "a1");
+    }
+
+    /// A process outside any agent's job: a `ping` that waits 30 s.
+    fn stranger() -> tokio::process::Child {
+        let mut cmd = tokio::process::Command::new("ping");
+        cmd.args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW).kill_on_drop(true);
+        cmd.spawn().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_recorded_pid_that_another_process_reused_is_not_the_agents_and_stopping_leaves_it() {
+        let storage = crate::testdir::for_this_test("job-reused-pid");
+        let other = stranger();
+        let pid = other.id().unwrap();
+        let at = started(pid).unwrap();
+        // The file records a process of the agent's that ended, whose PID this process now has: it started later.
+        std::fs::create_dir_all(marker(&storage, "a1").parent().unwrap()).unwrap();
+        std::fs::write(marker(&storage, "a1"), format!("{pid} {}\n", at - 1)).unwrap();
+        assert!(pids(&storage, "a1").is_empty());
+        assert!(!terminate(&storage, "a1"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(alive(pid));
+        // The same PID started at the time recorded is the agent's, and stopping it ends it.
+        std::fs::write(marker(&storage, "a1"), format!("{pid} {at}\n")).unwrap();
+        assert_eq!(pids(&storage, "a1"), vec![pid]);
+        assert!(terminate(&storage, "a1"));
+        crate::agents::tests::until("the recorded process to end", 10, || !alive(pid)).await;
+    }
+
     #[test]
-    fn jobs_are_named_per_storage_folder_and_agent() {
-        let (a, b) = (Path::new(r"C:\Users\me\loft\agent-local-storage"), Path::new(r"C:\Users\me\test\agent-local-storage"));
-        assert_ne!(name(a, "x"), name(b, "x"));
-        assert_ne!(name(a, "x"), name(a, "y"));
-        assert!(String::from_utf16_lossy(&name(a, "x")).starts_with(r"Local\loft-"));
+    fn a_tree_leaves_out_children_that_started_before_their_parent() {
+        // 10 started at 100; 11 and 12 after it, 13 under 11 after it. 20 claims 10 as its parent but started before
+        // it: its parent ended and 10 was reused. 21 under 20 is no more under 10.
+        let procs = [(11, 10, 150), (12, 10, 100), (13, 11, 160), (20, 10, 50), (21, 20, 170), (30, 1, 10)];
+        assert_eq!(tree(10, 100, &procs), vec![10, 11, 12, 13]);
+        // A grandchild older than its own parent is left out too.
+        assert_eq!(tree(10, 100, &[(11, 10, 150), (13, 11, 120)]), vec![10, 11]);
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_claude_cannot_resume_fails_and_its_claude_is_ended() {
+        let storage = crate::testdir::for_this_test("job-resume-fails");
+        let mut cmd = tokio::process::Command::new("cmd");
+        cmd.args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"]).creation_flags(CREATION_FLAGS).kill_on_drop(true);
+        let mut child = cmd.spawn().unwrap();
+        let e = join_with(&storage, "a1", &child, |_| Err(std::io::Error::other("refused"))).unwrap_err();
+        assert!(e.to_string().contains("could not resume it: refused"), "{e}");
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await.expect("claude was left suspended").unwrap();
+        assert_eq!(status.code(), Some(STOPPED as i32));
+        terminate(&storage, "a1");
+    }
+
+    #[tokio::test]
+    async fn resuming_a_process_that_has_ended_fails() {
+        let mut child = tokio::process::Command::new("cmd").args(["/d", "/c", "exit"]).creation_flags(CREATE_NO_WINDOW).spawn().unwrap();
+        let pid = child.id().unwrap();
+        child.wait().await.unwrap();
+        drop(child);
+        assert!(resume(pid).is_err());
+        // A running one resumes: its threads weren't suspended, which ResumeThread doesn't mind.
+        let other = stranger();
+        resume(other.id().unwrap()).unwrap();
     }
 }
