@@ -11,9 +11,11 @@ for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "KeyboardEvent", 
 
 Object.assign(globalThis, { EventSource: class { close() {} } });
 const COMMANDS = [{ name: "/clear", description: "Clear the context", tag: "loft", reason: null }, { name: "/loop", description: "Repeat a prompt", tag: "loft", reason: null }];
+// The server is a Mac's: `/api/info` lists Talk (voice), a Mac-only feature, so Help shows its row. The last Help test
+// switches to a Linux or Windows server's answer, which names its platform and lists none.
+let info: { platform: string; features: string[] } = { platform: "macos", features: ["voice"] };
 globalThis.fetch = (async (url: string) => {
-  // The server is a Mac's: `/api/info` lists Talk (voice), a Mac-only feature, so Help shows its row.
-  const body = url.endsWith("/info") ? { platform: "macos", features: ["voice"] } : url.endsWith("/agents/a1/commands") ? COMMANDS : url.endsWith("/agents") ? [{ id: "a1", name: "Dev" }] : [];
+  const body = url.endsWith("/info") ? info : url.endsWith("/agents/a1/commands") ? COMMANDS : url.endsWith("/agents") ? [{ id: "a1", name: "Dev" }] : [];
   return new Response(JSON.stringify(body), { status: 200 });
 }) as typeof fetch;
 
@@ -22,6 +24,7 @@ let HelpMenu: (p: { live: boolean }) => ReactNode;
 let Tip: (p: object) => ReactNode;
 let OPEN_SHORTCUT: string;
 let isMac: () => boolean;
+let reloadInfo: () => Promise<void>;
 let MemoryRouter: (p: object) => ReactNode;
 let createRoot: typeof import("react-dom/client").createRoot;
 before(async () => {
@@ -30,6 +33,7 @@ before(async () => {
   ({ HelpMenu } = await vite.ssrLoadModule("/src/components/HelpMenu.tsx"));
   ({ Tip } = await vite.ssrLoadModule("/src/components/HoverTip.tsx"));
   ({ OPEN_SHORTCUT, isMac } = await vite.ssrLoadModule("/src/lib/shortcuts.ts"));
+  ({ reloadInfo } = await vite.ssrLoadModule("/src/hooks/useOffered.ts"));
   ({ MemoryRouter } = await vite.ssrLoadModule("/test/withRouter.ts"));
 });
 after(() => vite.close());
@@ -90,6 +94,32 @@ test("Chat commands lists the agent's commands, one line each; Glossary lists GL
   click([...div.querySelectorAll('[role="menuitem"]')].find((i) => i.textContent!.trim().startsWith("Glossary"))!);
   const terms = [...document.querySelectorAll('[role="dialog"] dt')].map((t) => t.textContent);
   assert.ok(terms.includes("Agent") && terms.includes("Delivery"), terms.join(", "));
+});
+
+test("on a Linux or Windows server Help has no Talk, and Keyboard shortcuts and Search and jump still open", async () => {
+  info = { platform: "linux", features: [] };
+  await act(() => reloadInfo());
+  const opened: string[] = [];
+  const onOpen = (e: Event) => opened.push((e as CustomEvent).detail);
+  window.addEventListener(OPEN_SHORTCUT, onOpen);
+  try {
+    const div = render(h(HelpMenu as any, { live: true }));
+    await settle();
+    click(help(div));
+    assert.deepEqual(items(div).map((t) => t!.replace(/ (T|\?|\/|⌘K|Ctrl\+K|terms Loft uses|↗)$/, "")), ["Keyboard shortcuts", "Chat commands", "Search and jump", "Glossary", "Loft on GitHub"]);
+    click(help(div));
+    const pick = (name: string) => {
+      click(help(div));
+      click([...div.querySelectorAll('[role="menuitem"]')].find((i) => i.textContent!.trim().startsWith(name))!);
+    };
+    pick("Keyboard shortcuts");
+    pick("Search and jump");
+    assert.deepEqual(opened, ["sheet", "switcher"]);
+  } finally {
+    window.removeEventListener(OPEN_SHORTCUT, onOpen);
+    info = { platform: "macos", features: ["voice"] };
+    await act(() => reloadInfo());
+  }
 });
 
 test("a tooltip names the control and its shortcut, and the control keeps its aria-label", () => {
