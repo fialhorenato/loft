@@ -35,6 +35,8 @@ import { useAutoGrow } from "../../lib/autoGrow";
 import { openShortcut } from "../../lib/shortcuts";
 import { EMPTY_DRAFT, loadDraft } from "../../lib/draft";
 import { openTalk } from "../../lib/talk";
+import { needsSetup } from "../../lib/voiceSetup";
+import { useWhisper } from "../../hooks/voice";
 import { useDraft } from "../../lib/useDraft";
 import { filterCommands, parseLoop, terminalNote } from "../../lib/commands";
 import { useCommands } from "../../lib/useCommands";
@@ -141,6 +143,7 @@ export function Chat({
   const offers = useOffered();
   const commandNames = useMemo(() => commands.map((c) => c.name), [commands]);
   const sending = useAction();
+  const voiceSetup = needsSetup(useWhisper().status);
   const stop = useAction();
   const wake = useAction();
   const clear = useAction();
@@ -879,8 +882,10 @@ export function Chat({
                 />
               </div>
               {offers.voice && (
-                <button className="btn-ghost size-8 justify-center p-0" onClick={() => openTalk(agent.id)} aria-label="Talk" title={`Talk to ${agent.name}`}>
+                <button className="btn-ghost relative size-8 justify-center p-0" onClick={() => openTalk(agent.id)} aria-label={voiceSetup ? "Set up voice" : "Talk"} title={voiceSetup ? "Set up voice" : `Talk to ${agent.name}`}>
                   <Mic className="size-4" />
+                  {/* Windows and Linux without a voice model: the mic opens "Set up voice". */}
+                  {voiceSetup && <span aria-hidden className="absolute right-1 top-1 size-2 rounded-full bg-warn" />}
                 </button>
               )}
               <ActionButton

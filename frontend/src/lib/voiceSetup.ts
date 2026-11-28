@@ -1,0 +1,39 @@
+/** Voice on Windows and Linux: the pieces of "Set up voice" that need no browser (the dialog is components/VoiceSetup.tsx). */
+import type { VoiceStatus, Whisper } from "./api.ts";
+import { fmtBytes } from "./format.ts";
+
+/** Opens "Set up voice"; `agent` is who Talk starts with once it is done. */
+export const OPEN_VOICE_SETUP = "loft:voice-setup";
+/** Fired when the model changes (set up, removed), so a composer's mic follows. */
+export const VOICE_CHANGED = "loft:voice-changed";
+
+export function openVoiceSetup(agent: string | null = null) {
+  window.dispatchEvent(new CustomEvent(OPEN_VOICE_SETUP, { detail: agent }));
+}
+
+/** Talk can't start: this is Windows or Linux (a Mac's status has no `whisper`) and the model isn't ready. */
+export function needsSetup(v: VoiceStatus | null | undefined): boolean {
+  return !!v?.whisper && v.whisper.state !== "ready";
+}
+
+/** "190 MB" for a model: the sizes on the buttons. */
+export function modelSize(w: Whisper, id: string): string {
+  const m = w.models.find((m) => m.id === id);
+  return m ? fmtBytes(Math.round(m.bytes / 1e6) * 1e6) : "";
+}
+
+export const MODEL_NAME = { "large-v3-turbo": "Recommended", small: "Small" } as const;
+
+/** "about 2 min left", from the bytes still to come and the speed so far; "" until there is a speed to go by. */
+export function timeLeft(remaining: number, bytesPerSecond: number): string {
+  if (!(bytesPerSecond > 0) || remaining <= 0) return "";
+  const s = remaining / bytesPerSecond;
+  if (s < 10) return "a few seconds left";
+  if (s < 90) return `about ${Math.round(s / 10) * 10} s left`;
+  return `about ${Math.round(s / 60)} min left`;
+}
+
+/** A download this slow (bytes/s) will take more than a quarter of an hour: Small is offered. */
+export function isSlow(remaining: number, bytesPerSecond: number): boolean {
+  return bytesPerSecond > 0 && remaining / bytesPerSecond > 15 * 60;
+}

@@ -17,7 +17,8 @@ target isn't macOS). Audio never leaves the machine.
   model repository into `.loft/voice/` and loaded once. Nothing is downloaded until the user asks.
 - **Download:** `POST /api/voice/model/download { model? }` starts it (and chooses that model), `POST
   /api/voice/model/cancel` stops it (the part stays and the next download resumes from it), `PUT /api/voice/model
-  { model }` chooses the model. The file's SHA-256 is checked before it is installed; a wrong one is thrown away.
+  { model }` chooses the model, `DELETE /api/voice/model` removes the chosen one. A model not yet installed is chosen
+  once it is, so the one that works keeps transcribing while another downloads. The file's SHA-256 is checked before it is installed; a wrong one is thrown away.
 - **Status:** `GET /api/voice/status` has `whisper: { state, model, progress?, reason?, models }`, with `state` one of
   `not_installed`, `downloading` (with `progress` from 0 to 1), `ready`, `failed` (with a `reason`). `speech` says the same
   in a line. Without a model, transcribe answers 503 with the reason.
@@ -51,3 +52,8 @@ the clips in `backend/tests/voice/` (English and Portuguese, made with the Mac's
 language, in one pass and in chunks:
 
     LOFT_WHISPER_TEST_MODEL=/path/to/ggml-small-q5_1.bin cargo test a_real_model -- --nocapture
+
+### Web
+
+"Set up voice" (`frontend/src/components/VoiceSetup.tsx`) opens from Talk's mic while `whisper.state` isn't `ready`, and
+from Settings → Voice on this machine. A Mac's status has no `whisper`, so nothing changes there.

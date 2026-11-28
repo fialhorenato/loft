@@ -181,7 +181,7 @@ fn api_routes() -> Router<AppState> {
         .route("/voice/brief", post(voice::brief))
         .route("/voice/transcribe", post(voice::transcribe))
         .route("/voice/status", get(voice::status))
-        .route("/voice/model", put(whisper::choose))
+        .route("/voice/model", put(whisper::choose).delete(whisper::remove))
         .route("/voice/model/download", post(whisper::download))
         .route("/voice/model/cancel", post(whisper::cancel))
         .route("/devices", get(devices::list).post(devices::register))
