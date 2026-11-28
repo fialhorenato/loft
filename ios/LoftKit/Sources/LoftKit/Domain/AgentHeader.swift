@@ -3,7 +3,7 @@ import Foundation
 /// The chat header's lines and the agents list's context size, as the web tells them (frontend lib/format.ts,
 /// lib/context.ts, pages/agents/Chat.tsx).
 public enum AgentHeader {
-    /// "every 30m · custom · next in 12m": the interval (custom when quiet hours shape it), then the next wake-up,
+    /// "every 30m · custom · next in 12m": the interval (custom when working hours shape it), then the next wake-up,
     /// "next: any moment" when it's under 45 s away or overdue (the web's `nextRunText`). "manual" with no interval.
     public static func schedule(_ a: Agent, now: Date = Date()) -> String {
         let minutes = a.intervalMinutes ?? 0
@@ -15,10 +15,40 @@ public enum AgentHeader {
         return s
     }
 
-    /// "Paused Mon–Fri 22:00–07:00": when its quiet hours keep it asleep; nil without any.
+    /// "Works Mon–Fri 22:00–07:00": its working hours, when it may wake up on its own ("Never wakes on its own" when no window has a day); nil without any.
     public static func quietHours(_ a: Agent) -> String? {
-        guard (a.intervalMinutes ?? 0) > 0, let q = a.quietHours, !q.isEmpty else { return nil }
-        return "Paused " + q.map { "\(days($0.days)) \($0.start == $0.end ? "all day" : "\($0.start)–\($0.end)")" }.joined(separator: "; ")
+        guard (a.intervalMinutes ?? 0) > 0 else { return nil }
+        if neverWakes(a) { return "Never wakes on its own" }
+        return workingHours(a).map { "Works \($0.replacingOccurrences(of: "Every day", with: "every day"))" }
+    }
+
+    /// "Mon–Fri 22:00–07:00": just its working hours; nil without any, when it never wakes, or with no interval.
+    public static func workingHours(_ a: Agent) -> String? {
+        guard (a.intervalMinutes ?? 0) > 0, let q = a.quietHours, !neverWakes(a), !q.isEmpty else { return nil }
+        return q.filter { !$0.days.isEmpty }.map { "\(days($0.days)) \($0.start == $0.end ? "all day" : "\($0.start)–\($0.end)")" }.joined(separator: "; ")
+    }
+
+    /// Whether its working hours leave no time to wake up: it has windows, and none has a day.
+    public static func neverWakes(_ a: Agent) -> Bool {
+        guard let q = a.quietHours, !q.isEmpty else { return false }
+        return q.allSatisfy { $0.days.isEmpty }
+    }
+
+    /// "09:00" today, "Tomorrow 09:00", "Mon 09:00" within the week, "4 Dec 22:00" later or past: a wake-up time that names its day.
+    public static func nextWake(_ date: Date, now: Date = Date(), calendar: Calendar = .current, locale: Locale = .current) -> String {
+        // 24-hour "09:00", like the working hours beside it.
+        let time = DateFormatter()
+        time.locale = Locale(identifier: "en_US_POSIX")
+        time.calendar = calendar
+        time.timeZone = calendar.timeZone
+        time.dateFormat = "HH:mm"
+        let t = time.string(from: date)
+        if calendar.isDate(date, inSameDayAs: now) { return t }
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: now), to: calendar.startOfDay(for: date)).day ?? 0
+        if days == 1 { return "Tomorrow \(t)" }
+        var day = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
+        day = days > 1 && days < 7 ? day.weekday(.abbreviated) : day.day().month(.abbreviated)
+        return "\(date.formatted(day)) \(t)"
     }
 
     /// Whether it has a Session: one to compact or clear. Older servers don't send the id; a known size still means one.
@@ -63,8 +93,9 @@ public enum AgentHeader {
 
     private static let dayNames = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
-    /// The web's `fmtDays`: "Mon–Fri", "Sat, Sun", "Mon, Wed–Fri".
+    /// The web's `fmtDays`: "Mon–Fri", "Sat, Sun", "Mon, Wed–Fri"; "Every day" for all seven.
     static func days(_ days: [Int]) -> String {
+        if Set(days) == Set(0...6) { return "Every day" }
         var parts: [String] = []
         var i = 0
         while i < days.count {
