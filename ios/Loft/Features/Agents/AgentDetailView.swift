@@ -154,7 +154,7 @@ struct AgentDetailView: View {
                     LabeledContent("Schedule", value: "Never wakes on its own")
                 } else {
                     LabeledContent("Schedule", value: interval > 0 ? "Every \(Self.describe(minutes: interval))" : "Only when messaged")
-                    if let hours = AgentHeader.quietHours(agent) { LabeledContent("Works", value: String(hours.dropFirst("Works ".count))) }
+                    if let hours = AgentHeader.workingHours(agent) { LabeledContent("Works", value: hours) }
                     if let next = agent.nextRunAt, interval > 0 { LabeledContent("Next wake-up", value: AgentHeader.nextWake(next)) }
                 }
                 if let last = agent.lastRunAt { LabeledContent("Last run", value: last.formatted(date: .abbreviated, time: .shortened)) }

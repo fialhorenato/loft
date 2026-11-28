@@ -33,6 +33,10 @@ final class AgentHeaderTests: XCTestCase {
         XCTAssertNil(AgentHeader.quietHours(agent()))
         XCTAssertEqual(AgentHeader.quietHours(agent(quiet: [QuietWindow(days: [], start: "00:00", end: "00:00")])), "Never wakes on its own")
         XCTAssertEqual(AgentHeader.days([0, 2, 3, 4]), "Mon, Wed–Fri")
+        XCTAssertEqual(AgentHeader.workingHours(a), "Mon–Fri 22:00–07:00; Sat, Sun all day")
+        XCTAssertNil(AgentHeader.workingHours(agent()))
+        XCTAssertNil(AgentHeader.workingHours(agent(interval: 0, quiet: [QuietWindow(days: [0], start: "09:00", end: "17:00")])))
+        XCTAssertNil(AgentHeader.workingHours(agent(quiet: [QuietWindow(days: [], start: "00:00", end: "00:00")])))
     }
 
     func testNeverWakesWhenNoWindowHasADay() {
@@ -52,6 +56,23 @@ final class AgentHeaderTests: XCTestCase {
         XCTAssertEqual(wake(at(28, 9)), "Tomorrow 9:00")
         XCTAssertEqual(wake(at(30, 9)), "Mon 9:00")
         XCTAssertEqual(wake(at(4, 22)), "4 Dec 22:00")
+        // Overdue: yesterday's wake-up shows its date, not "Tomorrow" or a weekday.
+        XCTAssertEqual(wake(cal.date(from: DateComponents(year: 2026, month: 11, day: 26, hour: 9))!), "26 Nov 9:00")
+        // Six days out is still this week's weekday; seven days out is the same weekday next week, so a date.
+        XCTAssertEqual(wake(at(3, 9)), "Thu 9:00")
+        XCTAssertEqual(wake(at(4, 9)), "4 Dec 9:00")
+    }
+
+    func testNextWakeUsesTheCalendarsTimeZone() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        let locale = Locale(identifier: "en_GB")
+        // Fri 27 Nov 21:03 in Los Angeles is already Saturday in UTC; 23:30 the same evening is still today there.
+        let now = cal.date(from: DateComponents(year: 2026, month: 11, day: 27, hour: 21, minute: 3))!
+        let tonight = cal.date(from: DateComponents(year: 2026, month: 11, day: 27, hour: 23, minute: 30))!
+        let tomorrow = cal.date(from: DateComponents(year: 2026, month: 11, day: 28, hour: 1))!
+        XCTAssertEqual(AgentHeader.nextWake(tonight, now: now, calendar: cal, locale: locale), "23:30")
+        XCTAssertEqual(AgentHeader.nextWake(tomorrow, now: now, calendar: cal, locale: locale), "Tomorrow 1:00")
     }
 
     func testContextSize() {
