@@ -20,7 +20,7 @@ export function HelpMenu({ live }: { live: boolean }) {
   const [open, setOpen] = useState(false);
   const [shown, setShown] = useState<"commands" | "glossary" | null>(null);
   const box = useRef<HTMLDivElement>(null);
-  // Talk is a Mac-only feature: its row shows only where the server offers it.
+  // Talk's row shows only where the server offers voice (every system, once `/api/info` says so).
   const { voice } = useOffered();
   useEffect(() => {
     if (!open) return;

@@ -12,7 +12,7 @@ for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "KeyboardEvent", 
 Object.assign(globalThis, { EventSource: class { close() {} } });
 const COMMANDS = [{ name: "/clear", description: "Clear the context", tag: "loft", reason: null }, { name: "/loop", description: "Repeat a prompt", tag: "loft", reason: null }];
 globalThis.fetch = (async (url: string) => {
-  // The server is a Mac's: `/api/info` lists Talk (voice), a Mac-only feature, so Help shows its row.
+  // The server is a Mac's: `/api/info` lists Talk (voice), so Help shows its row.
   const body = url.endsWith("/info") ? { platform: "macos", features: ["voice"] } : url.endsWith("/agents/a1/commands") ? COMMANDS : url.endsWith("/agents") ? [{ id: "a1", name: "Dev" }] : [];
   return new Response(JSON.stringify(body), { status: 200 });
 }) as typeof fetch;
