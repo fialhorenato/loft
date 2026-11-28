@@ -285,6 +285,11 @@ fn speech(text: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Whether any tenth of a second of `pcm` is louder than a quiet room (RMS 0.01, about -40 dBFS).
+fn has_sound(pcm: &[f32]) -> bool {
+    pcm.chunks(1600).any(|c| (c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).sqrt() >= 0.01)
+}
+
 fn join(a: &str, b: &str) -> String {
     match (a.is_empty(), b.is_empty()) {
         (true, _) => b.to_string(),
@@ -303,10 +308,17 @@ impl Session {
         if self.audio.is_empty() {
             return Ok(self.done.clone());
         }
-        let segs = engine.transcribe(&self.audio)?;
         // The last segment stays open for the next chunk, unless this is the end or it has had a whole window: then
         // everything is finished and the audio is dropped, so silence or one long run of speech can't pile up.
         let close = last || self.audio.len() > WINDOW;
+        // Whisper invents words for silence ("Thank you."): without a sound that loud, the engine isn't asked.
+        if !has_sound(&self.audio) {
+            if close {
+                self.audio.clear();
+            }
+            return Ok(self.done.clone());
+        }
+        let segs = engine.transcribe(&self.audio)?;
         let keep = if close { segs.len() } else { segs.len().saturating_sub(1) };
         for s in &segs[..keep] {
             self.done = join(&self.done, &speech(&s.text));
@@ -706,18 +718,31 @@ mod tests {
 
     /// An engine that hears one word per 1000 samples (a segment of 3 words ends 3000 samples in, for each 3),
     /// and counts the audio it was given.
+    const LOUD: usize = 3000;
     struct Fake(Mutex<Vec<usize>>);
     impl Engine for Fake {
         fn transcribe(&self, pcm: &[f32]) -> Result<Vec<Segment>, String> {
             self.0.lock().unwrap().push(pcm.len());
-            // Each sample's value is its word number: a word is 1000 samples of the same value.
-            let words: Vec<usize> = pcm.chunks(1000).map(|c| (c[0] * 32768.0) as usize).collect();
+            // Each sample's value is its word number plus LOUD (speech, not silence): a word is 1000 samples of one value.
+            let words: Vec<usize> = pcm.chunks(1000).map(|c| (c[0] * 32768.0).round() as usize - LOUD).collect();
             Ok(words.chunks(3).enumerate().map(|(i, w)| Segment { end: (i * 3 + w.len()) * 1000, text: w.iter().map(|n| format!("w{n}")).collect::<Vec<_>>().join(" ") }).collect())
         }
     }
 
     fn pcm(words: std::ops::Range<usize>) -> Vec<u8> {
-        words.flat_map(|n| (0..1000).flat_map(move |_| (n as i16).to_le_bytes())).collect()
+        words.flat_map(|n| (0..1000).flat_map(move |_| ((n + LOUD) as i16).to_le_bytes())).collect()
+    }
+
+    #[test]
+    fn silence_is_not_given_to_the_engine() {
+        let eng = Fake(Mutex::new(vec![]));
+        let mut s = Session::default();
+        let quiet = vec![0u8; 32_000];
+        assert_eq!(s.push(&eng, &quiet, false).unwrap(), "");
+        assert_eq!(s.push(&eng, &quiet, true).unwrap(), "");
+        assert!(eng.0.lock().unwrap().is_empty(), "never asked to transcribe silence");
+        assert!(s.audio.is_empty());
+        assert!(has_sound(&[0.2; 1600]) && !has_sound(&[0.001; 48_000]));
     }
 
     #[test]
