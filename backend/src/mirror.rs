@@ -140,9 +140,15 @@ async fn poll(state: AppState) {
 /// A full read of one project, in the background: after Loft publishes there, for example.
 pub fn spawn_sync(state: &AppState, project: &str) {
     let (state, project) = (state.clone(), project.trim().to_string());
-    tokio::spawn(crate::github::as_source("mirror", async move {
+    #[cfg(test)]
+    let key = project.clone();
+    let task = tokio::spawn(crate::github::as_source("mirror", async move {
         let _ = sync_project(&state, &project, true).await;
     }));
+    #[cfg(test)]
+    tests::SPAWNED.lock().unwrap().entry(key).or_default().push(task);
+    #[cfg(not(test))]
+    drop(task);
 }
 
 #[derive(Deserialize, Default)]
@@ -1055,6 +1061,18 @@ pub(crate) mod tests {
     use super::*;
     use crate::github::tests::own_fake;
     use crate::github::tests::state_with_token;
+
+    /// The full reads `spawn_sync` started, by project, until a test waits for them.
+    pub(crate) static SPAWNED: std::sync::Mutex<std::collections::BTreeMap<String, Vec<tokio::task::JoinHandle<()>>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+    /// Waits for the background full reads of `project` to end, catch-up included: on a slow machine (Windows'
+    /// CI) one can otherwise end in the middle of a later step and take replies the test queued for that step.
+    pub(crate) async fn reads_done(project: &str) {
+        let tasks = SPAWNED.lock().unwrap().remove(project).unwrap_or_default();
+        for t in tasks {
+            let _ = t.await;
+        }
+    }
 
     /// A test state with a GitHub token whose projects folder is its own temp dir, read at boot like Loft does.
     pub(crate) fn state() -> AppState {

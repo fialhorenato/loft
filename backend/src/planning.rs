@@ -2760,6 +2760,7 @@ pub(crate) mod tests {
         crate::grill::tests::send(st, &a).unwrap();
         let reply = publish(st, &a, "Rounds").await.unwrap();
         publish_tickets(st, &a, Some(40), tickets).await.unwrap();
+        crate::mirror::tests::reads_done(name).await;
         crate::grill::mcp_call(st, &a, "grill_end", &json!({ "summary": "Done." })).unwrap().unwrap();
         let m = summary(st, &a);
         (a, m, reply)
@@ -3203,11 +3204,14 @@ pub(crate) mod tests {
         let (fake, st) = (fake_github(), state());
         read_issue(&fake, "octo/ext-dots", 987654, "open");
         let (_a, _m) = planned(&st, &fake, "dl-dots", vec![ticket("API", &["octo/ext-dots#987654"])]).await;
+        let reads = || fake.seen("/").into_iter().filter(|s| s.path.contains("987654")).map(|s| s.path).collect::<Vec<_>>();
+        // Read at publish (and by the mirror's full read after it, which reads linked issues too).
+        let before = reads();
+        assert!(before.iter().all(|p| p == "/repos/octo/ext-dots/issues/987654") && !before.is_empty(), "{before:?}");
         crate::delivery::update(&st, "octo/dl-dots", 40, |d| d.tickets[0].waiting_on = vec!["../..#987654".into()]);
         crate::delivery::retry(&st, "octo/dl-dots").await;
         assert_eq!(delivery(&st, "octo/dl-dots").tickets[0].waiting_on, ["../..#987654"]);
-        let bad: Vec<_> = fake.seen("/").into_iter().filter(|s| s.path.contains("987654")).map(|s| s.path).collect();
-        assert_eq!(bad, ["/repos/octo/ext-dots/issues/987654"], "only the real read at publish, none for the dot-segment name");
+        assert_eq!(reads(), before, "none for the dot-segment name");
     }
 
     #[tokio::test]
