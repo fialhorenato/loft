@@ -788,7 +788,8 @@ esac
     #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn the_whisper_state_is_never_from_the_cache() {
-        let st = fake_state();
+        // Not fake_state: its fake Claude is a shell script, and this runs on Windows too.
+        let st = crate::tasks::tests::state();
         let first = status_within(&st, Duration::from_secs(60)).await;
         assert_eq!((first["whisper"]["model"].as_str(), first["speech"]["ready"].as_bool()), (Some("large-v3-turbo"), Some(false)));
         std::fs::create_dir_all(crate::whisper::dir(&st)).unwrap();
