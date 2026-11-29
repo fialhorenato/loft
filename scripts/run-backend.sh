@@ -22,15 +22,14 @@ trap 'stop 129' HUP
 trap 'stop 130' INT
 trap 'stop 143' TERM
 
-profile=debug
-for arg in "$@"; do [ "$arg" != --release ] || profile=release; done
-bin="${CARGO_TARGET_DIR:-target}/$profile/loft"
-[ ! -f "$bin.exe" ] || bin="$bin.exe"
-
 cargo build "$@" &
 pid=$!
 wait "$pid"
 code=$?
+profile=debug
+for arg in "$@"; do [ "$arg" != --release ] || profile=release; done
+bin="${CARGO_TARGET_DIR:-target}/$profile/loft"
+[ ! -f "$bin.exe" ] || bin="$bin.exe"
 # start.sh's release build that fails, with a build on disk, runs that build: an update may have pulled code this
 # machine can't build (voice on Linux and Windows needs CMake and LLVM), and Loft stays up as the update left it.
 # dev.sh's debug build that fails ends it.
