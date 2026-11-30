@@ -695,7 +695,7 @@ mod tests {
         let mut s = store.get();
         s.voice = true;
         store.save(s).unwrap();
-        let out = std::process::Command::new("bash")
+        let out = crate::sys::command("bash")
             .arg("scripts/voice-feature.sh")
             .current_dir(&*root)
             .env("PATH", format!("{}:/usr/bin:/bin", root.join("fakebin").display()))
