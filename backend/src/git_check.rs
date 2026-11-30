@@ -14,8 +14,9 @@
 //! never a remote-tracking ref, which goes stale; a remote that can't be reached keeps the folder. A commit counts as
 //! pushed only to a remote its config names that lives outside agent storage, where the same pass (or any agent) may
 //! remove it: a local-path url in storage (or one that's gone) goes with it. Unpushed tags, and ignored files that
-//! aren't build output (`.DS_Store` aside), keep the folder too; a submodule's config keys are none of the plain
-//! ones, so a repo with one is refused above. With hooks and fsmonitor off, no lazy fetch and no optional locks
+//! aren't build output (`.DS_Store` aside), keep the folder too; a repo with a submodule is refused ("has
+//! submodules"). A branch GitHub's pull request merged (and whose branch was deleted, so its commits were never on
+//! the remote) counts as pushed when the PR's head is the branch's tip (`gh pr list --state merged --head`). With hooks and fsmonitor off, no lazy fetch and no optional locks
 //! (status doesn't refresh the index), and only https, ssh, git and file urls followed, never asking for a password. The config
 //! files are read again after git: changed meanwhile, the answer is "unknown". Not while the agent runs.
 
@@ -199,12 +200,15 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path) -> GitCheck {
     }
     let mut not = vec!["--not".to_string()];
     not.extend(known);
+    // GitHub repos of the remotes that stay, to ask whether a branch's PR was merged (and its branch deleted).
+    let slugs: Vec<String> = dirs.configs.iter().filter_map(|(_, t)| t.as_deref()).flat_map(remote_urls).filter(|(n, _)| remotes.iter().any(|r| r.0 == *n && r.1 == Remote::Elsewhere)).filter_map(|(_, u)| github_slug(&u)).collect();
     let mut lines = vec![];
     for (r, name) in refs.into_iter().filter(|_| unreachable.is_none()) {
         let args: Vec<&str> = ["rev-list", "--count", &r].into_iter().chain(not.iter().map(String::as_str)).collect();
         let Some(n) = git(repo, &dirs, &args).await else { return unknown("git failed") };
         match n.trim().parse::<usize>() {
             Ok(0) => {}
+            Ok(_) if merged(repo, &dirs, &r, &slugs).await => {}
             Ok(n) => lines.push(format!("{n} commit{} not pushed ({name})", if n == 1 { "" } else { "s" })),
             Err(_) => return unknown("git failed"),
         }
@@ -339,12 +343,51 @@ fn plain_config(within: &Path, repo: &Path) -> Result<GitDirs, &'static str> {
     let mut configs = vec![];
     for f in [common.join("config"), dir.join("config.worktree"), common.join("config.worktree")] {
         let text = read_small(&f).map_err(|_| "can't read its git config")?;
+        if text.as_deref().is_some_and(|t| keys(t).is_some_and(|ks| ks.iter().any(|k| k.starts_with("submodule.")))) {
+            return Err("has submodules: their work isn't checked");
+        }
         if text.as_deref().is_some_and(|t| !keys(t).is_some_and(|ks| ks.iter().all(|k| plain_key(k)))) {
             return Err("unusual git config");
         }
         configs.push((f, text));
     }
     Ok(GitDirs { dir, common, configs })
+}
+
+/// `owner/repo` of a GitHub url (`https://github.com/o/r.git`, `git@github.com:o/r`), else None.
+fn github_slug(url: &str) -> Option<String> {
+    let rest = &url[url.find("github.com")? + "github.com".len()..];
+    let mut parts = rest.strip_prefix([':', '/'])?.trim_end_matches('/').split('/');
+    let (owner, repo) = (parts.next()?, parts.next()?.trim_end_matches(".git"));
+    (!owner.is_empty() && !repo.is_empty() && parts.next().is_none()).then(|| format!("{owner}/{repo}"))
+}
+
+#[cfg(test)]
+pub(crate) static TEST_GH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Whether the local branch `r` is exactly the head of a merged pull request on one of the GitHub repos `slugs`:
+/// squash-merged branches are deleted from the remote, and their commits never land on it. Asked through `gh`; a
+/// GitHub that can't be reached, or an answer that isn't a sha, says no.
+async fn merged(repo: &Path, dirs: &GitDirs, r: &str, slugs: &[String]) -> bool {
+    let Some(branch) = r.strip_prefix("refs/heads/") else { return false };
+    let Some(tip) = git(repo, dirs, &["rev-parse", "--verify", r]).await else { return false };
+    for slug in slugs {
+        #[cfg(test)]
+        let program = TEST_GH.get().cloned().unwrap_or_else(|| "gh".into());
+        #[cfg(not(test))]
+        let program = PathBuf::from("gh");
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(["pr", "list", "-R", slug, "--state", "merged", "--head", branch, "--json", "headRefOid", "--jq", ".[].headRefOid"])
+            .env("GH_PROMPT_DISABLED", "1")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let Ok(Ok(out)) = tokio::time::timeout(TIMEOUT, cmd.output()).await else { continue };
+        if out.status.success() && String::from_utf8_lossy(&out.stdout).lines().any(|l| l.trim() == tip.trim()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Where a remote lives, for whether commits pushed to it outlast the deletion.
@@ -903,8 +946,60 @@ node_modules
         sh(&loft, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", sub.to_str().unwrap(), "lib"]);
         sh(&loft, &["commit", "-q", "-m", "sub"]);
         sh(&loft, &["push", "-q", "origin", "main"]);
-        // Its config keys are none of the plain ones, so the folder stays, unchecked.
-        assert_eq!(run(&storage, "a", "loft", &[]).await, unknown("unusual git config"));
+        assert_eq!(run(&storage, "a", "loft", &[]).await, unknown("has submodules: their work isn't checked"));
+    }
+
+    /// A `gh` that answers `pr list` from files in its folder, one per `<owner>_<repo>__<branch>`: the file's lines
+    /// are the merged PRs' head shas; no file, no answer (GitHub unreachable).
+    fn fake_gh() -> PathBuf {
+        let dir = crate::testdir::for_this_process("fakegh");
+        let gh = dir.join("gh");
+        if !gh.exists() {
+            let script = format!("#!/bin/sh\nwhile [ $# -gt 0 ]; do case $1 in -R) slug=$2;; --head) head=$2;; esac; shift; done\ncat \"{}/$(echo $slug | tr / _)__$(echo $head | tr / _)\"\n", dir.display());
+            fs::write(&gh, script).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        TEST_GH.get_or_init(|| gh.clone());
+        gh.parent().unwrap().to_path_buf()
+    }
+
+    /// A clone of a GitHub-named remote outside storage (`<base>/github.com/octo/<repo>.git`) with `feat` pushed,
+    /// then its remote branch deleted, as after a squash merge. The tip of `feat` is returned.
+    fn merged_and_deleted(repo: &str) -> (PathBuf, PathBuf, String) {
+        let (storage, loft) = setup();
+        let remote = storage.parent().unwrap().join(format!("github.com/octo/{repo}.git"));
+        fs::create_dir_all(remote.parent().unwrap()).unwrap();
+        sh(remote.parent().unwrap(), &["clone", "-q", "--bare", storage.parent().unwrap().join("origin.git").to_str().unwrap(), &format!("{repo}.git")]);
+        sh(&loft, &["remote", "set-url", "origin", remote.to_str().unwrap()]);
+        sh(&loft, &["switch", "-q", "-c", "feat"]);
+        commit(&loft, "f.txt");
+        sh(&loft, &["push", "-q", "origin", "feat"]);
+        sh(&loft, &["push", "-q", "origin", "--delete", "feat"]);
+        sh(&loft, &["update-ref", "refs/remotes/origin/feat", "HEAD"]);
+        let tip = String::from_utf8(Command::new("git").arg("-C").arg(&loft).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap();
+        (storage, loft, tip.trim().to_string())
+    }
+
+    #[tokio::test]
+    async fn a_branch_whose_pr_was_merged_and_deleted_counts_as_pushed_only_at_the_pr_s_head() {
+        let gh = fake_gh();
+        let (storage, loft, tip) = merged_and_deleted("merged1");
+        // GitHub can't be asked: the folder stays.
+        assert_eq!(run(&storage, "a", "loft", &[]).await.lines, ["1 commit not pushed (feat)"]);
+        // Merged at this very tip: the work is on GitHub.
+        fs::write(gh.join("octo_merged1__feat"), format!("{tip}\n")).unwrap();
+        assert_eq!(run(&storage, "a", "loft", &[]).await.state, "safe");
+        // Commits after the merge are not on it.
+        commit(&loft, "later.txt");
+        assert_eq!(run(&storage, "a", "loft", &[]).await.lines, ["2 commits not pushed (feat)"]);
+    }
+
+    #[test]
+    fn github_slugs() {
+        assert_eq!(github_slug("https://github.com/octo/loft.git").as_deref(), Some("octo/loft"));
+        assert_eq!(github_slug("git@github.com:octo/loft").as_deref(), Some("octo/loft"));
+        assert_eq!(github_slug("git@gitlab.com:octo/loft"), None);
     }
 
     #[test]
