@@ -94,7 +94,7 @@ function OnThisMachine({ w, run, busy }: { w: Whisper; run: () => void; busy: bo
       )}
       {sw?.reason && <p role="alert" className="text-[13px] text-bad">The {MODEL_NAME[sw.model]} download failed: {sentence(sw.reason)}</p>}
       <div className="flex flex-wrap gap-2">
-        {(w.state === "not_installed" || w.state === "failed") && <button className="btn-primary" onClick={() => openVoiceSetup()}>Set up voice</button>}
+        {(w.state === "not_installed" || w.state === "failed" || w.state === "unavailable") && <button className="btn-primary" onClick={() => openVoiceSetup()}>Set up voice</button>}
         {dl && <ActionButton variant="secondary" pending={act.busy} onClick={() => change(api.voiceCancel)}>Cancel</ActionButton>}
         {w.state === "ready" && (
           <>

@@ -45,6 +45,8 @@ pub struct UpdateStatus {
     pub error: Option<String>,
     /// Why a restart hasn't happened, e.g. "2 agents are running", or why the checkout can't update.
     pub why: Option<String>,
+    /// A voice rebuild: when the build, then the restart, began (RFC 3339), so a dialog opened later shows the true time.
+    pub since: Option<String>,
 }
 
 /// The commit this binary was built from (empty when it was built outside a git checkout).
@@ -93,7 +95,7 @@ pub fn claim(state: &AppState, voice: bool) -> Option<UpdateStatus> {
         }
         let before = s.clone();
         if voice {
-            *s = UpdateStatus { phase: Phase::Updating, current: short(BUILT_FROM), why: Some(VOICE_WHY.into()), ..Default::default() };
+            *s = UpdateStatus { phase: Phase::Updating, current: short(BUILT_FROM), why: Some(VOICE_WHY.into()), since: Some(now_rfc3339()), ..Default::default() };
         } else {
             s.phase = Phase::Updating;
         }
@@ -101,6 +103,10 @@ pub fn claim(state: &AppState, voice: bool) -> Option<UpdateStatus> {
     };
     state.emit(Event::Update { status: serde_json::to_value(now).unwrap_or_default() });
     Some(before)
+}
+
+fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339()
 }
 
 /// Gives a claimed build back: the status as it was.
@@ -237,7 +243,7 @@ pub fn rebuild(state: AppState, root: PathBuf, undo: impl FnOnce(&AppState) + Se
             Ok(()) => {
                 // Built: the restart waits for running agents, and the status says so.
                 let n = running_agents(&state);
-                set(&state, |s| *s = UpdateStatus { phase: Phase::Restart, running_agents: n, why: Some(VOICE_WHY.into()), ..restart_status(&head, n, None) });
+                set(&state, |s| *s = UpdateStatus { phase: Phase::Restart, running_agents: n, why: Some(VOICE_WHY.into()), since: Some(now_rfc3339()), ..restart_status(&head, n, None) });
                 before_restart(&state).await;
                 restart(&state);
             }
@@ -477,6 +483,7 @@ mod tests {
         assert!(super::claim(&st, true).is_none(), "a second voice request");
         assert!(super::claim(&st, false).is_none(), "the update loop");
         assert_eq!(st.update.lock().unwrap().phase, super::Phase::Updating);
+        assert!(st.update.lock().unwrap().since.is_some(), "the build's start is stamped");
         super::release(&st, before);
         assert_eq!(st.update.lock().unwrap().phase, super::Phase::UpToDate);
         assert!(super::claim(&st, false).is_some(), "free again");

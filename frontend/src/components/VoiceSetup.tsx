@@ -30,6 +30,14 @@ function SetupDialog({ agent, close }: { agent: string | null; close: () => void
   const [step, setStep] = useState<Step | null>(null);
   const [model, setModel] = useState<WhisperModelId>("large-v3-turbo");
   const act = useAction();
+  // Loft doesn't answer at first (it is restarting): say so, and keep asking.
+  const [silent, setSilent] = useState(false);
+  useEffect(() => {
+    if (w) return setSilent(false);
+    const t = setTimeout(() => setSilent(true), 2500);
+    const poll = setInterval(refresh, 2000);
+    return () => { clearTimeout(t); clearInterval(poll); };
+  }, [!!w, refresh]);
   // Voice was installed from this dialog: the model step greets it ("Voice is installed").
   const [installed, setInstalled] = useState(false);
 
@@ -59,7 +67,7 @@ function SetupDialog({ agent, close }: { agent: string | null; close: () => void
   return (
     <Dialog title="Set up voice" size="lg" onClose={close} className="flex min-h-[420px] flex-col gap-4 p-5 max-sm:min-h-0">
       {!w || !step ? (
-        <div aria-busy className="h-40 animate-pulse rounded-xl bg-white/[0.05]" />
+        silent ? <Away close={close} /> : <div aria-busy className="h-40 animate-pulse rounded-xl bg-white/[0.05]" />
       ) : w.state === "unavailable" ? (
         <Install close={close} done={() => { setInstalled(true); window.dispatchEvent(new Event(VOICE_CHANGED)); }} />
       ) : step === "choose" ? (
@@ -70,6 +78,19 @@ function SetupDialog({ agent, close }: { agent: string | null; close: () => void
         <Try close={close} agent={agent} />
       )}
     </Dialog>
+  );
+}
+
+/** Loft doesn't answer: most likely it is restarting into the new build. */
+function Away({ close }: { close: () => void }) {
+  return (
+    <>
+      <div className="space-y-1.5">
+        <h2 className="text-[18px] font-medium tracking-tight">Loft is restarting</h2>
+        <p role="status" className="text-[13.5px] text-fg-2">Loft isn't answering. This goes on by itself when it is back.</p>
+      </div>
+      <div className="mt-auto flex"><span className="flex-1" /><button className="btn" onClick={close}>Close</button></div>
+    </>
   );
 }
 
@@ -87,16 +108,36 @@ function Install({ close, done }: { close: () => void; done: () => void }) {
       ([e, u]) => { setEngine(e); setUpdate(u); setDown(false); },
       () => setDown(true),
     );
-  const step = engine ? installStep(engine, update, down) : null;
-  // The status has no start time: the timer counts from when this dialog saw the step begin.
-  const [since, setSince] = useState<{ step: string | null; at: string }>({ step: null, at: "" });
-  if (since.step !== step) setSince({ step, at: new Date().toISOString() });
-  usePoll(look, step === "building" || step === "restarting" ? 2000 : 30_000);
+  // After Try again found a tool missing (or Check again found it back): the failed screen gives way to these.
+  const [retry, setRetry] = useState<"tools" | "ready" | null>(null);
+  const base = engine ? installStep(engine, update, down) : null;
+  const step = base === "failed" && retry ? retry : base;
+  // The server stamps the build and the restart; until it has, count from when this dialog saw the step begin.
+  const [seen, setSeen] = useState<{ step: string | null; at: string }>({ step: null, at: "" });
+  if (seen.step !== step) setSeen({ step, at: new Date().toISOString() });
+  const since = update?.since ?? seen.at;
+  usePoll(look, !engine || step === "building" || step === "restarting" ? 2000 : 30_000);
   // Loft came back with the engine: on to the models.
   useEffect(() => { if (engine?.built) done(); }, [engine?.built]);
 
-  const install = () => act.run(async () => { setEngine(await api.voiceEngineSet(true)); await look(); });
-  const check = () => act.run(async () => { const e = await api.voiceEngine(); setEngine(e); setChecked(missingTools(e).length ? stillMissing(e) : null); });
+  const install = () => act.run(async () => {
+    // Try again after a failed build: the tools first, and the command if one is missing.
+    if (step === "failed") {
+      const e = await api.voiceEngine();
+      setEngine(e);
+      if (missingTools(e).length) return setRetry("tools");
+    }
+    setRetry(null);
+    setEngine(await api.voiceEngineSet(true));
+    await look();
+  });
+  const check = () => act.run(async () => {
+    const e = await api.voiceEngine();
+    setEngine(e);
+    const missing = missingTools(e).length > 0;
+    setChecked(missing ? stillMissing(e) : null);
+    if (!missing && retry) setRetry("ready");
+  });
 
   if (!engine || !step) return <div aria-busy className="h-40 animate-pulse rounded-xl bg-white/[0.05]" />;
   const working = step === "building" || step === "restarting";
@@ -131,22 +172,22 @@ function Install({ close, done }: { close: () => void; done: () => void }) {
             ))}
           </ul>
           {step === "tools" && (isCommand(engine.command) ? <CommandBox command={engine.command} /> : <p className="text-[13px] text-fg-2">Install CMake and LLVM (libclang) with your package manager, then check again. See docs/voice.md.</p>)}
-          {step === "tools" && isCommand(engine.command) && <p className="text-[12px] text-fg-3">Run it in a terminal on the machine Loft runs on. Loft never runs sudo itself.</p>}
+          {step === "tools" && isCommand(engine.command) && <p className="text-[12px] text-fg-3">Run it in {engine.command.startsWith("winget") ? "PowerShell" : "a terminal"} on the machine Loft runs on. Loft never runs sudo itself.</p>}
           {step === "ready" && <p className="text-[13px] text-fg-2">Loft rebuilds itself with voice and restarts. That takes a few minutes; the chat is away for about a minute at the end.</p>}
           {checked && step === "tools" && <p role="status" className="text-[12.5px] text-warn">{checked}</p>}
         </div>
       )}
       {working && (
         <ol role="status" aria-label="Install progress" className="space-y-2.5 text-[13.5px]">
-          <li className={cx("flex items-center gap-2.5", step === "building" ? "font-medium text-fg" : "text-fg-2")}>
+          <li aria-current={step === "building" ? "step" : undefined} className={cx("flex items-center gap-2.5", step === "building" ? "font-medium text-fg" : "text-fg-2")}>
             {step === "restarting" ? <Check className="size-4 text-good" /> : <span className="size-3.5 animate-spin rounded-full border-2 border-white/15 border-t-accent" />}
             <span className="flex-1">{step === "restarting" ? "Built voice into Loft" : "Building voice into Loft"}</span>
-            {step === "building" && <RunTimer startedAt={since.at} className="font-mono text-[12px] text-fg-3" />}
+            {step === "building" && <RunTimer startedAt={since} className="font-mono text-[12px] text-fg-3" />}
           </li>
-          <li className={cx("flex items-center gap-2.5", step === "restarting" ? "font-medium text-fg" : "text-fg-3")}>
+          <li aria-current={step === "restarting" ? "step" : undefined} className={cx("flex items-center gap-2.5", step === "restarting" ? "font-medium text-fg" : "text-fg-3")}>
             {step === "restarting" ? <span className="size-3.5 animate-spin rounded-full border-2 border-white/15 border-t-accent" /> : <span className="size-3.5 rounded-full border-2 border-white/15" />}
             <span className="flex-1">Restarting Loft{waits && <small className="block text-[12px] font-normal text-fg-3">{waits}</small>}</span>
-            {step === "restarting" && <RunTimer startedAt={since.at} className="font-mono text-[12px] text-fg-3" />}
+            {step === "restarting" && <RunTimer startedAt={since} className="font-mono text-[12px] text-fg-3" />}
           </li>
           <li className="flex items-center gap-2.5 text-fg-3"><span className="size-3.5 rounded-full border-2 border-white/15" />Choosing a voice model</li>
         </ol>
@@ -183,7 +224,7 @@ function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) 
   const copy = () => {
     navigator.clipboard?.writeText(text).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); }, () => {});
   };
-  return <button className="btn px-2.5 py-0.5 text-[12px]" onClick={copy} aria-label={label}>{copied ? "Copied" : label}</button>;
+  return <button className="btn px-2.5 py-0.5 text-[12px]" onClick={copy} aria-label={copied ? "Copied" : label}>{copied ? "Copied" : label}</button>;
 }
 
 function CommandBox({ command }: { command: string }) {

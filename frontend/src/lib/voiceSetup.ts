@@ -118,13 +118,13 @@ export function buildReason(error: string | null): string {
 
 /** The end of the build's message: its last two lines. */
 export function logTail(error: string | null): string {
-  return (error ?? "").split("\n").filter((l) => l.trim()).slice(-2).join("\n");
+  return (error ?? "").split("\n").filter((l) => l.trim()).slice(-2).join("\n").trimStart();
 }
 
 /** The Restarting row while agents run: Loft restarts when they finish, as an update does. "" when none does. */
 export function restartWaits(u: UpdateStatus | null): string {
   const n = u?.running_agents ?? 0;
-  return u?.phase === "restart" && n > 0 ? `Waits for ${n} agent${n === 1 ? "" : "s"} to finish their runs.` : "";
+  return u?.phase === "restart" && n > 0 ? `Waits for ${n} agent${n === 1 ? " to finish its run" : "s to finish their runs"}.` : "";
 }
 
 /** The line under "Installing voice" in the Restarting step: Loft is up and waiting for agents, or really down. */
