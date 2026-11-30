@@ -656,6 +656,19 @@ pub fn install_command(windows: bool, has: impl Fn(&str) -> bool) -> String {
     }
 }
 
+/// What the tools weigh on this OS (measured, the numbers setup.sh shows): the size the dialog quotes.
+pub fn install_size(windows: bool, has: impl Fn(&str) -> bool) -> &'static str {
+    if windows {
+        "about 900 MB to download"
+    } else if has("apt-get") {
+        "about 850 MB"
+    } else if has("dnf") {
+        "about 290 MB to download"
+    } else {
+        "a few hundred MB"
+    }
+}
+
 fn on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file() || d.join(format!("{program}.exe")).is_file()))
 }
@@ -667,14 +680,19 @@ async fn tools(root: &Path) -> (bool, bool) {
     (text.contains("cmake=1"), text.contains("libclang=1"))
 }
 
-/// `GET /api/voice/engine`: `{ on, built, cmake, libclang, command }`: the voice setting, whether the running build has
-/// the engine, which of the tools are here, and the command that installs them.
+/// `GET /api/voice/engine`: `{ on, built, cmake, libclang, compiler, command, size }`: the voice setting, whether the
+/// running build has the engine, which of the tools are here, the command that installs them and what they weigh.
 pub async fn engine_status(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     if cfg!(target_os = "macos") {
         return Err(unsupported().unwrap());
     }
     let (cmake, libclang) = tools(&state.cfg.root).await;
-    Ok(Json(json!({ "on": state.settings.get().voice, "built": !ENGINE_OFF, "cmake": cmake, "libclang": libclang, "command": install_command(cfg!(windows), on_path) })))
+    // Windows has the C++ compiler already (Rust's MSVC tools).
+    let compiler = cfg!(windows) || ["c++", "g++", "clang++"].into_iter().any(on_path);
+    Ok(Json(json!({
+        "on": state.settings.get().voice, "built": !ENGINE_OFF, "cmake": cmake, "libclang": libclang, "compiler": compiler,
+        "command": install_command(cfg!(windows), on_path), "size": install_size(cfg!(windows), on_path),
+    })))
 }
 
 #[derive(Deserialize)]
@@ -1187,5 +1205,9 @@ mod tests {
         assert!(install_command(false, |p| p == "dnf").starts_with("sudo dnf install"));
         assert!(install_command(false, |p| p == "pacman").starts_with("sudo pacman"));
         assert!(install_command(false, |_| false).starts_with("install CMake"));
+        assert_eq!(install_size(true, |_| false), "about 900 MB to download");
+        assert_eq!(install_size(false, |p| p == "apt-get"), "about 850 MB");
+        assert_eq!(install_size(false, |p| p == "dnf"), "about 290 MB to download");
+        assert_eq!(install_size(false, |_| false), "a few hundred MB");
     }
 }
