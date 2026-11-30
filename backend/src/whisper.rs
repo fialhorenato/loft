@@ -100,20 +100,37 @@ fn with_voice<T>(dir: &Path, f: impl FnOnce(&mut Voice) -> T) -> T {
 /// A download that receives nothing for this long has stalled.
 const STALLED: Duration = Duration::from_secs(60);
 
+/// Waits for `f`, but gives up (None) within a quarter of a second of `cancel` being set: a stalled server can't hold a cancel.
+async fn or_cancel<T>(cancel: &AtomicBool, f: impl std::future::Future<Output = T>) -> Option<T> {
+    tokio::pin!(f);
+    loop {
+        tokio::select! {
+            r = &mut f => return Some(r),
+            _ = tokio::time::sleep(Duration::from_millis(250)) => if cancel.load(Ordering::Relaxed) { return None },
+        }
+    }
+}
+
 /// Downloads `url` to `dir/file`, through `file.part`: it resumes a part that is there, checks the SHA-256 and only
 /// then renames it. A wrong checksum deletes the part. `done` counts the bytes of the file so far.
 async fn fetch(url: &str, dir: &Path, file: &str, sha256: &str, max_bytes: u64, done: &AtomicU64, cancel: &AtomicBool) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let part = dir.join(format!("{file}.part"));
     let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-    let mut req = reqwest::Client::new().get(url);
+    let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build().map_err(|e| e.to_string())?;
+    let mut req = client.get(url);
     if have > 0 {
         req = req.header("Range", format!("bytes={have}-"));
     }
-    let mut resp = req.send().await.map_err(|e| {
-        eprintln!("voice model download: {e:?}");
-        "Couldn't reach the download server. Check the internet connection, then try again.".to_string()
-    })?;
+    let unreachable = || "Couldn't reach the download server. Check the internet connection, then try again.".to_string();
+    let mut resp = match or_cancel(cancel, tokio::time::timeout(STALLED, req.send())).await {
+        None => return Err("cancelled".into()),
+        Some(Err(_)) => return Err(unreachable()),
+        Some(Ok(r)) => r.map_err(|e| {
+            eprintln!("voice model download: {e:?}");
+            unreachable()
+        })?,
+    };
     let resumed = resp.status() == StatusCode::PARTIAL_CONTENT;
     if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
         // The part is already whole (or longer than the file): check it as it is.
@@ -129,7 +146,7 @@ async fn fetch(url: &str, dir: &Path, file: &str, sha256: &str, max_bytes: u64, 
     done.store(if resumed || resp.status() == StatusCode::RANGE_NOT_SATISFIABLE { have } else { 0 }, Ordering::Relaxed);
     if resp.status() != StatusCode::RANGE_NOT_SATISFIABLE {
         // A stalled connection fails after a minute instead of holding the download slot for good.
-        while let Some(chunk) = tokio::time::timeout(STALLED, resp.chunk()).await.map_err(|_| "the download stalled".to_string())?.map_err(|e| {
+        while let Some(chunk) = or_cancel(cancel, tokio::time::timeout(STALLED, resp.chunk())).await.ok_or("cancelled")?.map_err(|_| "the download stalled".to_string())?.map_err(|e| {
             eprintln!("voice model download: {e:?}");
             "The download was interrupted. Check the internet connection, then try again.".to_string()
         })? {
@@ -288,7 +305,12 @@ fn speech(text: &str) -> String {
             _ => {}
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    // A segment that is only "(music)" or "*sigh*" is a sound too.
+    if (out.starts_with('(') && out.ends_with(')') && !out[1..].contains('(')) || (out.len() > 1 && out.starts_with('*') && out.ends_with('*') && !out[1..out.len() - 1].contains('*')) {
+        return String::new();
+    }
+    out
 }
 
 /// Whether any tenth of a second of `pcm` is louder than a quiet room (RMS 0.01, about -40 dBFS).
@@ -422,10 +444,12 @@ pub async fn transcribe(state: &AppState, session: String, audio: axum::body::By
     if !ready {
         return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, format!("Voice isn't ready on this machine. {text}")));
     }
-    static ONE: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(1)));
-    let text = exclusive(ONE.clone(), move || -> Result<String, ApiError> {
+    let text = exclusive(ONE.clone(), BUSY_AFTER, move || -> Result<String, ApiError> {
         let engine = engine_for(&dir, m).map_err(|e| {
-            with_voice(&dir, |v| v.failed = Some((m.id, e.clone())));
+            // The checksum passed when it was installed, so the file is a bad install or too big for this machine's
+            // memory: it goes, and Try again downloads it afresh instead of failing the same way for good.
+            let _ = std::fs::remove_file(dir.join(m.file));
+            with_voice(&dir, |v| v.failed = Some((m.id, format!("couldn't load the voice model, so it was thrown away: {e}"))));
             ApiError(StatusCode::SERVICE_UNAVAILABLE, format!("Couldn't load the voice model: {e}"))
         })?;
         run(&session, engine.as_ref(), &audio, last)
@@ -434,11 +458,22 @@ pub async fn transcribe(state: &AppState, session: String, audio: axum::body::By
     Ok(Json(json!({ "text": text, "final": last })))
 }
 
+/// One transcription at a time, and no model removal during one.
+#[cfg(not(target_os = "macos"))]
+static ONE: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(1)));
+
+/// A turn that doesn't come this soon (a run is hung) is a 503, not a Talk that waits for good.
+#[cfg(not(target_os = "macos"))]
+const BUSY_AFTER: Duration = Duration::from_secs(60);
+
 /// Runs `work` on a blocking thread, one at a time (each transcription holds a model state and several threads). The
 /// permit moves into the thread: a client that disconnects drops this future, but the run goes on and keeps its turn.
 #[cfg(any(not(target_os = "macos"), test))]
-async fn exclusive<T: Send + 'static>(one: Arc<tokio::sync::Semaphore>, work: impl FnOnce() -> T + Send + 'static) -> Result<T, ApiError> {
-    let permit = one.acquire_owned().await.map_err(anyhow::Error::from)?;
+async fn exclusive<T: Send + 'static>(one: Arc<tokio::sync::Semaphore>, wait: Duration, work: impl FnOnce() -> T + Send + 'static) -> Result<T, ApiError> {
+    let permit = tokio::time::timeout(wait, one.acquire_owned())
+        .await
+        .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "Voice is busy with another transcription. Try again in a moment.".into()))?
+        .map_err(anyhow::Error::from)?;
     Ok(tokio::task::spawn_blocking(move || {
         let _turn = permit;
         work()
@@ -518,6 +553,13 @@ fn remove_models(dir: &Path) -> Result<(), ApiError> {
     if with_voice(dir, |v| v.download.is_some()) {
         return Err(ApiError(StatusCode::CONFLICT, "A voice model is downloading: cancel it first.".into()));
     }
+    // Not while a transcription runs on the loaded model; then the engine's memory goes too.
+    #[cfg(not(target_os = "macos"))]
+    let _turn = ONE.try_acquire().map_err(|_| ApiError(StatusCode::CONFLICT, "Voice is transcribing: try again in a moment.".into()))?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        *LOADED.lock().unwrap() = None;
+    }
     for m in &MODELS {
         for f in [m.file.to_string(), format!("{}.part", m.file)] {
             match std::fs::remove_file(dir.join(f)) {
@@ -541,6 +583,13 @@ pub async fn cancel(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
             d.cancel.store(true, Ordering::Relaxed);
         }
     });
+    // The download notices within a moment: answer once its slot is free, so the next click isn't a 409.
+    for _ in 0..40 {
+        if with_voice(&dir, |v| v.download.is_none()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     Ok(Json(status(&dir)))
 }
 
@@ -640,12 +689,129 @@ mod tests {
 
     #[tokio::test]
     async fn a_cancelled_download_keeps_its_part_to_resume() {
-        let data = vec![1u8; 10_000];
-        let (url, _) = server(data.clone()).await;
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 249) as u8).collect();
+        let (url, seen) = server(data.clone()).await;
         let dir = tmp("whisper-cancel");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m.bin.part"), &data[..30_000]).unwrap();
         let err = fetch(&url, &dir, "m.bin", &sha(&data), u64::MAX, &AtomicU64::new(0), &AtomicBool::new(true)).await.unwrap_err();
         assert_eq!(err, "cancelled");
         assert!(!dir.join("m.bin").exists());
+        assert_eq!(std::fs::read(dir.join("m.bin.part")).unwrap(), &data[..30_000], "the bytes it had are kept");
+        fetch(&url, &dir, "m.bin", &sha(&data), u64::MAX, &AtomicU64::new(0), &AtomicBool::new(false)).await.unwrap();
+        assert_eq!(seen.lock().unwrap().last().unwrap(), "bytes=30000-", "the next try resumes from them");
+        assert_eq!(std::fs::read(dir.join("m.bin")).unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_gets_through_a_server_that_never_answers() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = vec![];
+            while let Ok(c) = l.accept().await {
+                held.push(c);
+            }
+        });
+        let dir = tmp("whisper-hang");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            c.store(true, Ordering::Relaxed);
+        });
+        let r = tokio::time::timeout(Duration::from_secs(5), fetch(&url, &dir, "m.bin", "x", u64::MAX, &AtomicU64::new(0), &cancel)).await.expect("the cancel is noticed");
+        assert_eq!(r.unwrap_err(), "cancelled");
+    }
+
+    /// A server that answers every request with `status` and `data`, whatever Range it was asked for.
+    async fn fixed_server(status: StatusCode, data: Vec<u8>) -> String {
+        let app = Router::new().route("/file", get(move || {
+            let d = data.clone();
+            async move { (status, d) }
+        }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_server_that_ignores_range_restarts_the_file_and_a_416_checks_the_part_as_it_is() {
+        let data: Vec<u8> = (0..50_000u32).map(|i| (i % 247) as u8).collect();
+        // 200 to a Range request: the whole file comes again, so the part starts over (no doubled bytes).
+        let url = fixed_server(StatusCode::OK, data.clone()).await;
+        let dir = tmp("whisper-norange");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m.bin.part"), &data[..20_000]).unwrap();
+        let done = AtomicU64::new(0);
+        fetch(&url, &dir, "m.bin", &sha(&data), u64::MAX, &done, &AtomicBool::new(false)).await.unwrap();
+        assert_eq!(std::fs::read(dir.join("m.bin")).unwrap(), data);
+        assert_eq!(done.load(Ordering::Relaxed), data.len() as u64);
+        // 416: the part is already whole, so it is checked and installed without a byte more.
+        let url = fixed_server(StatusCode::RANGE_NOT_SATISFIABLE, vec![]).await;
+        let dir = tmp("whisper-416");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m.bin.part"), &data).unwrap();
+        fetch(&url, &dir, "m.bin", &sha(&data), u64::MAX, &AtomicU64::new(0), &AtomicBool::new(false)).await.unwrap();
+        assert_eq!(std::fs::read(dir.join("m.bin")).unwrap(), data);
+        // 416 on a part that isn't the file: the checksum throws it away.
+        let dir = tmp("whisper-416-bad");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m.bin.part"), b"too long to be it").unwrap();
+        let err = fetch(&url, &dir, "m.bin", &sha(&data), u64::MAX, &AtomicU64::new(0), &AtomicBool::new(false)).await.unwrap_err();
+        assert!(err.contains("checksum"), "{err}");
+        assert!(!dir.join("m.bin.part").exists());
+    }
+
+    #[tokio::test]
+    async fn a_run_that_never_ends_makes_the_next_one_busy_instead_of_waiting_for_good() {
+        let one = Arc::new(tokio::sync::Semaphore::new(1));
+        let _held = one.clone().acquire_owned().await.unwrap();
+        let err = exclusive(one, Duration::from_millis(50), || ()).await.unwrap_err();
+        assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn removing_the_models_frees_the_loaded_engine_but_not_under_a_transcription() {
+        struct Nothing;
+        impl Engine for Nothing {
+            fn transcribe(&self, _: &[f32]) -> Result<Vec<Segment>, String> {
+                Ok(vec![])
+            }
+        }
+        let dir = tmp("whisper-free");
+        std::fs::create_dir_all(&dir).unwrap();
+        *LOADED.lock().unwrap() = Some((dir.join("x"), Arc::new(Nothing)));
+        let turn = ONE.try_acquire().unwrap();
+        assert_eq!(remove_models(&dir).unwrap_err().0, StatusCode::CONFLICT);
+        drop(turn);
+        remove_models(&dir).unwrap();
+        assert!(LOADED.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_endpoints_refuse_what_they_should_and_choose_an_installed_model_at_once() {
+        let st = crate::tasks::tests::state();
+        let dir = dir(&st);
+        if cfg!(target_os = "macos") {
+            assert_eq!(download(St(st.clone()), None).await.unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(cancel(St(st.clone())).await.unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
+            return;
+        }
+        let unknown = download(St(st.clone()), Some(Json(Pick { model: Some("huge".into()) }))).await.unwrap_err();
+        assert_eq!(unknown.0, StatusCode::BAD_REQUEST);
+        // Installed: chosen at once, no download.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(MODELS[1].file), b"x").unwrap();
+        let s = download(St(st.clone()), Some(Json(Pick { model: Some("small".into()) }))).await.unwrap().0;
+        assert_eq!((s["state"].as_str(), s["model"].as_str()), (Some("ready"), Some("small")));
+        // Another download running: 409.
+        with_voice(&dir, |v| v.download = Some(Download { model: MODELS[0].id, done: Arc::default(), cancel: Arc::default() }));
+        let busy = download(St(st.clone()), Some(Json(Pick { model: Some("large-v3-turbo".into()) }))).await.unwrap_err();
+        assert_eq!(busy.0, StatusCode::CONFLICT);
+        with_voice(&dir, |v| v.download = None);
     }
 
     #[tokio::test]
@@ -681,7 +847,7 @@ mod tests {
         let one = Arc::new(tokio::sync::Semaphore::new(1));
         let (started, wait_started) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
-        let call = tokio::spawn(exclusive(one.clone(), move || {
+        let call = tokio::spawn(exclusive(one.clone(), Duration::from_secs(5), move || {
             started.send(()).unwrap();
             released.recv().unwrap();
         }));
@@ -699,6 +865,9 @@ mod tests {
         assert_eq!(speech(" [BLANK_AUDIO] "), "");
         assert_eq!(speech("Hello [MUSIC] there"), "Hello there");
         assert_eq!(speech("  plain "), "plain");
+        assert_eq!(speech(" (upbeat music) "), "");
+        assert_eq!(speech("*sigh*"), "");
+        assert_eq!(speech("Yes (really) so"), "Yes (really) so");
     }
 
     #[test]

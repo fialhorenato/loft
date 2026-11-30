@@ -69,3 +69,8 @@ export function onVoiceChanged(fn: () => void): () => void {
 export function sectionTitle(id: string, title: string, onThisMachine: boolean): string {
   return id === "voice" && onThisMachine ? "Voice on this machine" : title;
 }
+
+/** The title of a failed screen: a model that downloaded but wouldn't load isn't "the download". */
+export function failedTitle(reason: string | undefined): string {
+  return reason?.toLowerCase().startsWith("couldn't load") ? "Voice couldn't start" : "The download didn't finish";
+}

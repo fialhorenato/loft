@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { sectionTitle, onVoiceChanged, VOICE_CHANGED, announced, isDownloading, isSlow, sentence, failedText, modelSize, needsSetup, timeLeft } from "../src/lib/voiceSetup.ts";
+import { sectionTitle, onVoiceChanged, VOICE_CHANGED, announced, isDownloading, isSlow, sentence, failedText, failedTitle, modelSize, needsSetup, timeLeft } from "../src/lib/voiceSetup.ts";
 import type { VoiceStatus, Whisper } from "../src/lib/api.ts";
 
 const base = { speech: { ready: false, text: "" }, cleanup: { on_device: false, text: "" } };
@@ -73,4 +73,10 @@ test("a failed download reads as two sentences, and only says it resumes when a 
     failedText("the downloaded file's checksum doesn't match, so it was thrown away"),
     "The downloaded file's checksum doesn't match, so it was thrown away. Try again starts the download over.",
   );
+});
+
+test("a model that won't load is not called a download", () => {
+  assert.equal(failedTitle("couldn't load the voice model, so it was thrown away: oom"), "Voice couldn't start");
+  assert.equal(failedTitle("the download stalled"), "The download didn't finish");
+  assert.match(failedText("couldn't load the voice model, so it was thrown away: oom"), /starts the download over/);
 });
