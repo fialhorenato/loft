@@ -2138,7 +2138,7 @@ fn shell_script(cmds: &[Cmd], i: usize, args: &[String]) -> Option<String> {
     let mut text = c.stdin.clone();
     for up in cmds.iter().filter(|up| up.pipes.iter().any(|&(p, at)| c.pipes.contains(&(p, at + 1)))) {
         if let Run::Words([name, args @ ..]) = unwrap(&up.words, &mut false) {
-            match base(name) {
+            match program(name).as_str() {
                 "echo" | "printf" => text += &args.join(" ").replace("\\n", "\n"),
                 "cat" => text += &up.stdin,
                 _ => {}
@@ -3480,6 +3480,8 @@ mod tests {
             ("NICE -n 5 git reset --hard", USER),
             ("ENV -C /nowhere/dev/loft git reset --hard", CLONE),
             ("bash.exe -c 'git reset --hard'", USER),
+            ("PRINTF 'GIT -C /nowhere/dev/loft reset --hard' | SH", CLONE),
+            ("echo.exe 'git -C /nowhere/dev/loft reset --hard' | bash", CLONE),
         ] {
             assert_eq!(asks(cmd, cwd), user, "should ask: {cmd} (in {cwd})");
         }
@@ -3493,7 +3495,7 @@ mod tests {
 
     #[test]
     fn kill_wrappers_are_seen_through_in_any_case_and_windows_form() {
-        for cmd in ["ENV /bin/kill 12", "Env -i kill 12", "env.exe -i taskkill.exe; /bin/kill 12", "SUDO kill 12", "XARGS /bin/kill", "xargs.exe /bin/kill", "NOHUP /bin/kill 12", "BASH -c 'kill 12'", "sh.exe -c 'kill 12'", "FIND . -exec /bin/kill {} ;", "ENV PATH=/bin KILL 12", "/bin/KILL 12", "/bin/kill.exe 12"] {
+        for cmd in ["ENV /bin/kill 12", "Env -i kill 12", "env.exe -i taskkill.exe; /bin/kill 12", "SUDO kill 12", "XARGS /bin/kill", "xargs.exe /bin/kill", "NOHUP /bin/kill 12", "BASH -c 'kill 12'", "sh.exe -c 'kill 12'", "FIND . -exec /bin/kill {} ;", "ENV PATH=/bin KILL 12", "/bin/KILL 12", "/bin/kill.exe 12", "PRINTF 'kill 12' | sh", "ECHO 'kill 12' | bash", "echo 'kill 12' | BASH", "printf.exe 'kill 12' | sh.exe", "CAT <<'EOF' | sh\nkill 12\nEOF"] {
             assert!(unscoped(cmd), "should refuse: {cmd}");
         }
         for cmd in ["XARGS kill", "ENV FOO=1 pkill x", "env.exe taskkill.exe /pid 12", "NICE -n 5 killall node", "KILL 12"] {
