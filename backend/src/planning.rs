@@ -8736,6 +8736,28 @@ pub(crate) mod tests {
         assert!(tool("on").await.is_err());
     }
 
+    #[tokio::test]
+    async fn turning_the_shared_build_cache_on_empties_it_first() {
+        use crate::project_settings::put;
+        let st = state();
+        planner_on(&st, "sc-on", None);
+        let cache = crate::sccache::cache_dir(st.settings.dir());
+        let fill = || {
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(cache.join("entry"), "built before").unwrap();
+        };
+        let user = |value: &str| put(State(st.clone()), Json(serde_json::from_value(json!({ "project": "sc-on", "key": "sccache", "value": value })).unwrap()));
+        fill();
+        let _ = user("on").await.unwrap();
+        assert!(!cache.exists(), "off to on empties it");
+        // On to on, and on to off, leave it.
+        fill();
+        let _ = user("on").await.unwrap();
+        assert!(cache.join("entry").exists());
+        let _ = user("off").await.unwrap();
+        assert!(cache.join("entry").exists());
+    }
+
     // ---- Merge method per project (#468) ----
 
     /// A repo on the fake allowing these merge methods.

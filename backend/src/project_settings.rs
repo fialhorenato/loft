@@ -592,6 +592,10 @@ pub async fn put(State(state): State<AppState>, Json(c): Json<Change>) -> ApiRes
 /// for the merge method.
 async fn save(state: &AppState, project: &str, key: &str, value: &Value, by: Option<&Agent>) -> Result<(), String> {
     on_github(state, project, key, value).await?;
+    // Turned on: the shared cache starts empty, so nothing built before it is trusted (#757).
+    if key.trim() == SCCACHE && value.as_str().is_some_and(|v| v.trim() == "on") && !sccache_on(state, project) {
+        crate::sccache::reset(state.settings.dir()).await;
+    }
     set(state, project, key, value, by)?;
     if key.trim() == MERGE_METHOD {
         crate::prs::merge_method_changed(state, project).await;
