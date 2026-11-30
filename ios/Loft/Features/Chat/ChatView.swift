@@ -1132,7 +1132,9 @@ private struct MessageBubble: View {
                     }
                     .font(.caption2)
                     if let cancelError {
-                        Text(cancelError).font(.caption2).foregroundStyle(Theme.failure).accessibilityIdentifier("cancelError")
+                        Text(cancelError).font(.caption2)
+                            // Still queued for the next run isn't an error: the queued mark's colour, not red.
+                            .foregroundStyle(cancelError == QueueMark.noInputText ? Theme.attentionInk : Theme.failure).accessibilityIdentifier("cancelError")
                     }
                     if let savedAs {
                         Label("Saved “\(savedAs)”", systemImage: "bookmark.fill")
@@ -1155,9 +1157,8 @@ private struct MessageBubble: View {
             .accessibilityLabel("\(isUser ? "You" : message.fromAgentName ?? agent.name)\(message.isFYI ? ", FYI" : ""): \(message.displayContent)")
             .accessibilityValue(mark == .queued ? QueueMark.queuedText : mark == .cancelled ? QueueMark.cancelledText : mark == .sentNow ? QueueMark.sentNowText : "")
             .accessibilityActions {
-                // Only in its own state: Cancel and Send now while queued, Copy to box once cancelled.
-                if mark == .queued { Button("Cancel this queued message", action: cancelQueued) }
-                if mark == .queued { Button("Send this message now", action: sendQueuedNow) }
+                // Copy to box once cancelled. Cancel and Send now while queued come from the footer's buttons, which
+                // the combined row already lists: adding them here read each one twice (#743).
                 if mark == .cancelled { Button("Copy to box") { copyToBox(message) } }
             }
             .accessibilityAction(named: "Read aloud") { if !isUser { speaker.speak(message) } }

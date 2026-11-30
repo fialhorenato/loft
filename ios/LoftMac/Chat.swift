@@ -322,7 +322,9 @@ private struct MessageRow: View {
                     }
                     .font(.system(size: 10.5, design: .monospaced))
                     if let cancelError {
-                        Text(cancelError).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Theme.failureInk)
+                        Text(cancelError).font(.system(size: 10.5, design: .monospaced))
+                            // Still queued for the next run isn't an error: the queued mark's colour, not red.
+                            .foregroundStyle(cancelError == QueueMark.noInputText ? Theme.attentionInk : Theme.failureInk)
                     }
                     if let savedAs {
                         Label("Saved “\(savedAs)”", systemImage: "bookmark.fill")
