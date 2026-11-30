@@ -4,7 +4,9 @@
  * Until `/api/info` answers, the page goes by the system it was built on: Loft builds its web app on the machine that
  * serves it (setup.sh, the auto-update), so a Mac's page shows its Mac-only features from the first paint and a Linux
  * or Windows page never shows them, not even for an instant. A server too old to name its platform (the old backend
- * serving the new page until the restart after an update) counts the same way: on a Mac it offers everything. */
+ * serving the new page until the restart after an update) counts the same way: on a Mac it offers everything.
+ *
+ * Voice is gated the same way but isn't Mac-only any more: servers list it on every system (Whisper on Windows and Linux). */
 
 export const MAC_ONLY = ["simulator", "voice", "mac_access", "terminal_login", "herdr"] as const;
 export type MacOnly = (typeof MAC_ONLY)[number];

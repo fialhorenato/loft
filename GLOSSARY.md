@@ -185,7 +185,7 @@ _Avoid_: Assignee (GitHub's field name; the concept is ownership), claimer
 ## Platforms
 
 **Mac-only feature**:
-A part of Loft that exists only when Loft runs on a Mac: the Simulator, voice, Mac access, opening Terminal to log in, and Herdr setup. Elsewhere (Linux, Windows) the backend doesn't offer it and the web app hides it instead of showing an error.
+A part of Loft that exists only when Loft runs on a Mac: the Simulator, Mac access, opening Terminal to log in, and Herdr setup. Elsewhere (Linux, Windows) the backend doesn't offer it and the web app hides it instead of showing an error.
 _Avoid_: Mac feature, native feature
 
 ## Usage and spend

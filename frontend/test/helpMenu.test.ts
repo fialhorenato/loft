@@ -11,8 +11,8 @@ for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "KeyboardEvent", 
 
 Object.assign(globalThis, { EventSource: class { close() {} } });
 const COMMANDS = [{ name: "/clear", description: "Clear the context", tag: "loft", reason: null }, { name: "/loop", description: "Repeat a prompt", tag: "loft", reason: null }];
-// The server is a Mac's: `/api/info` lists Talk (voice), a Mac-only feature, so Help shows its row. The last Help test
-// switches to a Linux or Windows server's answer, which names its platform and lists none.
+// The server is a Mac's: `/api/info` lists Talk (voice), so Help shows its row. The last Help test switches to a
+// Linux server's answer that lists none (one from before voice came to Linux and Windows).
 let info: { platform: string; features: string[] } = { platform: "macos", features: ["voice"] };
 globalThis.fetch = (async (url: string) => {
   const body = url.endsWith("/info") ? info : url.endsWith("/agents/a1/commands") ? COMMANDS : url.endsWith("/agents") ? [{ id: "a1", name: "Dev" }] : [];
@@ -96,7 +96,7 @@ test("Chat commands lists the agent's commands, one line each; Glossary lists GL
   assert.ok(terms.includes("Agent") && terms.includes("Delivery"), terms.join(", "));
 });
 
-test("on a Linux or Windows server Help has no Talk, and Keyboard shortcuts and Search and jump still open", async () => {
+test("on a server that doesn't offer voice Help has no Talk, and Keyboard shortcuts and Search and jump still open", async () => {
   info = { platform: "linux", features: [] };
   await act(() => reloadInfo());
   const opened: string[] = [];

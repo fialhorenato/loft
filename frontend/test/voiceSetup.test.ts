@@ -1,0 +1,67 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { sectionTitle, onVoiceChanged, VOICE_CHANGED, announced, isDownloading, isSlow, sentence, modelSize, needsSetup, timeLeft } from "../src/lib/voiceSetup.ts";
+import type { VoiceStatus, Whisper } from "../src/lib/api.ts";
+
+const base = { speech: { ready: false, text: "" }, cleanup: { on_device: false, text: "" } };
+const whisper = (state: Whisper["state"]): Whisper => ({
+  state,
+  model: "large-v3-turbo",
+  models: [{ id: "large-v3-turbo", bytes: 574_041_195, recommended: true, installed: false }, { id: "small", bytes: 190_085_487, recommended: false, installed: false }],
+});
+
+test("only Windows and Linux without a ready model need the setup", () => {
+  assert.equal(needsSetup(null), false);
+  assert.equal(needsSetup({ ...base } as VoiceStatus), false, "a Mac has no whisper");
+  for (const s of ["not_installed", "downloading", "failed"] as const) assert.equal(needsSetup({ ...base, whisper: whisper(s) }), true, s);
+  assert.equal(needsSetup({ ...base, whisper: whisper("ready") }), false);
+});
+
+test("model sizes read as the buttons do", () => {
+  assert.equal(modelSize(whisper("not_installed"), "large-v3-turbo"), "574 MB");
+  assert.equal(modelSize(whisper("not_installed"), "small"), "190 MB");
+});
+
+test("time left and a slow download", () => {
+  assert.equal(timeLeft(100, 0), "");
+  assert.equal(timeLeft(5e6, 1e6), "a few seconds left");
+  assert.equal(timeLeft(300e6, 5e6), "about 60 s left");
+  assert.equal(timeLeft(500e6, 1e6), "about 8 min left");
+  assert.equal(isSlow(500e6, 1e6), false);
+  assert.equal(isSlow(500e6, 0.3e6), true);
+  assert.equal(isSlow(500e6, 0), false, "no speed yet");
+});
+
+test("a reason starts with a capital", () => {
+  assert.equal(sentence("the download stalled"), "The download stalled");
+  assert.equal(sentence(undefined), "");
+});
+
+test("a switch in progress keeps the status polled; a failed one does not", () => {
+  assert.equal(isDownloading(null), false);
+  assert.equal(isDownloading(whisper("downloading")), true);
+  assert.equal(isDownloading({ ...whisper("ready"), switching: { model: "small", progress: 0.2 } }), true);
+  assert.equal(isDownloading({ ...whisper("ready"), switching: { model: "small", reason: "x" } }), false);
+  assert.equal(isDownloading({ ...whisper("ready"), switching: null }), false);
+});
+
+test("a download is announced in quarters", () => {
+  assert.deepEqual([undefined, 0.1, 0.25, 0.49, 0.5, 0.99, 1].map(announced), [0, 0, 25, 25, 50, 75, 100]);
+});
+
+test("a listener hears the voice model change until it stops", () => {
+  const g = globalThis as unknown as { window: EventTarget };
+  g.window = new EventTarget();
+  let n = 0;
+  const stop = onVoiceChanged(() => n++);
+  window.dispatchEvent(new Event(VOICE_CHANGED));
+  stop();
+  window.dispatchEvent(new Event(VOICE_CHANGED));
+  assert.equal(n, 1);
+});
+
+test("only the voice entry follows the machine", () => {
+  assert.equal(sectionTitle("voice", "Voice on this Mac", true), "Voice on this machine");
+  assert.equal(sectionTitle("voice", "Voice on this Mac", false), "Voice on this Mac");
+  assert.equal(sectionTitle("push", "Push notifications", true), "Push notifications");
+});

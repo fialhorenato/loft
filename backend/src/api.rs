@@ -59,10 +59,11 @@ fn agent_json(state: &AppState, a: &Agent) -> Value {
 // ---- meta -------------------------------------------------------------
 
 /// What this server supports, for clients (the iOS app, the web) to tell.
-const FEATURES: [&str; 20] = ["tasks", "activity", "idempotent_messages", "voice_clean", "system", "grill", "run_watchdog", "task_comments", "push", "needs_you", "plans", "mentions", "voice_brief", "backups", "workspaces", "clean_picker", "agent_devices", "left_processes", "reply", "saved"];
+const FEATURES: [&str; 21] = ["tasks", "voice", "activity", "idempotent_messages", "voice_clean", "system", "grill", "run_watchdog", "task_comments", "push", "needs_you", "plans", "mentions", "voice_brief", "backups", "workspaces", "clean_picker", "agent_devices", "left_processes", "reply", "saved"];
 
-/// The Mac-only features: the web app hides each one the server doesn't list.
-pub const MAC_ONLY: [&str; 5] = ["simulator", "voice", "mac_access", "terminal_login", "herdr"];
+/// The Mac-only features: the web app hides each one the server doesn't list. Voice isn't one: Windows and Linux
+/// transcribe with whisper.cpp (whisper.rs).
+pub const MAC_ONLY: [&str; 4] = ["simulator", "mac_access", "terminal_login", "herdr"];
 
 /// Whether Loft runs on a Mac: the Mac-only features and their background work (Mac access's watcher, the Simulator's
 /// tidier) exist only then.
@@ -1176,6 +1177,7 @@ pub(crate) mod tests {
             let elsewhere = super::features(os);
             assert!(super::MAC_ONLY.iter().all(|f| !elsewhere.contains(f)), "{os}: {elsewhere:?}");
             assert!(elsewhere.contains(&"tasks") && elsewhere.contains(&"reply"), "{os}: the rest stays");
+            assert!(elsewhere.contains(&"voice"), "{os}: voice is offered everywhere");
         }
     }
 
