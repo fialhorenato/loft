@@ -3,8 +3,9 @@
 //!
 //! Each Billing account (the org or account that owns a repo) has its month too: the sum of its private repos Loft
 //! knows, weighted as GitHub uses up Included usage (each job by its runner's price, [`RUNNER_PRICES`]), or the org's own billed minutes when
-//! the token may read them (`admin:org`), against its Included usage in Linux minutes: the plan the user picked in
-//! Settings, else Free. It resets at 00:00 UTC on the 1st. Reaching 70%, 90% and 100% of it is a Needs you item each, once
+//! the token may read them (`admin:org`), against its Included usage in Linux minutes: the plan GitHub says when the
+//! token may read it (`admin:org` for an org the user owns, `read:user` for the user's own account), else the one the
+//! user picked in Settings, else Free. A month or plan not read from GitHub is an estimate. It resets at 00:00 UTC on the 1st. Reaching 70%, 90% and 100% of it is a Needs you item each, once
 //! a month, for every Billing account with a private repo, its plan picked or presumed.
 
 use crate::api::{ApiResult, bad};
@@ -189,6 +190,16 @@ impl Plan {
         }
     }
 
+    /// The plan of GitHub's `plan.name`: none for a name Loft doesn't know.
+    pub fn named(name: &str) -> Option<Plan> {
+        match name.to_ascii_lowercase().as_str() {
+            "free" => Some(Plan::Free),
+            "pro" | "team" => Some(Plan::Team),
+            "enterprise" => Some(Plan::Enterprise),
+            _ => None,
+        }
+    }
+
     /// Its name in the API.
     pub fn name(self) -> &'static str {
         match self {
@@ -232,6 +243,9 @@ pub struct Account {
     /// The org's minutes as GitHub bills them, read when the token may (`admin:org`).
     #[serde(default)]
     pub billed: Option<Billed>,
+    /// Its plan as GitHub says, read when the token may: it comes before the one picked.
+    #[serde(default)]
+    pub github_plan: Option<Plan>,
     /// `YYYY-MM:<line>` -> when the month's minutes first reached that line of the Included usage (RFC 3339).
     #[serde(default)]
     pub crossed: BTreeMap<String, String>,
@@ -241,6 +255,28 @@ pub struct Account {
 pub struct Billed {
     pub month: String,
     pub minutes: u32,
+}
+
+/// Where a Billing account's plan comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanSource {
+    /// Read from GitHub.
+    Github,
+    /// Picked by the user.
+    Chosen,
+    /// Neither: Free.
+    Presumed,
+}
+
+impl PlanSource {
+    /// Its name in the API.
+    pub fn name(self) -> &'static str {
+        match self {
+            PlanSource::Github => "github",
+            PlanSource::Chosen => "chosen",
+            PlanSource::Presumed => "presumed",
+        }
+    }
 }
 
 /// A Billing account's month: its minutes, where they come from, and its Included usage.
@@ -254,16 +290,20 @@ pub struct AccountMonth {
     pub billed: bool,
     /// Its repos read this month: (`owner/repo`, minutes, private).
     pub repos: Vec<(String, u32, bool)>,
-    /// The plan its Included usage comes from: the one the user picked, else Free.
+    /// The plan its Included usage comes from: GitHub's, else the one the user picked, else Free.
     pub plan: Plan,
-    /// The user picked `plan`; otherwise it's presumed.
-    pub chosen: bool,
+    pub source: PlanSource,
     pub crossed: BTreeMap<String, String>,
 }
 
 impl AccountMonth {
+    /// Its minutes or its plan weren't read from GitHub.
+    pub fn estimate(&self) -> bool {
+        !self.billed || self.source != PlanSource::Github
+    }
+
     fn new(account: &str) -> Self {
-        AccountMonth { account: account.to_string(), kind: String::new(), minutes: 0, billed: false, repos: vec![], plan: Plan::Free, chosen: false, crossed: BTreeMap::new() }
+        AccountMonth { account: account.to_string(), kind: String::new(), minutes: 0, billed: false, repos: vec![], plan: Plan::Free, source: PlanSource::Presumed, crossed: BTreeMap::new() }
     }
 }
 
@@ -324,7 +364,7 @@ fn save_account(state: &AppState, name: &str, a: &Account) {
     }
 }
 
-/// Each Billing account's month at `now`: those of the repos read this month, and those with a plan picked.
+/// Each Billing account's month at `now`: those of the repos read this month, and those with a plan read or picked.
 pub fn months(state: &AppState, now: DateTime<Utc>) -> Vec<AccountMonth> {
     let month = month_of(now);
     let saved = accounts(state);
@@ -343,7 +383,7 @@ pub fn months(state: &AppState, now: DateTime<Utc>) -> Vec<AccountMonth> {
         a.repos.push((repo, minutes, m.private));
     }
     for (name, a) in &saved {
-        if a.plan.is_some() {
+        if a.plan.is_some() || a.github_plan.is_some() {
             by.entry(name.clone()).or_insert_with(|| AccountMonth::new(name));
         }
     }
@@ -353,8 +393,10 @@ pub fn months(state: &AppState, now: DateTime<Utc>) -> Vec<AccountMonth> {
                 if let Some(b) = a.billed.as_ref().filter(|b| b.month == month && u.kind == "Organization") {
                     (u.minutes, u.billed) = (b.minutes, true);
                 }
-                if let Some(plan) = a.plan {
-                    (u.plan, u.chosen) = (plan, true);
+                if let Some(plan) = a.github_plan {
+                    (u.plan, u.source) = (plan, PlanSource::Github);
+                } else if let Some(plan) = a.plan {
+                    (u.plan, u.source) = (plan, PlanSource::Chosen);
                 }
                 u.crossed = a.crossed.clone();
             }
@@ -378,8 +420,8 @@ fn due(state: &AppState, key: &str) -> bool {
     due
 }
 
-/// Reads the month of each repo Loft knows, and each org's billing, every `MONTH_EVERY`, then notes the lines of
-/// Included usage reached.
+/// Reads the month of each repo Loft knows, and each Billing account's plan and org's billing, every `MONTH_EVERY`,
+/// then notes the lines of Included usage reached.
 pub async fn poller(state: AppState) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
     crate::github::as_source("actions", async {
@@ -394,7 +436,9 @@ pub async fn poller(state: AppState) {
 /// One tick of [`poller`], as at `now`.
 pub(crate) async fn follow(state: &AppState, now: DateTime<Utc>) {
     let month = month_of(now);
-    let mut orgs = BTreeSet::new();
+    // Each org, with whether it has a private repo: only those have billing to read.
+    let mut orgs: BTreeMap<String, bool> = BTreeMap::new();
+    let mut users = BTreeSet::new();
     for repo in known_repos(state).await {
         if due(state, &repo)
             && let Err(e) = read_repo(state, &repo, now).await
@@ -402,13 +446,32 @@ pub(crate) async fn follow(state: &AppState, now: DateTime<Utc>) {
         {
             tracing::warn!("actions: {repo}: {e}");
         }
-        if repo_month(state, &repo, &month).is_some_and(|m| m.private && m.owner_type == "Organization") {
-            orgs.insert(account_of(&repo).to_string());
+        match repo_month(state, &repo, &month) {
+            Some(m) if m.owner_type == "Organization" => *orgs.entry(account_of(&repo).to_string()).or_default() |= m.private,
+            Some(m) if m.owner_type == "User" => {
+                users.insert(account_of(&repo).to_string());
+            }
+            _ => {}
         }
     }
-    for org in orgs {
+    for (org, private) in orgs {
         if due(state, &format!("org:{org}")) {
-            read_billed(state, &org, now).await;
+            if let Some(v) = plan_answer(state, &org, &format!("/orgs/{org}")).await {
+                keep_plan(state, &org, plan_of(&v));
+            }
+            if private {
+                read_billed(state, &org, now).await;
+            }
+        }
+    }
+    if !users.is_empty()
+        && due(state, "user")
+        && let Some(me) = plan_answer(state, "the signed-in account", "/user").await
+    {
+        // GitHub gives only the signed-in account's plan.
+        for user in users {
+            let mine = me["login"].as_str().is_some_and(|l| l.eq_ignore_ascii_case(&user));
+            keep_plan(state, &user, if mine { plan_of(&me) } else { None });
         }
     }
     note_crossed(state, now);
@@ -437,6 +500,35 @@ async fn read_repo(state: &AppState, repo: &str, now: DateTime<Utc>) -> anyhow::
 fn refused(e: &anyhow::Error) -> bool {
     let m = e.to_string();
     crate::github::is_gone(e) || ((m.starts_with("GitHub 403") || m.starts_with("GitHub 401")) && !m.contains("rate limit"))
+}
+
+/// GitHub's answer at `path` (`/orgs/{org}` or `/user`) to read `whose` plan from: null when the token may not read
+/// it, none on any other error, so the plan read before stays.
+async fn plan_answer(state: &AppState, whose: &str, path: &str) -> Option<Value> {
+    match crate::github::get(state, path).await {
+        Ok(v) => Some(v),
+        Err(e) if refused(&e) => Some(Value::Null),
+        Err(e) => {
+            if !crate::github::is_paused(&e) {
+                tracing::warn!("actions: plan of {whose}: {e}");
+            }
+            None
+        }
+    }
+}
+
+/// The plan GitHub's answer names: none without one (the token lacks the scope) or with a name Loft doesn't know.
+fn plan_of(v: &Value) -> Option<Plan> {
+    v["plan"]["name"].as_str().and_then(Plan::named)
+}
+
+/// Keeps `plan` as Billing account `account`'s plan read from GitHub.
+fn keep_plan(state: &AppState, account: &str, plan: Option<Plan>) {
+    let mut a = accounts(state).remove(account).unwrap_or_default();
+    if a.github_plan != plan {
+        a.github_plan = plan;
+        save_account(state, account, &a);
+    }
 }
 
 /// Reads `org`'s billed minutes this month: kept when the token may read them, dropped when it may not, and left as
@@ -534,7 +626,8 @@ pub fn warnings(state: &AppState, now: DateTime<Utc>) -> Vec<Warning> {
 fn month_json(u: &AccountMonth, now: DateTime<Utc>) -> Value {
     json!({
         "account": u.account, "kind": u.kind, "minutes": u.minutes, "dollars": dollars(u.minutes), "source": if u.billed { "billing" } else { "repos" },
-        "included": { "plan": u.plan.name(), "minutes": u.plan.minutes(), "dollars": dollars(u.plan.minutes()), "source": if u.chosen { "chosen" } else { "presumed" } },
+        "included": { "plan": u.plan.name(), "minutes": u.plan.minutes(), "dollars": dollars(u.plan.minutes()), "source": u.source.name() },
+        "estimate": u.estimate(),
         "resets_at": next_reset(now).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         "repos": u.repos.iter().map(|(repo, minutes, private)| json!({ "repo": repo, "minutes": minutes, "private": private })).collect::<Vec<_>>(),
     })
@@ -544,15 +637,15 @@ fn months_json(state: &AppState, now: DateTime<Utc>) -> Value {
     json!({ "month": month_of(now), "accounts": months(state, now).iter().map(|u| month_json(u, now)).collect::<Vec<_>>() })
 }
 
-/// `GET /api/actions/accounts`: each Billing account's Actions minutes this month, its Included usage and when that
-/// resets.
+/// `GET /api/actions/accounts`: each Billing account's Actions minutes this month, its Included usage, where both
+/// come from (`estimate` when either wasn't read from GitHub) and when the Included usage resets.
 pub async fn accounts_get(State(state): State<AppState>) -> Json<Value> {
     Json(months_json(&state, Utc::now()))
 }
 
 /// `PUT /api/actions/accounts/{account}` with `{ "plan": "free" | "team" | "enterprise" }`, `{ "plan": "other",
 /// "minutes": <n> }`, or `{ "plan": null }` to presume Free again: picks the Billing account's plan. Every Billing
-/// account's month after it.
+/// account's month after it. A plan read from GitHub comes before the pick.
 pub async fn set_plan(State(state): State<AppState>, Path(account): Path<String>, Json(body): Json<Value>) -> ApiResult<Value> {
     let account = account.trim();
     if account.is_empty() || account.len() > 39 || !account.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
@@ -787,7 +880,7 @@ mod tests {
         assert!(fake.seen("/repos/acme/site/actions").is_empty(), "a public repo's runs aren't read");
         let listed = fake.seen("/repos/acme/api/actions/runs?")[0].path.clone();
         assert_eq!(listed, format!("/repos/acme/api/actions/runs?created=%3E%3D{month}-01&per_page=100&page=1"));
-        assert!(fake.seen("/orgs/").is_empty(), "a 403 isn't the older billing's cue");
+        assert!(fake.seen("/orgs/acme/settings").is_empty(), "a 403 isn't the older billing's cue");
         assert!(fake.seen("/organizations/solo-dev").is_empty(), "an account has no org billing");
         assert!(quota_items(&st).is_empty(), "7 minutes are far under the presumed Free's 2000");
 
@@ -846,7 +939,7 @@ mod tests {
         // No plan picked: Free is presumed again, and 9 of its 2000 minutes are under every line.
         quota(&st, "acme", Value::Null).await.unwrap();
         assert!(warnings(&st, next).is_empty());
-        assert_eq!(months(&st, next).iter().find(|u| u.account == "acme").map(|u| (u.minutes, u.plan, u.chosen)), Some((9, Plan::Free, false)));
+        assert_eq!(months(&st, next).iter().find(|u| u.account == "acme").map(|u| (u.minutes, u.plan, u.source)), Some((9, Plan::Free, PlanSource::Presumed)));
     }
 
     /// The Needs you item about Actions Included usage, as clients get it, and its push.
@@ -983,6 +1076,78 @@ mod tests {
         let items = quota_items(&st);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].2, "2800 of 3000 minutes this month, past 90% of the Included usage.");
+    }
+
+    #[tokio::test]
+    async fn a_billing_accounts_plan_read_from_github_comes_before_the_pick_and_a_refused_or_unknown_one_falls_back() {
+        let st = crate::tasks::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        project(&st, "team-api", Some("https://github.com/teamco/api"));
+        project(&st, "mine", Some("https://github.com/me/tool"));
+        project(&st, "theirs", Some("https://github.com/someone/lib"));
+        repo_on(&fake, "teamco/api", true, "Organization", &[(1, &[60])]);
+        repo_on(&fake, "me/tool", true, "User", &[(2, &[60])]);
+        repo_on(&fake, "someone/lib", true, "User", &[(3, &[60])]);
+        let usage = "/organizations/teamco/settings/billing/usage";
+        fake.route("GET", usage, 403, json!({ "message": "Must have admin rights" }));
+        // `admin:org` on an org the user owns, and `read:user`: GitHub names both plans.
+        fake.route("GET", "/orgs/teamco", 200, json!({ "login": "teamco", "plan": { "name": "team", "space": 976562499, "seats": 5 } }));
+        fake.route("GET", "/user", 200, json!({ "login": "Me", "plan": { "name": "pro", "space": 976562499 } }));
+        let included = |v: &Value, name: &str| account(v, name)["included"].clone();
+        let estimate = |v: &Value, name: &str| account(v, name)["estimate"].clone();
+
+        let now = Utc::now();
+        follow(&st, now).await;
+        let v = accounts_now(&st).await;
+        assert_eq!(included(&v, "teamco"), json!({ "plan": "team", "minutes": 3000, "dollars": 18.0, "source": "github" }));
+        assert_eq!(included(&v, "me"), json!({ "plan": "team", "minutes": 3000, "dollars": 18.0, "source": "github" }), "Pro is Team's Included usage");
+        assert_eq!(included(&v, "someone")["source"], json!("presumed"), "GitHub gives only the signed-in account's plan");
+        assert_eq!(fake.seen("/user").len(), 1, "one read for every account");
+        assert_eq!(estimate(&v, "teamco"), json!(true), "its minutes are the repos' sum");
+        assert_eq!(estimate(&v, "me"), json!(true), "an account's minutes are always the repos' sum");
+
+        // The plan read comes before the one picked, which stays for when it can't be read.
+        let v = pick(&st, "teamco", json!({ "plan": "enterprise" })).await.unwrap();
+        assert_eq!(included(&v, "teamco")["source"], json!("github"));
+        assert_eq!(included(&v, "teamco")["plan"], json!("team"));
+
+        // Without `admin:org` GitHub answers with no `plan`; without `read:user` too: back to the pick, or Free.
+        fake.route("GET", "/orgs/teamco", 200, json!({ "login": "teamco" }));
+        fake.route("GET", "/user", 200, json!({ "login": "Me" }));
+        again(&st);
+        follow(&st, now).await;
+        let v = accounts_now(&st).await;
+        assert_eq!(included(&v, "teamco"), json!({ "plan": "enterprise", "minutes": 50000, "dollars": 300.0, "source": "chosen" }));
+        assert_eq!(included(&v, "me")["source"], json!("presumed"));
+
+        // A server error keeps what was read; a 403 drops it.
+        fake.route("GET", "/orgs/teamco", 200, json!({ "login": "teamco", "plan": { "name": "Free" } }));
+        again(&st);
+        follow(&st, now).await;
+        assert_eq!(included(&accounts_now(&st).await, "teamco"), json!({ "plan": "free", "minutes": 2000, "dollars": 12.0, "source": "github" }));
+        fake.route("GET", "/orgs/teamco", 502, json!({ "message": "Bad Gateway" }));
+        again(&st);
+        follow(&st, now).await;
+        assert_eq!(included(&accounts_now(&st).await, "teamco")["source"], json!("github"));
+        fake.route("GET", "/orgs/teamco", 403, json!({ "message": "Forbidden" }));
+        again(&st);
+        follow(&st, now).await;
+        assert_eq!(included(&accounts_now(&st).await, "teamco")["plan"], json!("enterprise"));
+
+        // A plan name Loft doesn't know counts as not read.
+        fake.route("GET", "/orgs/teamco", 200, json!({ "login": "teamco", "plan": { "name": "medium" } }));
+        again(&st);
+        follow(&st, now).await;
+        assert_eq!(included(&accounts_now(&st).await, "teamco")["source"], json!("chosen"));
+
+        // The plan and the minutes both read: no longer an estimate.
+        fake.route("GET", "/orgs/teamco", 200, json!({ "login": "teamco", "plan": { "name": "enterprise" } }));
+        fake.route("GET", usage, 200, json!({ "usageItems": [{ "product": "actions", "unitType": "Minutes", "quantity": 40 }] }));
+        again(&st);
+        follow(&st, now).await;
+        let v = accounts_now(&st).await;
+        assert_eq!((&account(&v, "teamco")["source"], &included(&v, "teamco")["source"], estimate(&v, "teamco")), (&json!("billing"), &json!("github"), json!(false)));
+        assert_eq!(estimate(&v, "me"), json!(true));
     }
 
     #[tokio::test]

@@ -642,9 +642,9 @@ export type GithubBudget = {
   scopes?: string[] | null;
 };
 
-/** A Billing account's Included usage in Linux minutes and dollars: the plan the user picked (`chosen`), else Free
- *  (`presumed`). */
-export type IncludedUsage = { plan: PlanName; minutes: number; dollars: number; source: "chosen" | "presumed" };
+/** A Billing account's Included usage in Linux minutes and dollars: the plan GitHub says (`github`, when the token may
+ *  read it), else the one the user picked (`chosen`), else Free (`presumed`). */
+export type IncludedUsage = { plan: PlanName; minutes: number; dollars: number; source: "github" | "chosen" | "presumed" };
 
 /** A Billing account's (org or account) GitHub Actions minutes this month, in UTC, as Linux minutes and dollars: the
  *  org's billed minutes (`billing`, when the token has `admin:org`) or the sum of its private repos Loft knows
@@ -657,6 +657,8 @@ export type ActionsAccount = {
   dollars: number;
   source: "billing" | "repos";
   included: IncludedUsage;
+  /** The minutes or the plan weren't read from GitHub. An older server doesn't send it. */
+  estimate?: boolean;
   /** 00:00 UTC on the 1st of next month. */
   resets_at: string;
   repos: { repo: string; minutes: number; private: boolean }[];

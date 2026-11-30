@@ -14,6 +14,10 @@ export function planLabel(plan: PlanName): string {
   return PLANS.find((p) => p.plan === plan)?.label ?? "Other";
 }
 
+/** What lets Loft's token read a Billing account's plan and minutes: `admin:org` (on an org the user owns) and
+ *  `read:user`. Loft doesn't run it: it opens the browser. */
+export const ESTIMATE_COMMAND = "gh auth refresh -s admin:org,read:user";
+
 /** How far `minutes` are into `included` minutes, in percent. */
 export function usagePercent(minutes: number, included: number): number {
   return included > 0 ? (minutes / included) * 100 : 0;

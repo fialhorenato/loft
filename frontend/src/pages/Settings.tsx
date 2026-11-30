@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { RotateCw, TriangleAlert } from "lucide-react";
 import { api, type ActionsAccount, type ActionsAccounts, type AgentDevice, type AgentsSummary, type BackupStatus, type CleanLog, type CleanSkip, type GithubBudget, type WorkspaceSizes, type Settings, type SettingsView } from "../lib/api";
-import { monthName, parseMinutes, percentText, PLANS, resetLine, usageLine, usagePercent, usageTone, type PlanName } from "../lib/includedUsage";
+import { ESTIMATE_COMMAND, monthName, parseMinutes, planLabel, percentText, PLANS, resetLine, usageLine, usagePercent, usageTone, type PlanName } from "../lib/includedUsage";
 import { exactDollars } from "../lib/usage";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { PushSettings } from "./PushSettings";
@@ -169,7 +169,7 @@ function IncludedUsages() {
       {v?.accounts.map((a) => <AccountUsage key={a.account} a={a} onSaved={setV} />)}
       <p className="text-[11.5px] text-fg-3">
         Per Billing account (the org or account that owns the repos), in minutes of GitHub's Linux runner ($0.006 each): the sum of its private repos Loft knows, each job rounded up to the minute (public repos are free) and weighted as GitHub uses up Included usage, by each runner's price over Linux's (a macOS minute counts about 10.3, $0.062; a Windows one about 1.67, $0.010; self-hosted and skipped jobs none), or the org's own billed minutes when the token has <code className="font-mono">admin:org</code>.
-        The Included usage comes from the plan you pick, Free until you do, and resets at 00:00 UTC on the 1st. At 70%, 90% and 100% of it, Needs you tells you, once a month each, with a link to the Billing account's billing on GitHub.
+        The Included usage comes from the plan GitHub says when the token may read it (<code className="font-mono">admin:org</code> on an org you own, <code className="font-mono">read:user</code> for your own account), else the plan you pick, Free until you do, and resets at 00:00 UTC on the 1st. At 70%, 90% and 100% of it, Needs you tells you, once a month each, with a link to the Billing account's billing on GitHub.
       </p>
     </div>
   );
@@ -177,7 +177,7 @@ function IncludedUsages() {
 
 function AccountUsage({ a, onSaved }: { a: ActionsAccount; onSaved: (v: ActionsAccounts) => void }) {
   const inc = a.included;
-  const saved: PlanName | "" = inc.source === "presumed" ? "" : inc.plan;
+  const saved: PlanName | "" = inc.source === "chosen" ? inc.plan : "";
   const savedMinutes = inc.plan === "other" && inc.source === "chosen" ? String(inc.minutes) : "";
   // `other` picked but its minutes not saved yet.
   const [otherDraft, setOtherDraft] = useState<string | null>(null);
@@ -223,22 +223,26 @@ function AccountUsage({ a, onSaved }: { a: ActionsAccount; onSaved: (v: ActionsA
         <div className={cx("h-full rounded-full", usageTone(pct))} style={{ width: `${Math.min(100, pct)}%` }} />
       </div>
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[11.5px] text-fg-3">
-        <select
-          className="input w-auto py-1 text-[12px]"
-          aria-label={`GitHub plan of ${a.account}`}
-          value={otherDraft !== null ? "other" : saved}
-          disabled={save.busy}
-          onChange={(e) => pick(e.target.value)}
-        >
-          <option value="">Plan not picked</option>
-          {PLANS.map((p) => (
-            <option key={p.plan} value={p.plan}>
-              {p.label} ({p.minutes.toLocaleString()} min / ${p.dollars})
-            </option>
-          ))}
-          <option value="other">Other minutes</option>
-        </select>
-        {showOther && (
+        {inc.source === "github" ? (
+          <span className="chip text-[11px]">plan on GitHub: {planLabel(inc.plan)}</span>
+        ) : (
+          <select
+            className="input w-auto py-1 text-[12px]"
+            aria-label={`GitHub plan of ${a.account}`}
+            value={otherDraft !== null ? "other" : saved}
+            disabled={save.busy}
+            onChange={(e) => pick(e.target.value)}
+          >
+            <option value="">Plan not picked</option>
+            {PLANS.map((p) => (
+              <option key={p.plan} value={p.plan}>
+                {p.label} ({p.minutes.toLocaleString()} min / ${p.dollars})
+              </option>
+            ))}
+            <option value="other">Other minutes</option>
+          </select>
+        )}
+        {showOther && inc.source !== "github" && (
           <input
             className="input w-24 py-1 text-right font-mono text-[12px] tabular-nums"
             inputMode="numeric"
@@ -256,6 +260,11 @@ function AccountUsage({ a, onSaved }: { a: ActionsAccount; onSaved: (v: ActionsA
         <span>{resetLine(a.resets_at)}</span>
       </div>
       <p className="text-[11.5px] text-fg-3 [overflow-wrap:anywhere]">{where}</p>
+      {a.estimate && (
+        <p className="text-[11.5px] text-fg-3 [overflow-wrap:anywhere]">
+          Estimate. To see the real number and plan: <code className="font-mono text-fg-2">{ESTIMATE_COMMAND}</code>
+        </p>
+      )}
       {save.error && <ErrorLine error={save.error} />}
     </div>
   );

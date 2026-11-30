@@ -67,7 +67,12 @@ function ActionsMinutes({ project }: { project: string }) {
     const o = a.account;
     const pct = usagePercent(o.minutes, o.included.minutes);
     const share = usagePercent(a.minutes, o.included.minutes);
-    const plan = o.included.source === "presumed" ? "the Free plan, presumed" : o.included.plan === "other" ? "a plan of other minutes" : `the ${planLabel(o.included.plan)} plan`;
+    const plan =
+      o.included.source === "presumed"
+        ? "the Free plan, presumed"
+        : o.included.plan === "other"
+          ? "a plan of other minutes"
+          : `the ${planLabel(o.included.plan)} plan${o.included.source === "github" ? " on GitHub" : ""}`;
     body = (
       <div className="space-y-2.5">
         {!a.read ? (
@@ -87,7 +92,7 @@ function ActionsMinutes({ project }: { project: string }) {
             <div className={cx("h-full rounded-full", usageTone(pct))} style={{ width: `${Math.min(100, pct)}%` }} />
           </div>
           <p className="text-[11.5px] text-fg-3">
-            {o.account}: {usageLine(o.minutes, o.dollars, o.included)}, {percentText(pct)}% of its Included usage{o.source === "billing" ? " as GitHub bills the org" : ""}, from {plan}. The plan is picked in {settingsLink}.
+            {o.account}: {usageLine(o.minutes, o.dollars, o.included)}, {percentText(pct)}% of its Included usage{o.source === "billing" ? " as GitHub bills the org" : ""}, from {plan}{o.estimate ? " (an estimate)" : ""}. {o.included.source === "github" ? "Details" : "The plan is picked"} in {settingsLink}.
           </p>
         </div>
       </div>
