@@ -551,6 +551,8 @@ export type UpdateStatus = {
   error: string | null;
   /** For "restart": why the restart hasn't happened. For "blocked": why the checkout can't update. */
   why: string | null;
+  /** A voice rebuild: when its build, then its restart, began. */
+  since?: string | null;
 };
 
 export type Settings = {

@@ -222,7 +222,7 @@ fn settle(dir: &Path, m: &'static Model, r: Result<(), String>) {
 // ---- status ---------------------------------------------------------------------------------------------------
 
 /// Why there is no voice here: the build has no whisper.cpp, which the user chooses (and which needs CMake and libclang).
-pub const UNAVAILABLE: &str = "voice isn't installed in this build. It needs CMake and LLVM: answer yes to Install voice in ./setup.sh, or turn voice on in Settings";
+pub const UNAVAILABLE: &str = "voice isn't installed in this build. It needs CMake and LLVM: answer yes to Install voice in ./setup.sh, or use Set up voice in Settings";
 
 /// Whether this machine would transcribe with whisper.cpp but this build has none (a Mac never does).
 const ENGINE_OFF: bool = cfg!(not(any(target_os = "macos", whisper_engine)));
@@ -706,9 +706,10 @@ pub async fn engine_set(State(state): State<AppState>, Json(p): Json<EngineSet>)
     if cfg!(target_os = "macos") {
         return Err(unsupported().unwrap());
     }
-    if matches!(state.update.lock().unwrap().phase, crate::updater::Phase::Updating) {
+    // Claimed in one step, so a second request can't pass the same check while the tools are looked at.
+    let Some(claim) = crate::updater::claim_voice(&state) else {
         return Err(ApiError(StatusCode::CONFLICT, "Loft is already rebuilding.".into()));
-    }
+    };
     if p.on {
         let (cmake, libclang) = tools(&state.cfg.root).await;
         if !(cmake && libclang) {
@@ -720,7 +721,9 @@ pub async fn engine_set(State(state): State<AppState>, Json(p): Json<EngineSet>)
     s.voice = p.on;
     state.settings.save(s).map_err(|e| bad(e.to_string()))?;
     // The running build has the engine already (or lacks it already, for off): the setting is all there is to change.
+    // (The claim is given back, as the status was, when this returns or the client goes away before.)
     if p.on != !ENGINE_OFF {
+        claim.keep();
         crate::updater::rebuild(state.clone(), state.cfg.root.clone(), move |st: &AppState| {
             let mut s = st.settings.get();
             s.voice = was;
