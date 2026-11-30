@@ -10,7 +10,7 @@ import { createRoot } from "react-dom/client";
 const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/" });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true, HTMLElement: dom.window.HTMLElement });
 // The hook opens the event stream; here it never connects.
-Object.assign(globalThis, { EventSource: class { onopen = null; onerror = null; onmessage = null } });
+Object.assign(globalThis, { EventSource: class { onopen = null; onerror = null; onmessage = null; addEventListener() {} removeEventListener() {} } });
 
 type Item = { id: string; v: number };
 type Ev = { type: "put"; item: Item } | { type: "gone"; id: string } | { type: "other" } | { type: "resync" };
