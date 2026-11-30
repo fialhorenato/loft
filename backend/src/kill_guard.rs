@@ -600,13 +600,15 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
             let named = all.iter().flat_map(|w| w.trim_start_matches("functions[").trim_start_matches("functions+=(").split([']', ')', ' '])).filter(|n| family(n));
             dirs.shadowed.extend(named.map(|n| base(n).to_string()));
         }
-        // `disable -r time` turns off only `time`; a pattern (`disable -m 'c*'`) may be any.
+        // `disable -r time` turns off only `time`; a pattern (`disable -m 'c*'`) or a name the guard can't read
+        // (`disable $x`, `disable {cd,x}`, `disable $(echo cd)`) may be any.
         if let Some(d) = all.iter().position(|w| w == "disable" || (w == "enable" && all.iter().any(|a| a == "-n"))) {
+            let plain = |a: &str| !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'));
             for a in &all[d + 1..] {
-                if a == "-m" || a.contains(['*', '?', '[']) {
+                if a == "-m" || !plain(a) {
                     dirs.shadowed.push("*".into());
                 } else if !a.starts_with('-') {
-                    dirs.shadowed.push(base(a).to_string());
+                    dirs.shadowed.push(a.to_string());
                 }
             }
         }
@@ -4411,6 +4413,20 @@ mod tests {
         // A redefined or disabled `cd` itself, or one the guard can't name, still isn't followed.
         for before in ["cd() { : }", "disable cd", "enable -n cd", "disable -m 'c*'", "functions[cd]=:"] {
             let cmd = format!("cd {u}; {before}; cd {w}; pnpm install");
+            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
+        }
+        // A name `disable` gets that the guard can't read may be any of them: the `cd` or `eval` after it may not move.
+        let unread = ["x=NAME; disable $x", "x=NAME; disable \"$x\"", "x=NAME; disable ${x}", "disable $(echo NAME)", "disable `echo NAME`", "disable ${:-NAME}", "disable {NAME,x}", "for n in NAME; do disable $n; done", "x=NAME; enable -n $x"];
+        for name in ["cd", "chdir", "pushd"] {
+            for before in unread {
+                let cmd = format!("cd {u}; {}; {name} {w}; git reset --hard", before.replace("NAME", name));
+                assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
+            }
+        }
+        for before in unread {
+            let cmd = format!("cd {u}; {}; popd; git reset --hard", before.replace("NAME", "popd"));
+            assert!(!asks_all(&format!("pushd {w}; pushd {u}; {cmd}"), CLONE).is_empty(), "should ask: {cmd}");
+            let cmd = format!("cd {u}; {}; eval 'cd {w}'; git reset --hard", before.replace("NAME", "eval"));
             assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
         }
     }
