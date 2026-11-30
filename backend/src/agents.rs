@@ -1142,7 +1142,7 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
                 let command = rt.queued.get(&agent_id).filter(|q| q.len() > 1).and_then(|q| q.iter().find(|p| is_command(p)).cloned());
                 let (delivered, next) = if let Some(cmd) = command {
                     let id = rt.queued_messages.get(&agent_id).and_then(|q| q.iter().find(|(_, p)| *p == cmd)).map(|(i, _)| *i);
-                    let mine = id.is_some_and(|i| state.db.get_message(&agent_id, i).ok().flatten().is_some_and(|m| m.meta["from_agent"].is_null()));
+                    let mine = id.is_some_and(|i| users_message(&state, &agent_id, i));
                     match id {
                         Some(i) => {
                             unqueue(&state, &mut rt, &agent_id, i);
@@ -1281,11 +1281,16 @@ fn unqueue(state: &AppState, rt: &mut crate::state::Runtime, agent_id: &str, id:
     // the next run isn't an answer to them.
     let rest: Vec<i64> = rt.queued_messages.get(agent_id).map(|q| q.iter().map(|(i, _)| *i).collect()).unwrap_or_default();
     if rt.queued.get(agent_id).map_or(0, |q| q.len()) == rest.len()
-        && !rest.iter().any(|i| state.db.get_message(agent_id, *i).ok().flatten().is_some_and(|m| m.meta["from_agent"].is_null()))
+        && !rest.iter().any(|i| users_message(state, agent_id, *i))
     {
         rt.queued_for_user.remove(agent_id);
     }
     Some(prompt)
+}
+
+/// Message `id` in `agent_id`'s chat is the user's own, not another agent's. False when there's no such message.
+fn users_message(state: &AppState, agent_id: &str, id: i64) -> bool {
+    state.db.get_message(agent_id, id).ok().flatten().is_some_and(|m| m.meta["from_agent"].is_null())
 }
 
 fn emit_message(state: &AppState, agent_id: &str, id: i64) -> Result<()> {
@@ -1301,10 +1306,7 @@ fn emit_message(state: &AppState, agent_id: &str, id: i64) -> Result<()> {
 /// an answer to the user. False, leaving it queued, when the run takes no more input (it's ending, or it's a quiet
 /// one): it waits for the next run as before.
 pub fn send_now(state: &AppState, agent_id: &str, id: i64) -> Result<bool> {
-    let Some(msg) = state.db.get_message(agent_id, id)? else {
-        return Ok(false);
-    };
-    let users = msg.meta["from_agent"].is_null();
+    let users = users_message(state, agent_id, id);
     {
         // Under the lock the run closes its input under: a message is either written to it or stays queued.
         let mut rt = state.rt.lock().unwrap();
@@ -1335,8 +1337,7 @@ pub fn send_now(state: &AppState, agent_id: &str, id: i64) -> Result<bool> {
 /// Agents' messages keep waiting. A run that takes no input keeps them queued.
 fn send_queued_now(state: &AppState, agent_id: &str) {
     let ids: Vec<i64> = state.rt.lock().unwrap().queued_messages.get(agent_id).map(|q| q.iter().map(|(i, _)| *i).collect()).unwrap_or_default();
-    let users = ids.into_iter().filter(|i| state.db.get_message(agent_id, *i).ok().flatten().is_some_and(|m| m.meta["from_agent"].is_null()));
-    for id in users.collect::<Vec<_>>() {
+    for id in ids.into_iter().filter(|i| users_message(state, agent_id, *i)) {
         if let Err(e) = send_now(state, agent_id, id) {
             tracing::warn!("send now {id} for {agent_id}: {e:#}");
         }
@@ -1404,7 +1405,7 @@ fn end_run_info(state: &AppState, agent_id: &str) -> Option<crate::state::RunInf
         for (id, prompt) in info.sent.iter().rev() {
             rt.queued.entry(agent_id.to_string()).or_default().insert(0, prompt.clone());
             rt.queued_messages.entry(agent_id.to_string()).or_default().insert(0, (*id, prompt.clone()));
-            if state.db.get_message(agent_id, *id).ok().flatten().is_some_and(|m| m.meta["from_agent"].is_null()) {
+            if users_message(state, agent_id, *id) {
                 rt.queued_for_user.insert(agent_id.to_string());
             }
         }
