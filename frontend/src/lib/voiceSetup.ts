@@ -126,3 +126,10 @@ export function restartWaits(u: UpdateStatus | null): string {
   const n = u?.running_agents ?? 0;
   return u?.phase === "restart" && n > 0 ? `Waits for ${n} agent${n === 1 ? "" : "s"} to finish their runs.` : "";
 }
+
+/** The line under "Installing voice" in the Restarting step: Loft is up and waiting for agents, or really down. */
+export function restartLine(down: boolean, waits: boolean): string {
+  return waits && !down
+    ? "Voice is built. Loft restarts once your agents finish their runs; the chat is away for about a minute then."
+    : "Loft is restarting. The chat is away for about a minute, then this goes on by itself.";
+}

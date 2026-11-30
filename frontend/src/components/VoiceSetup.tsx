@@ -3,13 +3,14 @@ import { AlertTriangle, Check, Mic, MicOff, RotateCw, X } from "lucide-react";
 import { api, type UpdateStatus, type VoiceEngine, type Whisper, type WhisperModelId } from "../lib/api";
 import { usePoll } from "../hooks/usePoll";
 import { useWhisper } from "../hooks/voice";
+import { RunTimer } from "./RunTimer";
 import { Dialog } from "./Dialog";
 import { ActionButton } from "./ActionButton";
 import { Bars, record, type Recorder } from "./Talk";
 import { cx, fmtBytes } from "../lib/format";
 import { errorText, useAction } from "../lib/useAction";
 import { micBlocked, openTalk, talkSession, type TalkSession } from "../lib/talk";
-import { announced, buildReason, failedText, failedTitle, installStep, isCommand, isSlow, logTail, MODEL_NAME, missingTools, modelSize, OPEN_VOICE_SETUP, restartWaits, stillMissing, timeLeft, VOICE_CHANGED } from "../lib/voiceSetup";
+import { announced, buildReason, failedText, failedTitle, installStep, isCommand, restartLine, isSlow, logTail, MODEL_NAME, missingTools, modelSize, OPEN_VOICE_SETUP, restartWaits, stillMissing, timeLeft, VOICE_CHANGED } from "../lib/voiceSetup";
 
 /** One dialog for the whole page, opened by `openVoiceSetup`: Talk's mic and Settings. */
 export function VoiceSetup() {
@@ -87,6 +88,9 @@ function Install({ close, done }: { close: () => void; done: () => void }) {
       () => setDown(true),
     );
   const step = engine ? installStep(engine, update, down) : null;
+  // The status has no start time: the timer counts from when this dialog saw the step begin.
+  const [since, setSince] = useState<{ step: string | null; at: string }>({ step: null, at: "" });
+  if (since.step !== step) setSince({ step, at: new Date().toISOString() });
   usePoll(look, step === "building" || step === "restarting" ? 2000 : 30_000);
   // Loft came back with the engine: on to the models.
   useEffect(() => { if (engine?.built) done(); }, [engine?.built]);
@@ -110,14 +114,14 @@ function Install({ close, done }: { close: () => void; done: () => void }) {
           <h2 className="text-[18px] font-medium tracking-tight">{working ? "Installing voice" : "Talk to your agents"}</h2>
           <p className="text-[13.5px] text-fg-2">
             {step === "building" ? "Loft keeps working while it builds."
-              : step === "restarting" ? "Loft is restarting. The chat is away for about a minute, then this goes on by itself."
+              : step === "restarting" ? restartLine(down, !!waits)
               : "Speak instead of typing. Your speech turns into text on this machine, and nothing you say leaves it."}
           </p>
         </div>
       )}
       {(step === "tools" || step === "ready") && (
         <div className="space-y-2.5 rounded-xl border border-line bg-white/[0.03] p-3">
-          {step === "tools" && <p className="text-[13px] text-fg-2">Loft builds voice in, which needs <b className="font-medium text-fg">CMake and LLVM</b> on this machine ({engine.size}).</p>}
+          {step === "tools" && <p className="text-[13px] text-fg-2">Loft builds voice in, which needs <b className="font-medium text-fg">CMake and LLVM</b> on the machine Loft runs on ({engine.size}).</p>}
           <ul aria-label="Build tools" className="flex flex-wrap gap-x-4 gap-y-1.5 text-[13px]">
             {([["CMake", engine.cmake], ["C++ compiler", engine.compiler], ["LLVM", engine.libclang]] as const).map(([name, ok]) => (
               <li key={name} className="inline-flex items-center gap-1.5">
@@ -127,8 +131,8 @@ function Install({ close, done }: { close: () => void; done: () => void }) {
             ))}
           </ul>
           {step === "tools" && (isCommand(engine.command) ? <CommandBox command={engine.command} /> : <p className="text-[13px] text-fg-2">Install CMake and LLVM (libclang) with your package manager, then check again. See docs/voice.md.</p>)}
-          {step === "tools" && isCommand(engine.command) && <p className="text-[12px] text-fg-3">Run it in a terminal on this machine. Loft never runs sudo itself.</p>}
-          {step === "ready" && <p className="text-[13px] text-fg-2">Loft rebuilds itself with voice and restarts. That takes a few minutes ({engine.size}); the chat is away for about a minute at the end.</p>}
+          {step === "tools" && isCommand(engine.command) && <p className="text-[12px] text-fg-3">Run it in a terminal on the machine Loft runs on. Loft never runs sudo itself.</p>}
+          {step === "ready" && <p className="text-[13px] text-fg-2">Loft rebuilds itself with voice and restarts. That takes a few minutes; the chat is away for about a minute at the end.</p>}
           {checked && step === "tools" && <p role="status" className="text-[12.5px] text-warn">{checked}</p>}
         </div>
       )}
@@ -136,18 +140,21 @@ function Install({ close, done }: { close: () => void; done: () => void }) {
         <ol role="status" aria-label="Install progress" className="space-y-2.5 text-[13.5px]">
           <li className={cx("flex items-center gap-2.5", step === "building" ? "font-medium text-fg" : "text-fg-2")}>
             {step === "restarting" ? <Check className="size-4 text-good" /> : <span className="size-3.5 animate-spin rounded-full border-2 border-white/15 border-t-accent" />}
-            {step === "restarting" ? "Built voice into Loft" : "Building voice into Loft"}
+            <span className="flex-1">{step === "restarting" ? "Built voice into Loft" : "Building voice into Loft"}</span>
+            {step === "building" && <RunTimer startedAt={since.at} className="font-mono text-[12px] text-fg-3" />}
           </li>
           <li className={cx("flex items-center gap-2.5", step === "restarting" ? "font-medium text-fg" : "text-fg-3")}>
             {step === "restarting" ? <span className="size-3.5 animate-spin rounded-full border-2 border-white/15 border-t-accent" /> : <span className="size-3.5 rounded-full border-2 border-white/15" />}
-            <span>Restarting Loft{waits && <small className="block text-[12px] font-normal text-fg-3">{waits}</small>}</span>
+            <span className="flex-1">Restarting Loft{waits && <small className="block text-[12px] font-normal text-fg-3">{waits}</small>}</span>
+            {step === "restarting" && <RunTimer startedAt={since.at} className="font-mono text-[12px] text-fg-3" />}
           </li>
           <li className="flex items-center gap-2.5 text-fg-3"><span className="size-3.5 rounded-full border-2 border-white/15" />Choosing a voice model</li>
         </ol>
       )}
       {step === "failed" && <pre aria-label="End of the build log" className="overflow-x-auto whitespace-pre-wrap rounded-lg border border-line bg-black/40 p-2.5 font-mono text-[11.5px] leading-relaxed text-fg-3">{logTail(update?.error ?? null)}</pre>}
+      {step === "failed" && <div className="text-center"><CopyButton text={update?.error ?? ""} label="Copy build log" /></div>}
       {step === "failed" && <p className="text-center text-[12.5px] text-fg-3">Try again checks the tools first and shows the command if one is missing.</p>}
-      {working && step === "building" && <p className="text-center text-[12.5px] text-fg-3">You can close this. It goes on, and opening voice again comes back here.</p>}
+      {working && step === "building" && <p className="text-center text-[12.5px] text-fg-3">You can close this. Settings shows how it's going.</p>}
       {act.error && <p role="alert" className="text-[12.5px] text-bad">{act.error}</p>}
       <div className="mt-auto flex items-center gap-2">
         {working ? (
@@ -171,15 +178,19 @@ function Install({ close, done }: { close: () => void; done: () => void }) {
   );
 }
 
-function CommandBox({ command }: { command: string }) {
+function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
   const [copied, setCopied] = useState(false);
   const copy = () => {
-    navigator.clipboard?.writeText(command).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); }, () => {});
+    navigator.clipboard?.writeText(text).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); }, () => {});
   };
+  return <button className="btn px-2.5 py-0.5 text-[12px]" onClick={copy} aria-label={label}>{copied ? "Copied" : label}</button>;
+}
+
+function CommandBox({ command }: { command: string }) {
   return (
     <div className="flex items-start gap-2 rounded-lg border border-line-strong bg-black/40 py-2 pl-3 pr-2">
-      <code className="min-w-0 flex-1 whitespace-pre-wrap break-all pt-0.5 font-mono text-[12px] leading-relaxed"><span className="select-none text-fg-4">$ </span>{command}</code>
-      <button className="btn px-2.5 py-0.5 text-[12px]" onClick={copy} aria-label="Copy command">{copied ? "Copied" : "Copy"}</button>
+      <code className="min-w-0 flex-1 whitespace-pre-wrap break-words pt-0.5 font-mono text-[12px] leading-relaxed"><span className="select-none text-fg-4">$ </span>{command}</code>
+      <CopyButton text={command} />
     </div>
   );
 }

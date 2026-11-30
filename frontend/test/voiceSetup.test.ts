@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { sectionTitle, onVoiceChanged, VOICE_CHANGED, announced, isDownloading, isSlow, sentence, failedText, failedTitle, unavailableText, modelSize, needsSetup, timeLeft, installStep, missingTools, stillMissing, isCommand, buildReason, logTail, restartWaits } from "../src/lib/voiceSetup.ts";
+import { sectionTitle, onVoiceChanged, VOICE_CHANGED, announced, isDownloading, isSlow, sentence, failedText, failedTitle, unavailableText, modelSize, needsSetup, timeLeft, installStep, missingTools, stillMissing, isCommand, buildReason, logTail, restartWaits, restartLine } from "../src/lib/voiceSetup.ts";
 import type { UpdateStatus, VoiceEngine, VoiceStatus, Whisper } from "../src/lib/api.ts";
 
 const base = { speech: { ready: false, text: "" }, cleanup: { on_device: false, text: "" } };
@@ -119,4 +119,10 @@ test("the restart says it waits for running agents", () => {
   assert.equal(restartWaits(update({ phase: "restart", running_agents: 2 })), "Waits for 2 agents to finish their runs.");
   assert.equal(restartWaits(update({ phase: "restart", running_agents: 1 })), "Waits for 1 agent to finish their runs.");
   assert.equal(restartWaits(update({ phase: "restart" })), "");
+});
+
+test("the restart line says Loft is still up while it waits for agents", () => {
+  assert.match(restartLine(false, true), /^Voice is built\. Loft restarts once your agents finish/);
+  assert.match(restartLine(false, false), /^Loft is restarting/);
+  assert.match(restartLine(true, true), /^Loft is restarting/, "Loft is down: it really is restarting");
 });
