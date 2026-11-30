@@ -88,6 +88,14 @@ struct GitDirs {
     configs: Vec<(PathBuf, Option<String>)>,
 }
 
+impl GitDirs {
+    /// The remotes' (name, url) of the clone's own `config`: git reads `config.worktree` only with an extension Check
+    /// refuses, so a remote named there is, to git, a path.
+    fn remote_urls(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        self.configs.iter().filter(|(f, _)| *f == self.common.join("config")).filter_map(|(_, t)| t.as_deref()).flat_map(remote_urls)
+    }
+}
+
 pub async fn run(storage: &Path, agent: &str, rel: &str, projects: &[String]) -> GitCheck {
     let (ws, repo) = match place(storage, agent, rel) {
         Ok(p) => p,
@@ -160,6 +168,11 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path) -> GitCheck {
     let packed = packed.unwrap_or_default();
     let Some(branches) = branches(&dirs.common, &packed) else { return unknown("too many branches") };
     let Some(status) = git(repo, &dirs, &["status", "--porcelain", "--ignore-submodules=all"]).await else { return unknown("git failed") };
+    // A repo inside the clone, added to the index (a gitlink, with or without `.gitmodules`), is hidden from status.
+    let Some(staged) = git(repo, &dirs, &["ls-files", "-s", "-z"]).await else { return unknown("git failed") };
+    if staged.split('\0').any(|e| e.starts_with("160000 ")) {
+        return unknown("has submodules: their work isn't checked");
+    }
     let mut refs: Vec<(String, String)> = branches.into_iter().map(|b| (format!("refs/heads/{b}"), b)).collect();
     // A detached HEAD's commits are on no branch.
     let Ok(Some(head)) = read_small(&dirs.dir.join("HEAD")) else { return unknown("can't read its HEAD") };
@@ -201,7 +214,9 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path) -> GitCheck {
     let mut not = vec!["--not".to_string()];
     not.extend(known);
     // GitHub repos of the remotes that stay, to ask whether a branch's PR was merged (and its branch deleted).
-    let slugs: Vec<String> = dirs.configs.iter().filter_map(|(_, t)| t.as_deref()).flat_map(remote_urls).filter(|(n, _)| remotes.iter().any(|r| r.0 == *n && r.1 == Remote::Elsewhere)).filter_map(|(_, u)| github_slug(&u)).collect();
+    let mut slugs: Vec<String> = dirs.remote_urls().filter(|(n, _)| remotes.iter().any(|r| r.0 == *n && r.1 == Remote::Elsewhere)).filter_map(|(_, u)| github_slug(&u)).collect();
+    slugs.sort();
+    slugs.dedup();
     // Asked once, and only when a branch has commits the remotes don't hold.
     let mut heads: Option<Option<Vec<(String, String)>>> = None;
     let mut lines = vec![];
@@ -384,6 +399,10 @@ fn github_slug(url: &str) -> Option<String> {
     };
     // `host/path` after a scheme, `host:path` in the scp-like form.
     let (auth, path) = rest.split_once(if scheme { '/' } else { ':' })?;
+    // Git reads `./a@github.com:o/r` as a path.
+    if !scheme && auth.contains('/') {
+        return None;
+    }
     let host = auth.rsplit_once('@').map_or(auth, |x| x.1);
     let host = if scheme { host.split(':').next()? } else { host };
     if !host.eq_ignore_ascii_case("github.com") {
@@ -395,7 +414,9 @@ fn github_slug(url: &str) -> Option<String> {
 fn slug_of(path: &str) -> Option<String> {
     let mut parts = path.trim_end_matches('/').split('/');
     let (owner, repo) = (parts.next()?, parts.next()?.trim_end_matches(".git"));
-    (!owner.is_empty() && !repo.is_empty() && parts.next().is_none()).then(|| format!("{owner}/{repo}"))
+    // Names GitHub allows; `gh -R` would read anything else (`git@127.0.0.1:o/r`) as another host.
+    let name = |n: &str| !n.is_empty() && !n.starts_with('-') && n.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    (name(owner) && name(repo) && parts.next().is_none()).then(|| format!("{owner}/{repo}"))
 }
 
 #[cfg(test)]
@@ -414,6 +435,8 @@ async fn merged_heads(slugs: &[String]) -> Option<Vec<(String, String)>> {
         let mut cmd = tokio::process::Command::new(program);
         cmd.args(["pr", "list", "-R", slug, "--state", "merged", "--limit", "300", "--json", "headRefName,headRefOid"])
             .env("GH_PROMPT_DISABLED", "1")
+            .env_remove("GH_HOST")
+            .env_remove("GH_REPO")
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
@@ -440,7 +463,7 @@ enum Remote {
 /// glob would read as a pattern.
 fn remotes(repo: &Path, dirs: &GitDirs, goes: &Path) -> Option<Vec<(String, Remote)>> {
     let mut out: Vec<(String, Remote)> = vec![];
-    for (name, url) in dirs.configs.iter().filter_map(|(_, t)| t.as_deref()).flat_map(remote_urls) {
+    for (name, url) in dirs.remote_urls() {
         if name.is_empty() || name.starts_with('-') || name.contains(|c: char| c.is_control() || c.is_whitespace() || "*?[\\".contains(c)) || name.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
             return None;
         }
@@ -1032,6 +1055,34 @@ node_modules
         assert_eq!(run(&storage, "a", "loft", &[]).await.lines, ["2 commits not pushed (feat)"]);
     }
 
+    #[tokio::test]
+    async fn an_embedded_repo_and_a_remote_named_only_in_a_worktree_config_keep_the_folder() {
+        let (storage, loft) = setup();
+        // A repo added to the clone without `.gitmodules`: its commits are in no remote.
+        sh(&loft, &["init", "-q", "-b", "main", "inner"]);
+        let inner = loft.join("inner");
+        sh(&inner, &["config", "user.name", "T"]);
+        sh(&inner, &["config", "user.email", "t@example.com"]);
+        commit(&inner, "i.txt");
+        sh(&loft, &["add", "inner"]);
+        sh(&loft, &["commit", "-q", "-m", "inner"]);
+        sh(&loft, &["push", "-q", "origin", "main"]);
+        commit(&inner, "j.txt");
+        assert_eq!(run(&storage, "a", "loft", &[]).await, unknown("has submodules: their work isn't checked"));
+        sh(&loft, &["rm", "-q", "-f", "--cached", "inner"]);
+        fs::remove_dir_all(&inner).unwrap();
+        sh(&loft, &["commit", "-q", "-m", "drop"]);
+        sh(&loft, &["push", "-q", "origin", "main"]);
+        assert_eq!(run(&storage, "a", "loft", &[]).await.state, "safe");
+        // A "remote" only `config.worktree` names, which git reads as a path inside the clone.
+        commit(&loft, "k.txt");
+        sh(&loft, &["init", "-q", "--bare", "-b", "main", ".git/zz"]);
+        sh(&loft, &["push", "-q", ".git/zz", "main"]);
+        sh(&loft, &["config", "--unset", "remote.origin.url"]);
+        fs::write(loft.join(".git/config.worktree"), "[remote \".git/zz\"]\n\turl = https://example.invalid/x.git\n").unwrap();
+        assert_eq!(run(&storage, "a", "loft", &[]).await.lines, ["4 commits not pushed (main)"]);
+    }
+
     #[test]
     fn github_slugs() {
         assert_eq!(github_slug("https://github.com/octo/loft.git").as_deref(), Some("octo/loft"));
@@ -1039,7 +1090,7 @@ node_modules
         assert_eq!(github_slug("git@gitlab.com:octo/loft"), None);
         assert_eq!(github_slug("ssh://git@github.com/octo/loft.git").as_deref(), Some("octo/loft"));
         // The host, not any part of the url.
-        for evil in ["https://evil.example/github.com/x/y", "https://github.com.evil.example/x/y", "https://evil.example/a@github.com/x/y", "evil.example:github.com/x/y", "ftp://github.com/x/y"] {
+        for evil in ["https://evil.example/github.com/x/y", "https://github.com.evil.example/x/y", "https://evil.example/a@github.com/x/y", "evil.example:github.com/x/y", "ftp://github.com/x/y", "https://github.com/git@127.0.0.1:o/r", "git@github.com:git@127.0.0.1:o/r", "./a@github.com:o/r", "https://github.com/-x/y"] {
             assert_eq!(github_slug(evil), None, "{evil}");
         }
     }
