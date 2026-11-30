@@ -1070,6 +1070,19 @@ public final class LoftStore {
         }
         return true
     }
+    /// Send now on a queued message (#743): out of the queue and marked sent now when the run took it; when it
+    /// didn't (`false`), it stays queued for the next run.
+    public func sendQueuedNow(agentId: String, messageId: Int64) async throws -> Bool {
+        guard try await requireWrite().sendQueuedNow(agentId: agentId, messageId: messageId) else { return false }
+        if let i = agents.firstIndex(where: { $0.id == agentId }) { agents[i].queuedMessages?.removeAll { $0 == messageId } }
+        if var m = messages[agentId]?.first(where: { $0.id == messageId }) {
+            var o: [String: JSONValue] = if case .object(let o)? = m.meta { o } else { [:] }
+            o["sent_now"] = true
+            m.meta = .object(o)
+            insert(m)
+        }
+        return true
+    }
     public func workspaceSize(_ agentId: String) async throws -> Int64 { try await requireWrite().workspaceSize(agentId: agentId) }
     /// Deletes the agent and, with `purgeFiles`, its workspace; it leaves the list without waiting for the event.
     public func deleteAgent(_ agentId: String, purgeFiles: Bool) async throws {

@@ -942,14 +942,20 @@ private struct MessageBubble: View {
 
     /// Takes the message back out of the agent's queue; a run that already took it says so under the message.
     private func cancelQueued() {
+        queueAction { try await store.cancelQueued(agentId: agent.id, messageId: message.id) ? nil : QueueMark.tooLateText }
+    }
+
+    /// Send now (#743): delivers the message into the run in progress; a run that takes no more input says so.
+    private func sendQueuedNow() {
+        queueAction { try await store.sendQueuedNow(agentId: agent.id, messageId: message.id) ? nil : QueueMark.noInputText }
+    }
+
+    /// Runs a Cancel or Send now, showing what it says went wrong under the message.
+    private func queueAction(_ act: @escaping () async throws -> String?) {
         cancelling = true
         cancelError = nil
         Task {
-            do {
-                if try await !store.cancelQueued(agentId: agent.id, messageId: message.id) { cancelError = QueueMark.tooLateText }
-            } catch {
-                cancelError = APIError.from(error).title
-            }
+            do { cancelError = try await act() } catch { cancelError = APIError.from(error).title }
             cancelling = false
         }
     }
@@ -964,7 +970,8 @@ private struct MessageBubble: View {
         if !isUser && message.role == "assistant" { SpeakButton(message: message) }
     }
 
-    /// The footer's queue status (#668): the queued mark with Cancel, or the cancelled mark with Copy to box.
+    /// The footer's queue status (#668, #743): the queued mark with Cancel and Send now, the sent now mark, or the
+    /// cancelled mark with Copy to box.
     @ViewBuilder private var queueStatus: some View {
         switch mark {
         case .queued?:
@@ -980,6 +987,18 @@ private struct MessageBubble: View {
             .frame(minHeight: 44)
             .accessibilityLabel(message.fromAgentName.map { "Cancel this queued message from \($0)" } ?? "Cancel this queued message")
             .accessibilityIdentifier("cancelQueued")
+            Button(action: sendQueuedNow) {
+                Label("Send now", systemImage: "paperplane").labelStyle(.titleAndIcon)
+            }
+            .buttonStyle(.borderless)
+            .disabled(cancelling)
+            .frame(minHeight: 44)
+            .accessibilityLabel(message.fromAgentName.map { "Send this message from \($0) now" } ?? "Send this message now")
+            .accessibilityHint("Delivers it into the run in progress instead of when it ends")
+            .accessibilityIdentifier("sendQueuedNow")
+        case .sentNow?:
+            Label(QueueMark.sentNowText, systemImage: "paperplane").foregroundStyle(.tint)
+                .fixedSize(horizontal: false, vertical: true)
         case .cancelled?:
             Text(QueueMark.cancelledText).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1134,10 +1153,11 @@ private struct MessageBubble: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel("\(isUser ? "You" : message.fromAgentName ?? agent.name)\(message.isFYI ? ", FYI" : ""): \(message.displayContent)")
-            .accessibilityValue(mark == .queued ? QueueMark.queuedText : mark == .cancelled ? QueueMark.cancelledText : "")
+            .accessibilityValue(mark == .queued ? QueueMark.queuedText : mark == .cancelled ? QueueMark.cancelledText : mark == .sentNow ? QueueMark.sentNowText : "")
             .accessibilityActions {
-                // Only in its own state: Cancel while queued, Copy to box once cancelled.
+                // Only in its own state: Cancel and Send now while queued, Copy to box once cancelled.
                 if mark == .queued { Button("Cancel this queued message", action: cancelQueued) }
+                if mark == .queued { Button("Send this message now", action: sendQueuedNow) }
                 if mark == .cancelled { Button("Copy to box") { copyToBox(message) } }
             }
             .accessibilityAction(named: "Read aloud") { if !isUser { speaker.speak(message) } }
