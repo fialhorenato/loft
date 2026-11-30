@@ -8521,14 +8521,14 @@ pub(crate) mod tests {
         };
         let s = |v: &str| v.to_string();
 
-        // Loft's defaults: each agent its own, and sccache on.
+        // Loft's defaults: each agent its own, and sccache off.
         let Json(v) = read().await.unwrap();
         for key in ["team_model", "team_effort", "team_subagent_model"] {
             let t = one(&v, key);
             assert_eq!((&t["kind"], &t["value"], &t["default"]), (&json!("choice"), &json!(""), &json!("")), "{t}");
             assert_eq!(t["choices"][0]["label"], "Each agent's own");
         }
-        assert_eq!((&one(&v, "sccache")["value"], &one(&v, "sccache")["default"]), (&json!("on"), &json!("on")));
+        assert_eq!((&one(&v, "sccache")["value"], &one(&v, "sccache")["default"]), (&json!("off"), &json!("off")));
         let Json(a) = create(json!({ "name": "Plain", "project": "pteam" })).await.unwrap();
         assert_eq!(fields(a["id"].as_str().unwrap()), (s("sonnet"), s(""), s("")), "no team default: Loft's own");
         // Nothing to apply yet.
@@ -8590,10 +8590,10 @@ pub(crate) mod tests {
         let lead = busy(&st, "Lead", "pteam-lead", "lead");
         let out = settings_tool(&st, &lead, "set_project_setting", json!({ "key": "team_model", "value": "fable" })).await.unwrap();
         assert!(out.contains("- Team model (`team_model`): `fable`. Loft's default: empty. Choices: empty (New agents start on their template's model), `sonnet`"), "{out}");
-        let out = settings_tool(&st, &lead, "set_project_setting", json!({ "key": "sccache", "value": "off" })).await.unwrap();
-        assert!(out.contains("- Rust build cache (`sccache`): `off`. Loft's default: `on`. Choices: `on` (Agents share compiled Rust dependencies through sccache), `off` (Agents build Rust without sccache). Changed by Lead at "), "{out}");
-        assert_eq!(settings_tool(&st, &lead, "set_project_setting", json!({ "key": "sccache", "value": "maybe" })).await.unwrap_err(), "Rust build cache takes `on` or `off`.");
-        assert!(!crate::project_settings::sccache_on(&st, "pteam-lead") && crate::project_settings::sccache_on(&st, "other") && crate::project_settings::sccache_on(&st, ""));
+        let out = settings_tool(&st, &lead, "set_project_setting", json!({ "key": "sccache", "value": "on" })).await.unwrap();
+        assert!(out.contains("- Rust build cache (`sccache`): `on`. Loft's default: `off`. Choices: `off` (Agents build Rust without sccache), `on` (Agents share compiled Rust dependencies through one sccache cache). Changed by Lead at "), "{out}");
+        assert_eq!(settings_tool(&st, &lead, "set_project_setting", json!({ "key": "sccache", "value": "maybe" })).await.unwrap_err(), "Rust build cache takes `off` or `on`.");
+        assert!(crate::project_settings::sccache_on(&st, "pteam-lead") && !crate::project_settings::sccache_on(&st, "other") && !crate::project_settings::sccache_on(&st, ""));
         assert_eq!(crate::project_settings::team_defaults(&st, "pteam-lead"), vec![("model", "fable".to_string())]);
     }
 
