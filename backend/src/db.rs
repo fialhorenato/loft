@@ -1924,13 +1924,6 @@ impl Db {
         Ok(())
     }
 
-    /// Forgets `project`'s saved `key`: back to Loft's default.
-    pub fn delete_project_setting(&self, project: &str, key: &str) -> Result<()> {
-        let c = self.0.lock().unwrap();
-        c.execute("DELETE FROM project_settings WHERE project = ?1 AND key = ?2", params![project.trim(), key])?;
-        Ok(())
-    }
-
     // ---- Actions minutes per owner ----------------------------------
 
     /// What was read of `repo`'s Actions minutes in `month`, as JSON.

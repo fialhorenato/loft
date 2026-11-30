@@ -561,21 +561,11 @@ pub async fn get(State(state): State<AppState>, Query(q): Query<ProjectQuery>) -
     Ok(Json(view(&state, &project)))
 }
 
-/// Whether another project that still exists has sccache on. A project whose folder is gone no longer counts, and
-/// its saved `on` is dropped.
+/// Whether another project that still exists has sccache on. A project whose folder is missing doesn't count, but
+/// its saved `on` stays: the folder may only be unmounted for now.
 fn sccache_shared(state: &AppState, project: &str) -> Result<bool, String> {
-    let mut shared = false;
-    for p in state.db.projects_with_setting(SCCACHE, &json!("on")).map_err(|e| e.to_string())? {
-        if p.trim() == project.trim() {
-            continue;
-        }
-        if crate::repos::project_problem(state, &p).is_some() {
-            state.db.delete_project_setting(&p, SCCACHE).map_err(|e| e.to_string())?;
-        } else {
-            shared = true;
-        }
-    }
-    Ok(shared)
+    let others = state.db.projects_with_setting(SCCACHE, &json!("on")).map_err(|e| e.to_string())?;
+    Ok(others.iter().any(|p| p.trim() != project.trim() && crate::repos::project_problem(state, p).is_none()))
 }
 
 #[derive(Deserialize)]
@@ -799,9 +789,8 @@ mod tests {
         std::fs::create_dir_all(root.join("here")).unwrap();
         // "here" exists, so it's shared; "gone" has no folder.
         assert!(sccache_shared(&st, "me").unwrap());
-        assert_eq!(st.db.projects_with_setting(SCCACHE, &json!("on")).unwrap().len(), 2, "the removed project's row is gone");
         std::fs::remove_dir_all(root.join("here")).unwrap();
         assert!(!sccache_shared(&st, "me").unwrap(), "only a removed project had it on");
-        assert_eq!(st.db.projects_with_setting(SCCACHE, &json!("on")).unwrap(), vec!["me".to_string()]);
+        assert_eq!(st.db.projects_with_setting(SCCACHE, &json!("on")).unwrap().len(), 3, "a missing folder keeps its row: it may be unmounted");
     }
 }
