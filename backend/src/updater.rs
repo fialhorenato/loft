@@ -362,7 +362,13 @@ pub async fn updater(state: AppState, root: PathBuf) {
             tokio::time::sleep(IDLE_POLL).await;
             continue;
         }
-        if let Some(up) = checked(&state, &head, check(&root, &head).await, failed.as_ref()) {
+        let result = check(&root, &head).await;
+        // A failed voice build's error stays until a check actually starts an update (which replaces it).
+        if voice_owns(&state) && !would_update(&result, failed.as_ref()) {
+            tokio::time::sleep(CHECK_EVERY).await;
+            continue;
+        }
+        if let Some(up) = checked(&state, &head, result, failed.as_ref()) {
             if !wait_for_idle(&state).await {
                 continue;
             }
@@ -388,6 +394,11 @@ pub async fn updater(state: AppState, root: PathBuf) {
         }
         tokio::time::sleep(CHECK_EVERY).await;
     }
+}
+
+/// Whether this check's result starts an update: a commit ahead that hasn't failed to build already.
+fn would_update(result: &Result<Option<String>, String>, failed: Option<&(String, String)>) -> bool {
+    matches!(result, Ok(Some(up)) if failed.is_none_or(|(f, _)| f != up))
 }
 
 /// Sets the status for one check's result, and returns the commit to install. A commit whose build failed isn't
@@ -487,6 +498,16 @@ mod tests {
         super::release(&st, before);
         assert_eq!(st.update.lock().unwrap().phase, super::Phase::UpToDate);
         assert!(super::claim(&st, false).is_some(), "free again");
+    }
+
+    #[test]
+    fn only_a_commit_to_build_replaces_a_failed_voice_builds_error() {
+        let failed = ("bbb".to_string(), "boom".to_string());
+        assert!(super::would_update(&Ok(Some("aaa".into())), Some(&failed)));
+        assert!(super::would_update(&Ok(Some("bbb".into())), None));
+        assert!(!super::would_update(&Ok(Some("bbb".into())), Some(&failed)), "that commit failed already");
+        assert!(!super::would_update(&Ok(None), None), "up to date");
+        assert!(!super::would_update(&Err("no upstream".into()), None), "blocked");
     }
 
     #[tokio::test(flavor = "multi_thread")]
