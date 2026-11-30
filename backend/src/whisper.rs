@@ -707,27 +707,23 @@ pub async fn engine_set(State(state): State<AppState>, Json(p): Json<EngineSet>)
         return Err(unsupported().unwrap());
     }
     // Claimed in one step, so a second request can't pass the same check while the tools are looked at.
-    let Some(before) = crate::updater::claim(&state, true) else {
+    let Some(claim) = crate::updater::claim_voice(&state) else {
         return Err(ApiError(StatusCode::CONFLICT, "Loft is already rebuilding.".into()));
     };
     if p.on {
         let (cmake, libclang) = tools(&state.cfg.root).await;
         if !(cmake && libclang) {
-            crate::updater::release(&state, before);
             return Err(ApiError(StatusCode::CONFLICT, "Voice needs CMake and LLVM first: install them, then try again.".into()));
         }
     }
     let was = state.settings.get().voice;
     let mut s = state.settings.get();
     s.voice = p.on;
-    if let Err(e) = state.settings.save(s) {
-        crate::updater::release(&state, before);
-        return Err(bad(e.to_string()));
-    }
+    state.settings.save(s).map_err(|e| bad(e.to_string()))?;
     // The running build has the engine already (or lacks it already, for off): the setting is all there is to change.
-    if p.on == !ENGINE_OFF {
-        crate::updater::release(&state, before);
-    } else {
+    // (The claim is given back, as the status was, when this returns or the client goes away before.)
+    if p.on != !ENGINE_OFF {
+        claim.keep();
         crate::updater::rebuild(state.clone(), state.cfg.root.clone(), move |st: &AppState| {
             let mut s = st.settings.get();
             s.voice = was;

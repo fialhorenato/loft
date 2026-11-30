@@ -130,6 +130,37 @@ pub fn release(state: &AppState, before: UpdateStatus) {
     set(state, |s| *s = before);
 }
 
+/// A claimed build that is given back when this is dropped, also when a request is dropped half-way (the client
+/// went away), unless `keep`: the build goes on.
+pub struct Claimed {
+    state: AppState,
+    before: Option<UpdateStatus>,
+}
+
+impl Claimed {
+    pub fn keep(mut self) {
+        self.before = None;
+    }
+}
+
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        if let Some(before) = self.before.take() {
+            release(&self.state, before);
+        }
+    }
+}
+
+/// `claim` for a voice rebuild, given back unless kept.
+pub fn claim_voice(state: &AppState) -> Option<Claimed> {
+    claim(state, true).map(|before| Claimed { state: state.clone(), before: Some(before) })
+}
+
+/// A voice rebuild is building or waits to restart: nothing else touches the status or the build.
+fn voice_busy(state: &AppState) -> bool {
+    voice_owns(state) && state.update.lock().unwrap().phase != Phase::Error
+}
+
 /// A voice rebuild owns the status. While it builds or waits to restart, the loop does nothing; a failed one's
 /// error also survives the loop's resets.
 fn voice_owns(state: &AppState) -> bool {
@@ -482,7 +513,7 @@ pub async fn updater(state: AppState, root: PathBuf) {
     loop {
         // A voice rebuild builds, waits for agents and restarts on its own: not the loop's to touch.
         let owned = voice_owns(&state);
-        if owned && state.update.lock().unwrap().phase != Phase::Error {
+        if voice_busy(&state) {
             tokio::time::sleep(IDLE_POLL).await;
             continue;
         }
@@ -554,6 +585,10 @@ fn would_update(result: &Result<Option<String>, String>, failed: Option<&(String
 /// Sets the status for one check's result, and returns the commit to install. A commit whose build failed isn't
 /// installed again: its error shows again, also after the checkout was blocked meanwhile.
 fn checked(state: &AppState, head: &str, result: Result<Option<String>, String>, failed: Option<&(String, String)>) -> Option<String> {
+    // A voice rebuild claimed the build while the check ran (a fetch takes a while): its status stays.
+    if voice_busy(state) {
+        return None;
+    }
     match result {
         Err(why) => blocked(state, head, why),
         Ok(None) => set(state, |s| *s = UpdateStatus { phase: Phase::UpToDate, current: short(head), ..Default::default() }),
@@ -682,6 +717,26 @@ mod tests {
         assert!(super::claim(&st, false).is_some());
         let s = st.update.lock().unwrap().clone();
         assert_eq!((s.error, s.why), (None, None));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_request_gives_its_claim_back_unless_the_build_goes_on() {
+        let st = crate::tasks::tests::state();
+        st.update.lock().unwrap().phase = super::Phase::UpToDate;
+        drop(super::claim_voice(&st).unwrap());
+        assert_eq!(st.update.lock().unwrap().phase, super::Phase::UpToDate, "dropped: released");
+        super::claim_voice(&st).unwrap().keep();
+        assert_eq!(st.update.lock().unwrap().phase, super::Phase::Updating, "kept: the build goes on");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_check_that_ran_while_a_voice_build_was_claimed_leaves_its_status() {
+        let st = crate::tasks::tests::state();
+        let _claim = super::claim(&st, true).unwrap();
+        // A commit is ahead, and the check finishes after the claim.
+        assert_eq!(super::checked(&st, "abc1234", Ok(Some("def5678".into())), None), None);
+        let s = st.update.lock().unwrap().clone();
+        assert_eq!((s.phase, s.why.as_deref()), (super::Phase::Updating, Some(super::VOICE_WHY)));
     }
 
     #[test]
