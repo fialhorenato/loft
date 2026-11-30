@@ -809,8 +809,10 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
         if matches!(name, "cd" | "chdir" | "pushd" | "popd") {
             dirs.moved = true;
         }
-        // Another program's `cd` doesn't move the shell, for the commands after it too.
-        let foreign = matches!(name, "cd" | "chdir" | "pushd" | "popd") && (dirs.shadowed || !shell_builtin(&all[..all.len() - words.len()], &cmds[i].quoted, &words[0]));
+        // Another program's `cd` doesn't move the shell, for the commands after it too. Nor does another program's `eval`
+        // (`env eval`, `/x/eval`, zsh's `command eval`), which runs nothing in the shell: its text is still read, but a `cd`
+        // in it only may have moved the shell.
+        let foreign = matches!(name, "cd" | "chdir" | "pushd" | "popd" | "eval") && (dirs.shadowed || !shell_builtin(&all[..all.len() - words.len()], &cmds[i].quoted, &words[0]));
         dirs.goes_on |= foreign;
         let maybe = cmds[i].maybe || cmds[i].piped || foreign;
         let before: Vec<PathBuf> = dirs.alts.iter().cloned().chain(dirs.cwd.clone()).collect();
@@ -4370,6 +4372,26 @@ mod tests {
             format!("(cd {u}; false && cd {w}); pnpm install"),
         ] {
             assert_eq!(asks(&cmd, CLONE), None, "should run: {cmd}");
+        }
+    }
+
+    #[test]
+    fn an_eval_another_program_runs_doesnt_move_the_shell() {
+        let (u, w) = (USER, CLONE);
+        // Nothing runs `cd` in the shell (`env: eval: No such file or directory`), so the reset runs in the user's checkout.
+        for eval in ["env eval", "nohup eval", "/x/eval", "./eval", "TIME eval", "time env eval", "\"time\" eval", "command eval", "FOO=1 env eval"] {
+            let cmd = format!("cd {u}; {eval} 'cd {w}'; git reset --hard");
+            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
+            let cmd = format!("cd {u}; {eval} 'cd {w}' && pnpm install");
+            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
+            // Its text is still read.
+            let cmd = format!("{eval} 'git -C {u} reset --hard'");
+            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
+        }
+        // The shell's own `eval` moves it.
+        for eval in ["eval", "builtin eval", "FOO=1 eval", "time eval", "noglob eval", "- eval"] {
+            let cmd = format!("cd {u}; {eval} 'cd {w}'; git reset --hard");
+            assert!(asks_all(&cmd, CLONE).is_empty(), "shouldn't ask: {cmd}");
         }
     }
 
