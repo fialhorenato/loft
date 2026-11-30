@@ -1,0 +1,76 @@
+/** Voice on Windows and Linux: the pieces of "Set up voice" that need no browser (the dialog is components/VoiceSetup.tsx). */
+import type { VoiceStatus, Whisper } from "./api.ts";
+import { fmtBytes } from "./format.ts";
+
+/** Opens "Set up voice"; `agent` is who Talk starts with once it is done. */
+export const OPEN_VOICE_SETUP = "loft:voice-setup";
+/** Fired when the model changes (set up, removed), so a composer's mic follows. */
+export const VOICE_CHANGED = "loft:voice-changed";
+
+export function openVoiceSetup(agent: string | null = null) {
+  window.dispatchEvent(new CustomEvent(OPEN_VOICE_SETUP, { detail: agent }));
+}
+
+/** Talk can't start: this is Windows or Linux (a Mac's status has no `whisper`) and the model isn't ready. */
+export function needsSetup(v: VoiceStatus | null | undefined): boolean {
+  return !!v?.whisper && v.whisper.state !== "ready";
+}
+
+/** "190 MB" for a model: the sizes on the buttons. */
+export function modelSize(w: Whisper, id: string): string {
+  const m = w.models.find((m) => m.id === id);
+  return m ? fmtBytes(Math.round(m.bytes / 1e6) * 1e6) : "";
+}
+
+export const MODEL_NAME = { "large-v3-turbo": "Recommended", small: "Small" } as const;
+
+/** "about 2 min left", from the bytes still to come and the speed so far; "" until there is a speed to go by. */
+export function timeLeft(remaining: number, bytesPerSecond: number): string {
+  if (!(bytesPerSecond > 0) || remaining <= 0) return "";
+  const s = remaining / bytesPerSecond;
+  if (s < 10) return "a few seconds left";
+  if (s < 90) return `about ${Math.round(s / 10) * 10} s left`;
+  return `about ${Math.round(s / 60)} min left`;
+}
+
+/** A download this slow (bytes/s) will take more than a quarter of an hour: Small is offered. */
+export function isSlow(remaining: number, bytesPerSecond: number): boolean {
+  return bytesPerSecond > 0 && remaining / bytesPerSecond > 15 * 60;
+}
+
+/** A reason from the server is a sentence: "couldn't reach…" reads as "Couldn't reach…." (one full stop). */
+export function sentence(s: string | undefined): string {
+  return s ? s[0].toUpperCase() + s.slice(1).replace(/\.?$/, ".") : "";
+}
+
+/** What a failed download says, and what Try again does: a rejected file (checksum, size) is thrown away, so it starts over. */
+export function failedText(reason: string | undefined): string {
+  const again = reason?.includes("thrown away") ? "Try again starts the download over." : "Try again picks up where it stopped.";
+  return `${sentence(reason)} ${again}`;
+}
+
+/** A model is on its way, the chosen one or another beside a working one: the status changes by itself. */
+export function isDownloading(w: Whisper | null | undefined): boolean {
+  return w?.state === "downloading" || (w?.state === "ready" && !!w.switching && !w.switching.reason);
+}
+
+/** What a screen reader hears of a download: 0, 25, 50, 75 or 100 percent, not every second's change. */
+export function announced(progress: number | undefined): number {
+  return Math.min(100, Math.floor(Math.max(0, progress ?? 0) * 4) * 25);
+}
+
+/** Runs `fn` whenever the voice model changes (VOICE_CHANGED); returns how to stop. */
+export function onVoiceChanged(fn: () => void): () => void {
+  window.addEventListener(VOICE_CHANGED, fn);
+  return () => window.removeEventListener(VOICE_CHANGED, fn);
+}
+
+/** Settings' "On this page" title for a card: the voice card says "this machine" where Whisper transcribes. */
+export function sectionTitle(id: string, title: string, onThisMachine: boolean): string {
+  return id === "voice" && onThisMachine ? "Voice on this machine" : title;
+}
+
+/** The title of a failed screen: a model that downloaded but wouldn't load isn't "the download". */
+export function failedTitle(reason: string | undefined): string {
+  return reason?.toLowerCase().startsWith("couldn't load") ? "Voice couldn't start" : "The download didn't finish";
+}

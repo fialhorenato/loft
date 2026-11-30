@@ -668,7 +668,20 @@ export type MirrorSync = {
 /** Loft's https address on the tailnet (null when `tailscale serve` doesn't serve it), and the command that turns it on. */
 export type Https = { url: string | null; host: string | null; command: string };
 /** Whether this Mac can transcribe the web's voice, and whether cleanup runs on Apple's on-device model or on Haiku. */
-export type VoiceStatus = { speech: { ready: boolean; text: string }; cleanup: { on_device: boolean; text: string } };
+export type VoiceStatus = { speech: { ready: boolean; text: string }; cleanup: { on_device: boolean; text: string }; whisper?: Whisper };
+/** Windows and Linux only (a Mac has no `whisper`): the voice model that transcribes on this machine. */
+export type WhisperModelId = "large-v3-turbo" | "small";
+export type Whisper = {
+  state: "not_installed" | "downloading" | "ready" | "failed";
+  model: WhisperModelId;
+  /** 0 to 1, while downloading. */
+  progress?: number;
+  downloaded_bytes?: number;
+  reason?: string;
+  /** `ready`, and another model downloading (`progress`) or failed (`reason`): the ready one still transcribes. */
+  switching?: { model: WhisperModelId; progress?: number; downloaded_bytes?: number; reason?: string } | null;
+  models: { id: WhisperModelId; bytes: number; recommended: boolean; installed: boolean }[];
+};
 
 /** Whether macOS lets Loft into each guarded folder; `waiting`: a prompt is up on the Mac now. */
 export type MacAccess = {
@@ -805,6 +818,11 @@ export const api = {
   https: () => req<Https>("GET", "/system/https"),
   /** Checks the transcriber and the on-device model now. */
   voiceStatus: () => req<VoiceStatus>("GET", "/voice/status"),
+  /** Windows and Linux: downloads a voice model (resuming a part), chooses it once installed, cancels or removes it. */
+  voiceDownload: (model: WhisperModelId) => req<Whisper>("POST", "/voice/model/download", { model }),
+  voiceCancel: () => req<Whisper>("POST", "/voice/model/cancel"),
+  voiceChoose: (model: WhisperModelId) => req<Whisper>("PUT", "/voice/model", { model }),
+  voiceRemove: () => req<Whisper>("DELETE", "/voice/model"),
   settings: () => req<SettingsView>("GET", "/settings"),
   /** github_token: undefined keeps the saved token, "" removes it. */
   saveSettings: (s: Omit<Settings, "github_token" | "backup_dir"> & { github_token?: string; backup_dir?: string }) => req<SettingsView>("PUT", "/settings", s),
