@@ -222,7 +222,7 @@ fn settle(dir: &Path, m: &'static Model, r: Result<(), String>) {
 // ---- status ---------------------------------------------------------------------------------------------------
 
 /// Why there is no voice here: the build has no whisper.cpp, which the user chooses (and which needs CMake and libclang).
-pub const UNAVAILABLE: &str = "voice isn't installed in this build. It needs CMake and LLVM: answer yes to Install voice in ./setup.sh, or turn voice on in Settings";
+pub const UNAVAILABLE: &str = "voice isn't installed in this build. It needs CMake and LLVM: answer yes to Install voice in ./setup.sh, or use Set up voice in Settings";
 
 /// Whether this machine would transcribe with whisper.cpp but this build has none (a Mac never does).
 const ENGINE_OFF: bool = cfg!(not(any(target_os = "macos", whisper_engine)));

@@ -113,11 +113,12 @@ test("a failed build says why in a line, then shows the last two lines of its lo
   assert.equal(buildReason("failed to run cmake"), "The build couldn't find CMake.");
   assert.equal(buildReason(null), "The build didn't finish.");
   assert.equal(logTail("a\nb\n\nc\nd"), "c\nd");
+  assert.equal(logTail("x\n   error: boom\n  at y"), "error: boom\n  at y", "no leading spaces on the first line");
 });
 
 test("the restart says it waits for running agents", () => {
   assert.equal(restartWaits(update({ phase: "restart", running_agents: 2 })), "Waits for 2 agents to finish their runs.");
-  assert.equal(restartWaits(update({ phase: "restart", running_agents: 1 })), "Waits for 1 agent to finish their runs.");
+  assert.equal(restartWaits(update({ phase: "restart", running_agents: 1 })), "Waits for 1 agent to finish its run.");
   assert.equal(restartWaits(update({ phase: "restart" })), "");
 });
 
