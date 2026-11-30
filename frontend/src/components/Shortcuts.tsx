@@ -237,7 +237,7 @@ function HitRow({ h }: { h: Hit }) {
     return (
       <>
         <div className="relative shrink-0">
-          <Sticker avatar={a.avatar} lead={a.role === "lead"} size={32} />
+          <Sticker avatar={a.avatar} lead={a.role === "lead"} shared={!!a.shared_by} size={32} />
           <span className={cx("absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full border-2 border-ink-900", s.dot)} />
         </div>
         <div className="min-w-0 flex-1">

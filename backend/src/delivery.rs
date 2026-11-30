@@ -2165,7 +2165,7 @@ fn past_grace(since: &str, grace: i64) -> bool {
 }
 
 /// Whether ticket `t` is submitted and waits for its CI.
-fn waits_for_ci(t: &DeliveryTicket) -> bool {
+pub(crate) fn waits_for_ci(t: &DeliveryTicket) -> bool {
     t.state == "review" && t.verdicts.get("ci").is_some_and(|v| v == "pending")
 }
 
@@ -2872,6 +2872,8 @@ async fn ready_ci_failed(state: &AppState, d: &Delivery, head: &str, names: &[St
 /// PR card's poll or spending an agent's run.
 pub async fn ci_poller(state: AppState) {
     let mut tick = tokio::time::interval(CI_EVERY);
+    // A hosted machine wakes from sleep with ticks missed: one look then, not one per missed tick.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     crate::github::as_source("delivery", async {
         loop {
             tick.tick().await;

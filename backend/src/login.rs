@@ -7,6 +7,14 @@ use crate::api::{bad, ApiResult};
 
 pub const STEPS: &str = "Log in from a terminal on the Mac: run `claude auth login` and finish in the browser, or press Open Terminal in Settings › Claude login.";
 
+/// On a hosted machine: its own Terminal tab, where the login stays in the user's home folder. Loft never
+/// takes the login itself (no form, no stored code), as Anthropic's terms for hosted Claude Code require.
+pub const HOSTED_STEPS: &str = "Open the Terminal tab, run `claude auth login`, open the link it prints and paste the code back into the terminal.";
+
+pub fn steps() -> &'static str {
+    if crate::hosted::on() { HOSTED_STEPS } else { STEPS }
+}
+
 /// The status from the stored credentials (Err: none found) and the account's email, if the CLI's config has it.
 pub fn status_from(creds: Result<Value, String>, email: Option<String>) -> Value {
     let oauth = match &creds {
@@ -19,10 +27,10 @@ pub fn status_from(creds: Result<Value, String>, email: Option<String>) -> Value
             Err(e) => format!("{}.", e.split(';').next().unwrap_or_default().trim_end_matches('.')),
             Ok(_) => "Claude Code isn't logged in with a Claude plan.".into(),
         };
-        return json!({ "logged_in": false, "account": null, "plan": null, "note": why, "steps": STEPS });
+        return json!({ "logged_in": false, "account": null, "plan": null, "note": why, "steps": steps() });
     };
     // An expired token refreshes by itself on the next run, so it still counts as logged in.
-    json!({ "logged_in": true, "account": email, "plan": oauth["subscriptionType"], "note": null, "steps": STEPS })
+    json!({ "logged_in": true, "account": email, "plan": oauth["subscriptionType"], "note": null, "steps": steps() })
 }
 
 fn email() -> Option<String> {
@@ -46,7 +54,7 @@ pub async fn get() -> Json<Value> {
 pub fn with_fix(msg: &str) -> String {
     let m = msg.to_lowercase();
     if m.contains("not logged in") || m.contains("please run /login") {
-        format!("{msg}\nLoft can't log in for you. {STEPS}")
+        format!("{msg}\nLoft can't log in for you. {}", steps())
     } else {
         msg.to_string()
     }
@@ -58,14 +66,18 @@ pub async fn text() -> String {
     if s["logged_in"] == true {
         let who = s["account"].as_str().map_or(String::new(), |a| format!(" as {a}"));
         let plan = s["plan"].as_str().map_or(String::new(), |p| format!(" ({p} plan)"));
-        format!("Claude is logged in{who}{plan}. To switch accounts, log in again from a terminal on the Mac: run `claude auth login`, or press Open Terminal in Settings › Claude login.")
+        let switch = if crate::hosted::on() { "in the Terminal tab: run `claude auth login`" } else { "from a terminal on the Mac: run `claude auth login`, or press Open Terminal in Settings › Claude login" };
+        format!("Claude is logged in{who}{plan}. To switch accounts, log in again {switch}.")
     } else {
-        format!("Claude is not logged in. {STEPS}")
+        format!("Claude is not logged in. {}", steps())
     }
 }
 
 /// Opens Terminal on the Mac running `claude auth login`.
 pub async fn open_terminal() -> ApiResult<Value> {
+    if crate::hosted::on() {
+        return Err(bad(HOSTED_STEPS));
+    }
     if !cfg!(target_os = "macos") {
         return Err(bad("Open Terminal works on the Mac only. Run `claude auth login` in a terminal."));
     }
