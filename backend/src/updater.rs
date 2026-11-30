@@ -84,8 +84,21 @@ fn running_agents(state: &AppState) -> usize {
     state.rt.lock().unwrap().running.len()
 }
 
+/// `path` with the folders winget installs CMake and LLVM into: it changes PATH only for new processes, so a Loft
+/// started before the install wouldn't find them for the voice build.
+fn with_voice_tools(path: std::ffi::OsString) -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = ["CMake", "LLVM"].iter().map(|d| Path::new(r"C:\Program Files").join(d).join("bin")).collect();
+    dirs.extend(std::env::split_paths(&path));
+    std::env::join_paths(dirs).unwrap_or(path)
+}
+
 async fn run(dir: &Path, program: &str, args: &[&str]) -> Result<String> {
-    let out = Command::new(program).args(args).current_dir(dir).env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0").output().await?;
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(dir).env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0");
+    if cfg!(windows) {
+        cmd.env("PATH", with_voice_tools(std::env::var_os("PATH").unwrap_or_default()));
+    }
+    let out = cmd.output().await?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let lines: Vec<&str> = err.lines().collect();
@@ -172,9 +185,10 @@ async fn build_backend(root: &Path) -> Result<()> {
 /// build includes. It goes through the update status, so Settings shows it like an update. `undo` runs if the build
 /// fails, to put the setting back to what the running build has.
 pub fn rebuild(state: AppState, root: PathBuf, undo: impl FnOnce(&AppState) + Send + 'static) {
+    // Updating before this returns, so the answer to the request already says a build is on.
+    let head = short(BUILT_FROM);
+    set(&state, |s| *s = UpdateStatus { phase: Phase::Updating, current: head.clone(), why: Some("Rebuilding with the new voice setting".into()), ..Default::default() });
     tokio::spawn(async move {
-        let head = short(BUILT_FROM);
-        set(&state, |s| *s = UpdateStatus { phase: Phase::Updating, current: head.clone(), why: Some("Rebuilding with the new voice setting".into()), ..Default::default() });
         match build_backend(&root).await {
             Ok(()) => {
                 before_restart(&state).await;

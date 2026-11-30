@@ -673,6 +673,9 @@ export type MirrorSync = {
 
 /** Loft's https address on the tailnet (null when `tailscale serve` doesn't serve it), and the command that turns it on. */
 export type Https = { url: string | null; host: string | null; command: string };
+/** Windows and Linux: whether Loft is built with the voice engine, which tools that needs are here, and what to run for the rest. */
+export type VoiceEngine = { on: boolean; built: boolean; cmake: boolean; libclang: boolean; compiler: boolean; command: string; size: string };
+
 /** Whether this Mac can transcribe the web's voice, and whether cleanup runs on Apple's on-device model or on Haiku. */
 export type VoiceStatus = { speech: { ready: boolean; text: string }; cleanup: { on_device: boolean; text: string }; whisper?: Whisper };
 /** Windows and Linux only (a Mac has no `whisper`): the voice model that transcribes on this machine. */
@@ -827,6 +830,9 @@ export const api = {
   /** Asks Tailscale whether it serves Loft over https. */
   https: () => req<Https>("GET", "/system/https"),
   /** Checks the transcriber and the on-device model now. */
+  /** Windows and Linux: the engine's build. `voiceEngineSet(true)` rebuilds and restarts Loft (the tools must be there). */
+  voiceEngine: () => req<VoiceEngine>("GET", "/voice/engine"),
+  voiceEngineSet: (on: boolean) => req<VoiceEngine>("PUT", "/voice/engine", { on }),
   voiceStatus: () => req<VoiceStatus>("GET", "/voice/status"),
   /** Windows and Linux: downloads a voice model (resuming a part), chooses it once installed, cancels or removes it. */
   voiceDownload: (model: WhisperModelId) => req<Whisper>("POST", "/voice/model/download", { model }),

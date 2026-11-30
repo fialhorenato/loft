@@ -1,5 +1,5 @@
 /** Voice on Windows and Linux: the pieces of "Set up voice" that need no browser (the dialog is components/VoiceSetup.tsx). */
-import type { VoiceStatus, Whisper } from "./api.ts";
+import type { UpdateStatus, VoiceEngine, VoiceStatus, Whisper } from "./api.ts";
 import { fmtBytes } from "./format.ts";
 
 /** Opens "Set up voice"; `agent` is who Talk starts with once it is done. */
@@ -78,4 +78,51 @@ export function failedTitle(reason: string | undefined): string {
 /** Why this build has no voice: the server's reason as a sentence ("This build has no voice engine. … run ./setup.sh …."). */
 export function unavailableText(reason: string | undefined): string {
   return sentence(reason) || "Voice isn't installed in this build.";
+}
+
+/** Where "Install voice" is: the tools to get, the build to start, the build running, Loft restarting, or the build failed. */
+export type InstallStep = "tools" | "ready" | "building" | "restarting" | "failed";
+
+/** The step the status gives (`down`: Loft doesn't answer, which is a restart while a build was on). The dialog
+ * reopens at this step. */
+export function installStep(e: VoiceEngine, u: UpdateStatus | null, down: boolean): InstallStep {
+  if (down) return "restarting";
+  if (u?.phase === "restart") return "restarting";
+  if (u?.phase === "updating") return "building";
+  if (u?.phase === "error" && !e.built) return "failed";
+  return missingTools(e).length ? "tools" : "ready";
+}
+
+/** What isn't here yet, by the names the dialog uses ("LLVM" is libclang). */
+export function missingTools(e: VoiceEngine): string[] {
+  return [!e.cmake && "CMake", !e.compiler && "C++ compiler", !e.libclang && "LLVM"].filter((t): t is string => !!t);
+}
+
+/** "Still missing: LLVM." after Check again. */
+export function stillMissing(e: VoiceEngine): string {
+  return `Still missing: ${missingTools(e).join(", ")}.`;
+}
+
+/** Whether `command` is one to run (not the "install … with your package manager" line for an OS Loft doesn't know). */
+export function isCommand(command: string): boolean {
+  return /^(sudo |winget )/.test(command);
+}
+
+/** A failed build in one plain line, from what the build said. */
+export function buildReason(error: string | null): string {
+  const e = (error ?? "").toLowerCase();
+  if (e.includes("libclang")) return "The build couldn't find libclang, part of LLVM.";
+  if (e.includes("cmake")) return "The build couldn't find CMake.";
+  return "The build didn't finish.";
+}
+
+/** The end of the build's message: its last two lines. */
+export function logTail(error: string | null): string {
+  return (error ?? "").split("\n").filter((l) => l.trim()).slice(-2).join("\n");
+}
+
+/** The Restarting row while agents run: Loft restarts when they finish, as an update does. "" when none does. */
+export function restartWaits(u: UpdateStatus | null): string {
+  const n = u?.running_agents ?? 0;
+  return u?.phase === "restart" && n > 0 ? `Waits for ${n} agent${n === 1 ? "" : "s"} to finish their runs.` : "";
 }
