@@ -395,4 +395,19 @@ final class StoreTests: XCTestCase {
         XCTAssertFalse(m.isSentNow)
         XCTAssertEqual(QueueMark(m, in: try XCTUnwrap(store.agent("a1"))), .queued)
     }
+
+    /// A refusal for a message no longer queued (the run took it, or it was cancelled elsewhere) isn't an error: the
+    /// message just shows its new state.
+    func testASendNowRefusedForAMessageNoLongerQueuedIsNoError() async throws {
+        let api = MockAPI()
+        api.agentList[0].queuedMessages = [1]
+        api.sendNowOk = false
+        let store = try await connectedStore(api)
+        defer { store.deactivate() }
+        try await store.loadConversation("a1")
+        api.agentList[0].queuedMessages = []
+        let ok = try await store.sendQueuedNow(agentId: "a1", messageId: 1)
+        XCTAssertTrue(ok, "no \"waits for the next one\"")
+        XCTAssertNil(QueueMark(try XCTUnwrap(store.conversation("a1").first), in: try XCTUnwrap(store.agent("a1"))))
+    }
 }
