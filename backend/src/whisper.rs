@@ -695,14 +695,6 @@ pub async fn engine_status(State(state): State<AppState>) -> Result<Json<Value>,
     })))
 }
 
-/// A hosted machine has voice built in and no checkout to rebuild.
-fn refuse_when_hosted(hosted: bool) -> Result<(), ApiError> {
-    if hosted {
-        return Err(ApiError(StatusCode::CONFLICT, "Voice is built into hosted machines: there is nothing to rebuild.".into()));
-    }
-    Ok(())
-}
-
 #[derive(Deserialize)]
 pub struct EngineSet {
     on: bool,
@@ -714,7 +706,6 @@ pub async fn engine_set(State(state): State<AppState>, Json(p): Json<EngineSet>)
     if cfg!(target_os = "macos") {
         return Err(unsupported().unwrap());
     }
-    refuse_when_hosted(crate::hosted::on())?;
     // Claimed in one step, so a second request can't pass the same check while the tools are looked at.
     let Some(before) = crate::updater::claim(&state, true) else {
         return Err(ApiError(StatusCode::CONFLICT, "Loft is already rebuilding.".into()));
@@ -782,12 +773,6 @@ mod tests {
         let d = crate::testdir::for_this_test(name);
         let _ = std::fs::remove_dir_all(&d);
         d
-    }
-
-    #[test]
-    fn a_hosted_machine_refuses_to_rebuild_for_voice() {
-        assert_eq!(refuse_when_hosted(true).unwrap_err().0, StatusCode::CONFLICT);
-        assert!(refuse_when_hosted(false).is_ok());
     }
 
     #[tokio::test]
