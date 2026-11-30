@@ -9,7 +9,7 @@ const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/"
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
 for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "KeyboardEvent", "CustomEvent", "localStorage", "matchMedia"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
 
-Object.assign(globalThis, { EventSource: class { close() {} } });
+Object.assign(globalThis, { EventSource: class { addEventListener() {} removeEventListener() {} close() {} } });
 const COMMANDS = [{ name: "/clear", description: "Clear the context", tag: "loft", reason: null }, { name: "/loop", description: "Repeat a prompt", tag: "loft", reason: null }];
 globalThis.fetch = (async (url: string) => {
   const body = url.endsWith("/agents/a1/commands") ? COMMANDS : url.endsWith("/agents") ? [{ id: "a1", name: "Dev" }] : [];
