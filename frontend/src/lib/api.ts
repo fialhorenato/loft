@@ -662,6 +662,9 @@ export type ActionsAccount = {
   estimate?: boolean;
   /** 00:00 UTC on the 1st of next month. */
   resets_at: string;
+  /** An org's Actions budget on GitHub, when the token may read it and there is one: once the Included usage is used
+   *  up the CI stops (`stops`), or GitHub charges up to `dollars`. An older server doesn't send it. */
+  budget?: { stops: boolean; dollars: number } | null;
   repos: { repo: string; minutes: number; private: boolean }[];
 };
 

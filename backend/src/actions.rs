@@ -246,6 +246,9 @@ pub struct Account {
     /// Its plan as GitHub says, read when the token may: it comes before the one picked.
     #[serde(default)]
     pub github_plan: Option<Plan>,
+    /// The org's Actions budget on GitHub, read when the token may (an org admin or billing manager).
+    #[serde(default)]
+    pub budget: Option<Budget>,
     /// `YYYY-MM:<line>` -> when the month's minutes first reached that line of the Included usage (RFC 3339).
     #[serde(default)]
     pub crossed: BTreeMap<String, String>,
@@ -255,6 +258,15 @@ pub struct Account {
 pub struct Billed {
     pub month: String,
     pub minutes: u32,
+}
+
+/// An org's Actions budget on GitHub: what happens once the Included usage is used up.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct Budget {
+    /// `prevent_further_usage`: GitHub stops running jobs at the budget.
+    pub stops: bool,
+    /// The budget in whole dollars: what GitHub charges at most past the Included usage.
+    pub dollars: u32,
 }
 
 /// Where a Billing account's plan comes from.
@@ -293,6 +305,8 @@ pub struct AccountMonth {
     /// The plan its Included usage comes from: GitHub's, else the one the user picked, else Free.
     pub plan: Plan,
     pub source: PlanSource,
+    /// An org's Actions budget, when the token may read it and there is one.
+    pub budget: Option<Budget>,
     pub crossed: BTreeMap<String, String>,
 }
 
@@ -303,7 +317,7 @@ impl AccountMonth {
     }
 
     fn new(account: &str) -> Self {
-        AccountMonth { account: account.to_string(), kind: String::new(), minutes: 0, billed: false, repos: vec![], plan: Plan::Free, source: PlanSource::Presumed, crossed: BTreeMap::new() }
+        AccountMonth { account: account.to_string(), kind: String::new(), minutes: 0, billed: false, repos: vec![], plan: Plan::Free, source: PlanSource::Presumed, budget: None, crossed: BTreeMap::new() }
     }
 }
 
@@ -398,6 +412,7 @@ pub fn months(state: &AppState, now: DateTime<Utc>) -> Vec<AccountMonth> {
                 } else if let Some(plan) = a.plan {
                     (u.plan, u.source) = (plan, PlanSource::Chosen);
                 }
+                u.budget = a.budget.filter(|_| u.kind == "Organization");
                 u.crossed = a.crossed.clone();
             }
             u
@@ -420,7 +435,7 @@ fn due(state: &AppState, key: &str) -> bool {
     due
 }
 
-/// Reads the month of each repo Loft knows, and each Billing account's plan and org's billing, every `MONTH_EVERY`,
+/// Reads the month of each repo Loft knows, and each Billing account's plan and org's billing and Actions budget, every `MONTH_EVERY`,
 /// then notes the lines of Included usage reached.
 pub async fn poller(state: AppState) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -467,6 +482,7 @@ pub(crate) async fn follow(state: &AppState, now: DateTime<Utc>) {
             }
             if private {
                 read_billed(state, &org, &public, now).await;
+                read_budget(state, &org).await;
             }
         }
     }
@@ -573,6 +589,51 @@ async fn billed_minutes(state: &AppState, org: &str, public: &[String], now: Dat
     }
 }
 
+/// Reads `org`'s Actions budget: kept when the token may read the org's budgets, dropped when it may not or none is
+/// for Actions, and left as it was on any other error.
+async fn read_budget(state: &AppState, org: &str) {
+    let got = actions_budget(state, org).await;
+    let mut a = accounts(state).remove(org).unwrap_or_default();
+    let budget = match got {
+        Ok(b) => b,
+        Err(e) => {
+            if !crate::github::is_paused(&e) {
+                tracing::warn!("actions: budgets of {org}: {e}");
+            }
+            return;
+        }
+    };
+    if a.budget != budget {
+        a.budget = budget;
+        save_account(state, org, &a);
+    }
+}
+
+/// `org`'s budget for all of its Actions (not one SKU's, a repo's or a cost center's): none when there is none or the
+/// token may not read its budgets.
+async fn actions_budget(state: &AppState, org: &str) -> anyhow::Result<Option<Budget>> {
+    let is = |b: &Value, k: &str, want: &str| b[k].as_str().is_none_or(|s| s.eq_ignore_ascii_case(want));
+    for page in 1..=10 {
+        let v = match crate::github::get(state, &format!("/organizations/{org}/settings/billing/budgets?per_page=100&page={page}")).await {
+            Ok(v) => v,
+            Err(e) if refused(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let budgets = v["budgets"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let found = budgets.iter().find(|b| {
+            b["budget_product_sku"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("actions")) && is(b, "budget_type", "ProductPricing") && is(b, "budget_scope", "organization")
+        });
+        if let Some(b) = found {
+            let dollars = b["budget_amount"].as_f64().unwrap_or(0.0).max(0.0).round();
+            return Ok(Some(Budget { stops: b["prevent_further_usage"].as_bool().unwrap_or(false), dollars: u32::try_from(dollars as u64).unwrap_or(u32::MAX) }));
+        }
+        if v["has_next_page"].as_bool() != Some(true) {
+            break;
+        }
+    }
+    Ok(None)
+}
+
 /// The dollars a usage summary took off the Included usage for Actions minutes (not storage).
 fn discount(summary: &Value) -> f64 {
     let is = |i: &Value, k: &str, want: &str| i[k].as_str().is_some_and(|s| s.eq_ignore_ascii_case(want));
@@ -606,6 +667,8 @@ pub struct Warning {
     /// The Included usage, in Linux minutes.
     pub included: u32,
     pub billed: bool,
+    /// The org's Actions budget: what happens once the Included usage is used up.
+    pub budget: Option<Budget>,
     /// When the month's minutes reached the line.
     pub at: String,
     /// The Billing account's billing page on GitHub.
@@ -629,7 +692,7 @@ pub fn warnings(state: &AppState, now: DateTime<Utc>) -> Vec<Warning> {
             let line = LINES.into_iter().rev().find(|&l| reached(u.minutes, included, l) && u.crossed.contains_key(&format!("{month}:{l}")))?;
             let at = u.crossed[&format!("{month}:{line}")].clone();
             let billing_url = billing_url(&u.account, &u.kind);
-            Some(Warning { account: u.account, month: month.clone(), line, minutes: u.minutes, included, billed: u.billed, at, billing_url })
+            Some(Warning { account: u.account, month: month.clone(), line, minutes: u.minutes, included, billed: u.billed, budget: u.budget, at, billing_url })
         })
         .collect()
 }
@@ -639,6 +702,7 @@ fn month_json(u: &AccountMonth, now: DateTime<Utc>) -> Value {
         "account": u.account, "kind": u.kind, "minutes": u.minutes, "dollars": dollars(u.minutes), "source": if u.billed { "billing" } else { "repos" },
         "included": { "plan": u.plan.name(), "minutes": u.plan.minutes(), "dollars": dollars(u.plan.minutes()), "source": u.source.name() },
         "estimate": u.estimate(),
+        "budget": u.budget.map(|b| json!({ "stops": b.stops, "dollars": b.dollars })),
         "resets_at": next_reset(now).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         "repos": u.repos.iter().map(|(repo, minutes, private)| json!({ "repo": repo, "minutes": minutes, "private": private })).collect::<Vec<_>>(),
     })
@@ -649,7 +713,8 @@ fn months_json(state: &AppState, now: DateTime<Utc>) -> Value {
 }
 
 /// `GET /api/actions/accounts`: each Billing account's Actions minutes this month, its Included usage, where both
-/// come from (`estimate` when either wasn't read from GitHub) and when the Included usage resets.
+/// come from (`estimate` when either wasn't read from GitHub), when the Included usage resets, and an org's Actions
+/// `budget` (null when none could be read): whether the CI stops or GitHub charges up to it once it's used up.
 pub async fn accounts_get(State(state): State<AppState>) -> Json<Value> {
     Json(months_json(&state, Utc::now()))
 }
@@ -1106,6 +1171,86 @@ mod tests {
         let items = quota_items(&st);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].2, "2800 of 3000 minutes this month, past 90% of the Included usage.");
+    }
+
+    #[tokio::test]
+    async fn an_orgs_actions_budget_says_whether_the_ci_stops_or_github_charges_up_to_it_once_the_included_usage_is_used_up() {
+        let st = crate::tasks::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        project(&st, "api", Some("https://github.com/acme/api"));
+        project(&st, "tool", Some("https://github.com/solo-dev/tool"));
+        repo_on(&fake, "acme/api", true, "Organization", &[(1, &[60])]);
+        repo_on(&fake, "solo-dev/tool", true, "User", &[(5, &[60])]);
+        // 2000 minutes, all of the presumed Free's Included usage.
+        fake.route("GET", "/organizations/acme/settings/billing/usage/summary", 200, json!({ "usageItems": [{ "product": "actions", "unitType": "Minutes", "discountAmount": 12.0 }] }));
+        let budgets = "/organizations/acme/settings/billing/budgets";
+        let budget = |id: &str, kind: &str, sku: &str, scope: &str, amount: u32, stops: bool| {
+            json!({ "id": id, "budget_type": kind, "budget_product_sku": sku, "budget_scope": scope, "budget_entity_name": "acme", "budget_amount": amount, "prevent_further_usage": stops, "budget_alerting": { "will_alert": true, "alert_recipients": [] } })
+        };
+        let read = |fake: &crate::github::tests::Fake, answer: (u16, Value)| {
+            fake.route("GET", budgets, answer.0, answer.1);
+            again(&st);
+        };
+        let now = Utc::now();
+        let used_up = |limit: &str| format!("Included usage used up: {limit}. 2000 of 2000 minutes this month.");
+        let reason = || quota_items(&st).into_iter().map(|i| i.2).collect::<Vec<_>>();
+        let text = || quota_item(&st).0["text"].as_str().unwrap().to_string();
+
+        // A budget that blocks further usage: the CI stops. Only the org's budget for all of Actions counts, not one
+        // runner's or a repo's.
+        read(&fake, (200, json!({ "budgets": [
+            budget("a", "SkuPricing", "actions_linux", "organization", 5, false),
+            budget("b", "ProductPricing", "actions", "repository", 7, false),
+            budget("c", "ProductPricing", "packages", "organization", 9, false),
+            budget("d", "ProductPricing", "actions", "organization", 0, true),
+        ], "has_next_page": false, "total_count": 4 })));
+        follow(&st, now).await;
+        assert_eq!(account(&accounts_now(&st).await, "acme")["budget"], json!({ "stops": true, "dollars": 0 }));
+        assert_eq!(reason(), vec![used_up("the CI stops, as its Actions budget blocks further usage")]);
+        assert!(text().contains("GitHub stops running its jobs, as its Actions budget blocks further usage"), "{}", text());
+        assert!(fake.seen(budgets).iter().all(|s| s.path.contains("per_page=100")));
+
+        // One that doesn't block: GitHub charges up to it.
+        read(&fake, (200, json!({ "budgets": [budget("d", "ProductPricing", "Actions", "organization", 50, false)], "has_next_page": false })));
+        follow(&st, now).await;
+        assert_eq!(account(&accounts_now(&st).await, "acme")["budget"], json!({ "stops": false, "dollars": 50 }));
+        assert_eq!(reason(), vec![used_up("GitHub charges up to $50, its Actions budget")]);
+        assert!(text().contains("GitHub charges for its jobs, up to its Actions budget of $50"), "{}", text());
+
+        // A server error keeps what was read.
+        read(&fake, (502, json!({ "message": "Bad Gateway" })));
+        follow(&st, now).await;
+        assert_eq!(account(&accounts_now(&st).await, "acme")["budget"], json!({ "stops": false, "dollars": 50 }));
+
+        // No Actions budget, or a token that may not read the budgets: nothing more is said.
+        let plain = used_up("the CI may stop or start charging");
+        for answer in [(200, json!({ "budgets": [budget("a", "SkuPricing", "actions_macos", "organization", 5, true)], "has_next_page": false })), (403, json!({ "message": "Must be an organization admin" }))] {
+            read(&fake, (200, json!({ "budgets": [budget("d", "ProductPricing", "actions", "organization", 0, true)] })));
+            follow(&st, now).await;
+            assert_eq!(account(&accounts_now(&st).await, "acme")["budget"]["stops"], json!(true));
+            read(&fake, answer.clone());
+            follow(&st, now).await;
+            assert_eq!(account(&accounts_now(&st).await, "acme")["budget"], Value::Null, "after {answer:?}");
+            assert_eq!(reason(), vec![plain.clone()]);
+            assert!(text().contains("GitHub stops running its jobs or starts charging"), "{}", text());
+        }
+
+        // A personal account has no org budget to read.
+        assert_eq!(account(&accounts_now(&st).await, "solo-dev")["budget"], Value::Null);
+        assert!(fake.seen("/organizations/solo-dev").is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_orgs_actions_budget_is_looked_for_past_the_first_page() {
+        let st = crate::tasks::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        project(&st, "api", Some("https://github.com/acme/api"));
+        repo_on(&fake, "acme/api", true, "Organization", &[(1, &[60])]);
+        let budgets = "/organizations/acme/settings/billing/budgets";
+        fake.route("GET", &format!("{budgets}?per_page=100&page=1"), 200, json!({ "budgets": [{ "budget_type": "SkuPricing", "budget_product_sku": "actions_linux", "budget_scope": "organization", "budget_amount": 5, "prevent_further_usage": true }], "has_next_page": true }));
+        fake.route("GET", &format!("{budgets}?per_page=100&page=2"), 200, json!({ "budgets": [{ "budget_type": "ProductPricing", "budget_product_sku": "actions", "budget_scope": "organization", "budget_amount": 120, "prevent_further_usage": false }], "has_next_page": false }));
+        follow(&st, Utc::now()).await;
+        assert_eq!(account(&accounts_now(&st).await, "acme")["budget"], json!({ "stops": false, "dollars": 120 }));
     }
 
     #[tokio::test]

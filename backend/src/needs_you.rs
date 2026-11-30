@@ -940,10 +940,16 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
         actions.push(dismiss(&id));
         let source = if w.billed { "as GitHub bills the org" } else { "summed over its private repos Loft knows" };
         let out = w.line >= 100;
+        // What its Actions budget on GitHub says happens past the Included usage, when Loft could read one.
+        let limit = match w.budget {
+            Some(b) if b.stops => "the CI stops, as its Actions budget blocks further usage".to_string(),
+            Some(b) => format!("GitHub charges up to ${}, its Actions budget", b.dollars),
+            None => "the CI may stop or start charging".to_string(),
+        };
         let (title, reason, push) = if out {
             (
                 format!("{} used up its GitHub Actions Included usage", w.account),
-                format!("Included usage used up: the CI may stop or start charging. {} of {} minutes this month.", w.minutes, w.included),
+                format!("Included usage used up: {limit}. {} of {} minutes this month.", w.minutes, w.included),
                 format!("GitHub Actions: {} used up its Included usage", w.account),
             )
         } else {
@@ -953,7 +959,14 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
                 format!("GitHub Actions: {} at {}% of its Included usage", w.account, w.line),
             )
         };
-        let what = if out { "It ran out: GitHub stops running its jobs or starts charging, as its billing on GitHub says." } else { "When the Included usage runs out GitHub stops running its jobs or starts charging." };
+        let what = match (out, w.budget) {
+            (true, Some(b)) if b.stops => "It ran out: GitHub stops running its jobs, as its Actions budget blocks further usage.".to_string(),
+            (true, Some(b)) => format!("It ran out: GitHub charges for its jobs, up to its Actions budget of ${}.", b.dollars),
+            (true, None) => "It ran out: GitHub stops running its jobs or starts charging, as its billing on GitHub says.".to_string(),
+            (false, Some(b)) if b.stops => "When the Included usage runs out GitHub stops running its jobs: its Actions budget blocks further usage.".to_string(),
+            (false, Some(b)) => format!("When the Included usage runs out GitHub charges for its jobs, up to its Actions budget of ${}.", b.dollars),
+            (false, None) => "When the Included usage runs out GitHub stops running its jobs or starts charging.".to_string(),
+        };
         items.push(Item {
             kind: "actions_quota",
             urgency: 1,

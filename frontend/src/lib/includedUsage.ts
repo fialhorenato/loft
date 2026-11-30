@@ -53,6 +53,13 @@ export function usageLine(minutes: number, dollars: number, included: { minutes:
   return `${minutes.toLocaleString("en-US")} of ${included.minutes.toLocaleString("en-US")} min (${dollarsText(dollars)} of ${dollarsText(included.dollars)})`;
 }
 
+/** What happens once the Included usage is used up, as the org's Actions budget says: "when used up, the CI stops"
+ *  or "when used up, GitHub charges up to $50"; empty without a budget read. */
+export function limitLine(budget: { stops: boolean; dollars: number } | null | undefined): string {
+  if (!budget) return "";
+  return budget.stops ? "when used up, the CI stops" : `when used up, GitHub charges up to ${dollarsText(budget.dollars)}`;
+}
+
 /** The calendar day `t` falls on in `timeZone` (the browser's when undefined), as days since 1970. */
 function dayNumber(t: Date, timeZone?: string): number {
   const parts = new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "numeric", day: "numeric" }).formatToParts(t);

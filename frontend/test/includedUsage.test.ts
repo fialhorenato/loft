@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { dollarsText, monthName, parseMinutes, percentText, planLabel, resetLine, usageLine, usagePercent, usageTone } from "../src/lib/includedUsage.ts";
+import { dollarsText, limitLine, monthName, parseMinutes, percentText, planLabel, resetLine, usageLine, usagePercent, usageTone } from "../src/lib/includedUsage.ts";
 
 test("the percent of the Included usage", () => {
   assert.equal(usagePercent(700, 1000), 70);
@@ -52,4 +52,11 @@ test("the reset in the browser's time zone, with the days left", () => {
 test("a month by name", () => {
   assert.equal(monthName("2026-11"), "November 2026");
   assert.equal(monthName("soon"), "soon");
+});
+
+test("what happens once the Included usage is used up, as the org's Actions budget says", () => {
+  assert.equal(limitLine({ stops: true, dollars: 0 }), "when used up, the CI stops");
+  assert.equal(limitLine({ stops: false, dollars: 50 }), "when used up, GitHub charges up to $50");
+  assert.equal(limitLine(null), "");
+  assert.equal(limitLine(undefined), "");
 });
