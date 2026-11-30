@@ -378,7 +378,7 @@ fn github_slug(url: &str) -> Option<String> {
         return slug_of(url.split_once("/github.com/")?.1);
     }
     let (scheme, rest) = match url.split_once("://") {
-        Some((s, r)) if matches!(s, "http" | "https" | "ssh" | "git") => (true, r),
+        Some(("http" | "https" | "ssh" | "git", r)) => (true, r),
         Some(_) => return None,
         None => (false, url),
     };
