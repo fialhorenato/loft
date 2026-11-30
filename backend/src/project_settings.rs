@@ -174,12 +174,12 @@ const DEFS: &[Def] = &[
     Def {
         key: SCCACHE,
         label: "Rust build cache",
-        help: "Whether the project's agents build Rust through sccache, sharing compiled dependencies with the other agents. It's used only once sccache is installed; it counts from each agent's next run.",
+        help: "Whether the project's agents build Rust through sccache, sharing compiled dependencies with the other agents. Agents share one build cache, so one agent's build can change what another's gets. Off until you turn it on; it's used only once sccache is installed, and counts from each agent's next run.",
         choices: &[
-            ("on", "On", "Agents share compiled Rust dependencies through sccache."),
             ("off", "Off", "Agents build Rust without sccache."),
+            ("on", "On", "Agents share compiled Rust dependencies through one sccache cache."),
         ],
-        default: "on",
+        default: "off",
         kind: Kind::Choice,
     },
     Def {
@@ -309,9 +309,10 @@ pub fn ci_at_the_end(state: &AppState, project: &str) -> bool {
     !project.trim().is_empty() && value_of(state, project, CI_MODE) == AT_THE_END
 }
 
-/// Whether `project`'s agents build Rust through sccache (when it's installed): yes unless the project turned it off.
+/// Whether `project`'s agents build Rust through sccache (when it's installed): no unless the project turned it on.
+/// Only a saved `on` counts, so a project that had it on by Loft's old default is off.
 pub fn sccache_on(state: &AppState, project: &str) -> bool {
-    project.trim().is_empty() || value_of(state, project.trim(), SCCACHE) != "off"
+    !project.trim().is_empty() && value_of(state, project.trim(), SCCACHE) == "on"
 }
 
 /// Whether `project`'s new Loft issues are published to GitHub as they're made: no unless the project turned it on.
@@ -648,7 +649,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "set_project_setting",
-            "description": "As a project's Lead: change one of its Project settings, only once the user said yes to that change. Loft records you as who changed it, and when, on the project's settings page. Settings: `ci_mode` is `per_ticket` (each ticket closes only once its CI is green, the default) or `at_the_end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready); it never changes which workflows GitHub runs. `base_branch` is one of the repo's branches, the one the next spec PRs and standalone tickets start from and merge into, or empty for the repo's default branch on GitHub (the default); Deliveries already under way keep theirs. `ticket_reviewers` lists the roles that review each ticket of a Delivery, from `qa`, `security` and `code_reviewer` (default `qa` and `security`; the Code reviewer always does the final review of the spec PR, and on, it also reviews each ticket); a role with no agent on the team is skipped. `max_rounds` is how many rounds of changes a ticket, or the final review, gets before the Delivery waits for the user, from 1 to 5 (default 3), counted from the next round on. `ci_grace_minutes` is how many minutes a commit with no check at all waits for one when the repo has workflows before Loft takes it as \"no CI ran\", from 1 to 120 (default 10). `team_model`, `team_effort` and `team_subagent_model` are what new agents of the project start on: a model (`sonnet`, `opus`, `fable`, `haiku`), an effort (`low`, `medium`, `high`, `xhigh`, `max`) and the model their subagents run on, or empty for each agent's own (the default); the agents the team has keep theirs until the user applies them to the team on the settings page. `sccache` is `on` (the default) or `off`: whether the project's agents build Rust through the shared sccache. `auto_publish` is `off` (the default) or `on`: whether each new Loft issue of the project becomes a GitHub issue as it's made. `comment_approval` is which comments on the project's GitHub issues go straight to GitHub: `ask` (every one waits for the user's approval, the default), `own` (the user's go straight, agents' wait) or `all`. You can only narrow these two (`auto_publish` to `off`, `comment_approval` toward `ask`): only the user widens them, on the project's settings page. `merge_method` is how Merge on the project's pull request cards merges: `squash` (the default), `merge` or `rebase`, only one the repo allows on GitHub.",
+            "description": "As a project's Lead: change one of its Project settings, only once the user said yes to that change. Loft records you as who changed it, and when, on the project's settings page. Settings: `ci_mode` is `per_ticket` (each ticket closes only once its CI is green, the default) or `at_the_end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready); it never changes which workflows GitHub runs. `base_branch` is one of the repo's branches, the one the next spec PRs and standalone tickets start from and merge into, or empty for the repo's default branch on GitHub (the default); Deliveries already under way keep theirs. `ticket_reviewers` lists the roles that review each ticket of a Delivery, from `qa`, `security` and `code_reviewer` (default `qa` and `security`; the Code reviewer always does the final review of the spec PR, and on, it also reviews each ticket); a role with no agent on the team is skipped. `max_rounds` is how many rounds of changes a ticket, or the final review, gets before the Delivery waits for the user, from 1 to 5 (default 3), counted from the next round on. `ci_grace_minutes` is how many minutes a commit with no check at all waits for one when the repo has workflows before Loft takes it as \"no CI ran\", from 1 to 120 (default 10). `team_model`, `team_effort` and `team_subagent_model` are what new agents of the project start on: a model (`sonnet`, `opus`, `fable`, `haiku`), an effort (`low`, `medium`, `high`, `xhigh`, `max`) and the model their subagents run on, or empty for each agent's own (the default); the agents the team has keep theirs until the user applies them to the team on the settings page. `sccache` is `off` (the default) or `on`: whether the project's agents build Rust through the shared sccache, one cache all agents share. `auto_publish` is `off` (the default) or `on`: whether each new Loft issue of the project becomes a GitHub issue as it's made. `comment_approval` is which comments on the project's GitHub issues go straight to GitHub: `ask` (every one waits for the user's approval, the default), `own` (the user's go straight, agents' wait) or `all`. You can only narrow these two (`auto_publish` to `off`, `comment_approval` toward `ask`): only the user widens them, on the project's settings page. `merge_method` is how Merge on the project's pull request cards merges: `squash` (the default), `merge` or `rebase`, only one the repo allows on GitHub.",
             "inputSchema": { "type": "object", "properties": {
                 "project": { "type": "string", "description": "The project; your main project when omitted." },
                 "key": { "type": "string", "description": "The setting, like `ci_mode`." },

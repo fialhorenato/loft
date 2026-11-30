@@ -1,5 +1,6 @@
 //! sccache shares compiled Rust dependencies between agents, so a second agent building the same crates reuses
-//! what the first built. Loft uses it only when it's installed (`brew install sccache`); it never installs it.
+//! what the first built. Loft uses it only for a project that turned it on (Project settings, off by default: agents
+//! share one cache) and only when it's installed (`brew install sccache`); it never installs it.
 //! One cache lives in Loft's data folder, capped at [`LIMIT`], and only agent runs get `RUSTC_WRAPPER`: the
 //! user's shell is left alone.
 

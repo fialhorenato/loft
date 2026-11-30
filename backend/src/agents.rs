@@ -2640,25 +2640,43 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_project_with_sccache_off_runs_its_agents_without_it() {
+    fn agents_build_without_sccache_unless_their_project_turns_it_on() {
         let st = crate::tasks::tests::state();
         let mut a = crate::tasks::tests::agent(&st, "Worker");
         a.project = "rusty".into();
         let env = |cmd: &Command, k: &str| cmd.as_std().get_envs().find(|(n, _)| *n == k).map(|(_, v)| v.map(|v| v.to_owned()));
-        // On (Loft's default): the shared cache, once sccache is installed.
+        let off = |cmd: &Command| {
+            assert_eq!((env(cmd, "SCCACHE_DIR"), env(cmd, "SCCACHE_CACHE_SIZE")), (Some(None), Some(None)));
+            assert!(!matches!(env(cmd, "RUSTC_WRAPPER"), Some(Some(_))));
+        };
+        // Off (Loft's default): none of it, even with sccache installed or in Loft's own environment.
+        off(&build_command(&st, &a, false).unwrap());
+        // On: the shared cache, once sccache is installed.
+        crate::project_settings::set(&st, "rusty", crate::project_settings::SCCACHE, &serde_json::json!("on"), None).unwrap();
         let cmd = build_command(&st, &a, false).unwrap();
         if crate::sccache::installed().is_some() {
             assert_eq!(env(&cmd, "SCCACHE_DIR"), Some(Some(crate::sccache::cache_dir(st.settings.dir()).into_os_string())));
+        } else {
+            assert_ne!(env(&cmd, "SCCACHE_DIR"), Some(None));
         }
-        // Off: none of it, even when Loft's own environment has it.
-        crate::project_settings::set(&st, "rusty", crate::project_settings::SCCACHE, &serde_json::json!("off"), None).unwrap();
-        let cmd = build_command(&st, &a, false).unwrap();
-        assert_eq!((env(&cmd, "SCCACHE_DIR"), env(&cmd, "SCCACHE_CACHE_SIZE")), (Some(None), Some(None)));
-        assert!(!matches!(env(&cmd, "RUSTC_WRAPPER"), Some(Some(_))));
-        // Another project's agents keep it.
+        // Another project's agents, and an agent with no project, stay off.
         a.project = "other".into();
-        let cmd = build_command(&st, &a, false).unwrap();
-        assert_ne!(env(&cmd, "SCCACHE_DIR"), Some(None));
+        off(&build_command(&st, &a, false).unwrap());
+        a.project = String::new();
+        off(&build_command(&st, &a, false).unwrap());
+    }
+
+    #[test]
+    fn after_the_update_sccache_stays_on_only_where_the_user_turned_it_on() {
+        use crate::project_settings::{SCCACHE, sccache_on, set};
+        let st = crate::tasks::tests::state();
+        // Before #749 sccache was on by Loft's default, which saved nothing: those projects are now off.
+        assert!(!sccache_on(&st, "on-by-default"));
+        // A project whose user turned it on saved `on`, and keeps it; one turned off stays off.
+        set(&st, "turned-on", SCCACHE, &serde_json::json!("off"), None).unwrap();
+        set(&st, "turned-on", SCCACHE, &serde_json::json!("on"), None).unwrap();
+        set(&st, "turned-off", SCCACHE, &serde_json::json!("off"), None).unwrap();
+        assert!(sccache_on(&st, "turned-on") && !sccache_on(&st, "turned-off"));
     }
 
     #[test]
