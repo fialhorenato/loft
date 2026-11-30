@@ -8138,12 +8138,12 @@ pub(crate) mod tests {
         d.state = "planned".into();
         assert_eq!(crate::delivery::delivery_json(&st, &d)["actions_minutes"], Value::Null, "not before it starts");
 
-        // macOS or Windows jobs: the card and the done summary say what they used up of the owner's included minutes too.
+        // macOS or Windows jobs: the card and the done summary say what they used up of the Billing account's Included usage too.
         d.state = "running".into();
         d.actions_runs.insert("1".into(), crate::actions::RunMinutes { attempt: 1, minutes: 7, done: true, weighted: 28 });
         let shown = crate::delivery::delivery_json(&st, &d);
         assert_eq!((&shown["actions_minutes"], &shown["actions_weighted"]), (&json!(7), &json!(28)));
-        assert_eq!(crate::delivery::minutes_line(&d).unwrap(), "GitHub Actions: 7 min of jobs on its spec branch `spec/1-x` (28 of the owner's included minutes: macOS jobs count 10×, Windows 2×).");
+        assert_eq!(crate::delivery::minutes_line(&d).unwrap(), "GitHub Actions: 7 min of jobs on its spec branch `spec/1-x` (28 Linux minutes of the Billing account's Included usage: macOS jobs count 10.3×, Windows 1.67×).");
     }
 
     // ---- Ticket reviewers (#463) ----
