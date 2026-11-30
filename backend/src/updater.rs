@@ -163,6 +163,10 @@ async fn install(root: &Path) -> Result<()> {
     if !cfg!(debug_assertions) {
         cargo.push("--release");
     }
+    // Voice (whisper.cpp) needs CMake and libclang to build: only where they are, so an update never fails for lack of them.
+    // The script prints the feature flag, or nothing (a Mac, or a machine without the tools).
+    let voice = run(root, "bash", &["scripts/voice-feature.sh"]).await.unwrap_or_default();
+    cargo.extend(voice.split_whitespace());
     run(&root.join("backend"), "cargo", &cargo).await?;
     let frontend = root.join("frontend");
     let (pm, pre) = pnpm(&frontend).await?;

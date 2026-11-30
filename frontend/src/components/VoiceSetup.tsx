@@ -8,7 +8,7 @@ import { Bars, record, type Recorder } from "./Talk";
 import { cx, fmtBytes } from "../lib/format";
 import { errorText, useAction } from "../lib/useAction";
 import { micBlocked, openTalk, talkSession, type TalkSession } from "../lib/talk";
-import { announced, failedText, failedTitle, isSlow, MODEL_NAME, modelSize, OPEN_VOICE_SETUP, timeLeft, VOICE_CHANGED } from "../lib/voiceSetup";
+import { announced, failedText, unavailableText, failedTitle, isSlow, MODEL_NAME, modelSize, OPEN_VOICE_SETUP, timeLeft, VOICE_CHANGED } from "../lib/voiceSetup";
 
 /** One dialog for the whole page, opened by `openVoiceSetup`: Talk's mic and Settings. */
 export function VoiceSetup() {
@@ -56,6 +56,8 @@ function SetupDialog({ agent, close }: { agent: string | null; close: () => void
     <Dialog title="Set up voice" size="lg" onClose={close} className="flex min-h-[420px] flex-col gap-4 p-5 max-sm:min-h-0">
       {!w || !step ? (
         <div aria-busy className="h-40 animate-pulse rounded-xl bg-white/[0.05]" />
+      ) : w.state === "unavailable" ? (
+        <Unavailable w={w} close={close} />
       ) : step === "choose" ? (
         <Choose w={w} model={model} setModel={setModel} pending={act.busy} error={act.error} start={() => start(model)} close={close} />
       ) : step === "download" ? (
@@ -64,6 +66,22 @@ function SetupDialog({ agent, close }: { agent: string | null; close: () => void
         <Try close={close} agent={agent} />
       )}
     </Dialog>
+  );
+}
+
+/** This build has no voice engine (it needs CMake and LLVM to build): say why and what to run, not a download that can't work. */
+function Unavailable({ w, close }: { w: Whisper; close: () => void }) {
+  return (
+    <>
+      <div className="space-y-1.5">
+        <h2 className="text-[18px] font-medium tracking-tight">Voice is off on this machine</h2>
+        <p className="text-[13.5px] text-fg-2">{unavailableText(w.reason)}</p>
+      </div>
+      <div className="mt-auto flex items-center gap-2">
+        <span className="flex-1" />
+        <button className="btn" onClick={close}>Close</button>
+      </div>
+    </>
   );
 }
 

@@ -122,12 +122,12 @@ else
   tip "then open a new terminal so cargo is on your PATH."
 fi
 
-# Windows and Linux transcribe voice with whisper.cpp, which the backend compiles (docs/voice.md): it needs CMake,
-# a C++ compiler and libclang. A Mac uses Apple's model and needs none of them.
+# Windows and Linux transcribe voice with whisper.cpp, which the backend compiles when it can (docs/voice.md): it needs
+# CMake, a C++ compiler and libclang. Without them Loft still builds, with voice off. A Mac needs none of them.
 if [ "$MACOS" = 0 ]; then
-  if command -v cmake >/dev/null; then ok "CMake"; else fail "CMake is missing (it builds the voice engine)"; tip "Run: $(pkg cmake)"; fi
+  if command -v cmake >/dev/null; then ok "CMake"; else warn "CMake is missing (it builds the voice engine: voice stays off without it)"; tip "Run: $(pkg cmake)"; fi
   if command -v c++ >/dev/null || command -v g++ >/dev/null || command -v clang++ >/dev/null; then ok "C++ compiler"
-  else fail "A C++ compiler is missing (it builds the voice engine)"; tip "Run: $(pkg build-essential)   (g++ and make)"; fi
+  else warn "A C++ compiler is missing (it builds the voice engine: voice stays off without it)"; tip "Run: $(pkg build-essential)   (g++ and make)"; fi
   if command -v llvm-config >/dev/null || ls /usr/lib/llvm-*/lib/libclang*.so* /usr/lib*/libclang*.so* >/dev/null 2>&1; then ok "libclang"
   else warn "libclang wasn't found (the voice engine's bindings need it)"; tip "Run: $(pkg libclang-dev)   (Fedora: clang-devel)"; fi
 fi
@@ -244,8 +244,12 @@ build_frontend() { cd frontend && { [ -d node_modules ] || fe_install; } && fe r
 if spin "Building the web app" build_frontend; then ok "web app"
 else fail "web app build failed"; show_log; tip "To see everything: cd ${HERE}frontend && pnpm install && pnpm run build"; exit 1; fi
 [ -x "$BIN" ] && label="Building loft" || label="Building loft ${D}(the first build takes a few minutes)${N}"
-if spin "$label" bash -c 'cd backend && cargo build --release'; then ok "loft"
-else fail "loft build failed"; show_log; tip "To see everything: cd ${HERE}backend && cargo build --release"; exit 1; fi
+# Voice is built in only where CMake and libclang are (scripts/voice-feature.sh); without them Loft builds and says so.
+. scripts/voice-feature.sh
+VOICE=$(voice_args 2>/dev/null)
+if spin "$label" bash -c "cd backend && cargo build --release $VOICE"; then ok "loft"
+else fail "loft build failed"; show_log; tip "To see everything: cd ${HERE}backend && cargo build --release $VOICE"; exit 1; fi
+[ "$MACOS" = 1 ] || [ -n "$VOICE" ] || warn "Voice is off: it needs CMake and LLVM. Install them (above), then run ./setup.sh again."
 # Voice in the browser is transcribed on the Mac by LoftKit's helper (spec #493); without it, voice says why it's off.
 if [ "$MACOS" = 1 ]; then
   if spin "Building the voice transcriber" bash -c 'cd ios/LoftKit && swift build -c release --product loft-transcribe'; then ok "voice transcriber"
