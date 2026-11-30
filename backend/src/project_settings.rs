@@ -561,6 +561,23 @@ pub async fn get(State(state): State<AppState>, Query(q): Query<ProjectQuery>) -
     Ok(Json(view(&state, &project)))
 }
 
+/// Whether another project that still exists has sccache on. A project whose folder is gone no longer counts, and
+/// its saved `on` is dropped.
+fn sccache_shared(state: &AppState, project: &str) -> Result<bool, String> {
+    let mut shared = false;
+    for p in state.db.projects_with_setting(SCCACHE, &json!("on")).map_err(|e| e.to_string())? {
+        if p.trim() == project.trim() {
+            continue;
+        }
+        if crate::repos::project_problem(state, &p).is_some() {
+            state.db.delete_project_setting(&p, SCCACHE).map_err(|e| e.to_string())?;
+        } else {
+            shared = true;
+        }
+    }
+    Ok(shared)
+}
+
 #[derive(Deserialize)]
 pub struct Change {
     project: String,
@@ -595,8 +612,7 @@ async fn save(state: &AppState, project: &str, key: &str, value: &Value, by: Opt
     // Turned on: the shared cache starts empty, so nothing built before it is trusted (#757). Not while another
     // project's agents build through it: it's already shared with them, and a reset would break their builds.
     if key.trim() == SCCACHE && value.as_str().is_some_and(|v| v.trim() == "on") && !sccache_on(state, project) {
-        let others = state.db.projects_with_setting(SCCACHE, &json!("on")).map_err(|e| e.to_string())?;
-        if others.iter().all(|p| p.trim() == project.trim()) {
+        if !sccache_shared(state, project)? {
             crate::sccache::reset(state.settings.dir()).await;
         }
     }
@@ -766,4 +782,26 @@ pub async fn lead_change(state: &AppState, me: &Agent, args: &Value) -> Result<S
     }
     save(state, &project, key, &args["value"], Some(me)).await?;
     Ok(project)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_removed_project_with_sccache_on_is_not_another_project_using_it() {
+        let st = crate::planning::tests::state();
+        let root = st.settings.boot().projects_dir.clone();
+        let on = ProjectSetting { value: json!("on"), changed_by: String::new(), changed_by_name: String::new(), changed_at: String::new() };
+        for p in ["gone", "here", "me"] {
+            st.db.set_project_setting(p, SCCACHE, &on).unwrap();
+        }
+        std::fs::create_dir_all(root.join("here")).unwrap();
+        // "here" exists, so it's shared; "gone" has no folder.
+        assert!(sccache_shared(&st, "me").unwrap());
+        assert_eq!(st.db.projects_with_setting(SCCACHE, &json!("on")).unwrap().len(), 2, "the removed project's row is gone");
+        std::fs::remove_dir_all(root.join("here")).unwrap();
+        assert!(!sccache_shared(&st, "me").unwrap(), "only a removed project had it on");
+        assert_eq!(st.db.projects_with_setting(SCCACHE, &json!("on")).unwrap(), vec!["me".to_string()]);
+    }
 }
