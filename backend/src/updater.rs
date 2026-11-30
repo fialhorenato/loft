@@ -90,14 +90,18 @@ const VOICE_WHY: &str = "Rebuilding with the new voice setting";
 pub fn claim(state: &AppState, voice: bool) -> Option<UpdateStatus> {
     let (before, now) = {
         let mut s = state.update.lock().unwrap();
-        if s.phase == Phase::Updating {
+        // Restart: a build is done and waits for agents, then the process execs it. Another build would replace it.
+        if matches!(s.phase, Phase::Updating | Phase::Restart) {
             return None;
         }
         let before = s.clone();
         if voice {
             *s = UpdateStatus { phase: Phase::Updating, current: short(BUILT_FROM), why: Some(VOICE_WHY.into()), since: Some(now_rfc3339()), ..Default::default() };
         } else {
+            // Not a failed voice build's error or reason any more.
             s.phase = Phase::Updating;
+            s.error = None;
+            s.why = None;
         }
         (before, s.clone())
     };
@@ -498,6 +502,15 @@ mod tests {
         super::release(&st, before);
         assert_eq!(st.update.lock().unwrap().phase, super::Phase::UpToDate);
         assert!(super::claim(&st, false).is_some(), "free again");
+        // A build is done and waits for agents to finish: nothing builds over it.
+        st.update.lock().unwrap().phase = super::Phase::Restart;
+        assert!(super::claim(&st, true).is_none(), "a voice request during the restart wait");
+        assert!(super::claim(&st, false).is_none());
+        // An update after a failed voice build doesn't wear its error.
+        *st.update.lock().unwrap() = super::UpdateStatus { phase: super::Phase::Error, error: Some("boom".into()), why: Some(super::VOICE_WHY.into()), ..Default::default() };
+        assert!(super::claim(&st, false).is_some());
+        let s = st.update.lock().unwrap().clone();
+        assert_eq!((s.error, s.why), (None, None));
     }
 
     #[test]
