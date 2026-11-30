@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { sectionTitle, onVoiceChanged, VOICE_CHANGED, announced, isDownloading, isSlow, sentence, modelSize, needsSetup, timeLeft } from "../src/lib/voiceSetup.ts";
+import { sectionTitle, onVoiceChanged, VOICE_CHANGED, announced, isDownloading, isSlow, sentence, failedText, modelSize, needsSetup, timeLeft } from "../src/lib/voiceSetup.ts";
 import type { VoiceStatus, Whisper } from "../src/lib/api.ts";
 
 const base = { speech: { ready: false, text: "" }, cleanup: { on_device: false, text: "" } };
@@ -33,7 +33,8 @@ test("time left and a slow download", () => {
 });
 
 test("a reason starts with a capital", () => {
-  assert.equal(sentence("the download stalled"), "The download stalled");
+  assert.equal(sentence("the download stalled"), "The download stalled.");
+  assert.equal(sentence("couldn't reach the server."), "Couldn't reach the server.");
   assert.equal(sentence(undefined), "");
 });
 
@@ -64,4 +65,12 @@ test("only the voice entry follows the machine", () => {
   assert.equal(sectionTitle("voice", "Voice on this Mac", true), "Voice on this machine");
   assert.equal(sectionTitle("voice", "Voice on this Mac", false), "Voice on this Mac");
   assert.equal(sectionTitle("push", "Push notifications", true), "Push notifications");
+});
+
+test("a failed download reads as two sentences, and only says it resumes when a part was kept", () => {
+  assert.equal(failedText("the download stalled"), "The download stalled. Try again picks up where it stopped.");
+  assert.equal(
+    failedText("the downloaded file's checksum doesn't match, so it was thrown away"),
+    "The downloaded file's checksum doesn't match, so it was thrown away. Try again starts the download over.",
+  );
 });

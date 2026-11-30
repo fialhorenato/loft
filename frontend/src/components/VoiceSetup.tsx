@@ -8,7 +8,7 @@ import { Bars, record, type Recorder } from "./Talk";
 import { cx, fmtBytes } from "../lib/format";
 import { errorText, useAction } from "../lib/useAction";
 import { micBlocked, openTalk, talkSession, type TalkSession } from "../lib/talk";
-import { announced, isSlow, sentence, MODEL_NAME, modelSize, OPEN_VOICE_SETUP, timeLeft, VOICE_CHANGED } from "../lib/voiceSetup";
+import { announced, failedText, isSlow, MODEL_NAME, modelSize, OPEN_VOICE_SETUP, timeLeft, VOICE_CHANGED } from "../lib/voiceSetup";
 
 /** One dialog for the whole page, opened by `openVoiceSetup`: Talk's mic and Settings. */
 export function VoiceSetup() {
@@ -134,7 +134,7 @@ function Download({ w, model, start, pending, error, close, refresh, back }: { w
     <>
       <div className="space-y-1.5">
         <h2 className="text-[18px] font-medium tracking-tight">{failed ? "The download didn't finish" : "Downloading the voice model"}</h2>
-        <p className="text-[13.5px] text-fg-2">{failed ? `${sentence(w.reason)} Try again picks up where it stopped.` : "Closing this doesn't stop it. Come back to see it finish."}</p>
+        <p className="text-[13.5px] text-fg-2">{failed ? failedText(w.reason) : "Closing this doesn't stop it. Come back to see it finish."}</p>
       </div>
       <div className="space-y-2">
         <div role="progressbar" aria-label="Download" aria-valuemin={0} aria-valuemax={100} aria-valuenow={announced(w.progress)} className="h-2.5 overflow-hidden rounded-full bg-white/[0.08]">
