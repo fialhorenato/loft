@@ -599,7 +599,7 @@ async fn billed_minutes(state: &AppState, org: &str, now: DateTime<Utc>) -> anyh
 
 /// `org`'s public repos on GitHub, as lowercase `org/name`: listed again only once those kept are `META_HOURS` old.
 async fn public_repos(state: &AppState, org: &str, now: DateTime<Utc>) -> anyhow::Result<BTreeSet<String>> {
-    let mut a = accounts(state).remove(org).unwrap_or_default();
+    let a = accounts(state).remove(org).unwrap_or_default();
     if at(&a.public_at).is_some_and(|t| now - t < chrono::Duration::hours(META_HOURS)) {
         return Ok(a.public);
     }
@@ -612,6 +612,8 @@ async fn public_repos(state: &AppState, org: &str, now: DateTime<Utc>) -> anyhow
             break;
         }
     }
+    // Loaded again: a plan picked or a line noted while the pages were read stays.
+    let mut a = accounts(state).remove(org).unwrap_or_default();
     (a.public, a.public_at) = (public.clone(), now.to_rfc3339());
     save_account(state, org, &a);
     Ok(public)
@@ -1273,6 +1275,27 @@ mod tests {
         follow(&st, now).await;
         let o = account(&accounts_now(&st).await, "bigco").clone();
         assert_eq!((&o["minutes"], &o["source"]), (&json!(1158), &json!("billing")));
+    }
+
+    #[tokio::test]
+    async fn a_plan_picked_while_an_orgs_public_repos_are_listed_stays_picked() {
+        let st = crate::tasks::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        project(&st, "big", Some("https://github.com/bigco/big"));
+        repo_on(&fake, "bigco/big", true, "Organization", &[(1, &[60])]);
+        fake.route("GET", "/orgs/bigco/repos", 200, json!([{ "name": "site" }]));
+        fake.slow("GET", "/orgs/bigco/repos", std::time::Duration::from_millis(600));
+        fake.route("GET", "/organizations/bigco/settings/billing/usage", 200, json!({ "usageItems": [] }));
+        let picking = async {
+            while fake.seen("/orgs/bigco/repos").is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            pick(&st, "bigco", json!({ "plan": "enterprise" })).await.unwrap();
+        };
+        tokio::join!(follow(&st, Utc::now()), picking);
+        let a = &accounts(&st)["bigco"];
+        assert_eq!(a.plan, Some(Plan::Enterprise), "the pick made while the pages were read");
+        assert_eq!(a.public, BTreeSet::from(["bigco/site".to_string()]));
     }
 
     #[tokio::test]
