@@ -367,8 +367,8 @@ function Workspaces({ idleHours, onIdleHours }: { idleHours: number; onIdleHours
         {s && (
           <p className="text-[12.5px] text-fg-2">
             {s.sccache.installed
-              ? `Rust build cache (sccache, shared by agents): ${fmtBytes(s.sccache.bytes)} of ${fmtBytes(s.sccache.limit_bytes)}`
-              : "Rust build cache: sccache isn't installed. Install it with brew install sccache and agents share compiled Rust dependencies."}
+              ? `Rust build cache (sccache, shared by agents): ${fmtBytes(s.sccache.bytes)} of ${fmtBytes(s.sccache.limit_bytes)}. Off unless a project turns it on in its Project settings.`
+              : "Rust build cache: sccache isn't installed. Install it with brew install sccache, then turn it on in a project's Project settings."}
           </p>
         )}
         {err && <Callout tone="bad" icon={<TriangleAlert />}>{err}</Callout>}

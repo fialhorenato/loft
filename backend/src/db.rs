@@ -1907,6 +1907,14 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
     }
 
+    /// The projects whose `key` is saved as `value`.
+    pub fn projects_with_setting(&self, key: &str, value: &Value) -> Result<Vec<String>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT project FROM project_settings WHERE key = ?1 AND value = ?2")?;
+        let rows = st.query_map(params![key, serde_json::to_string(value)?], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+    }
+
     pub fn set_project_setting(&self, project: &str, key: &str, s: &ProjectSetting) -> Result<()> {
         let c = self.0.lock().unwrap();
         c.execute(

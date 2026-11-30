@@ -67,9 +67,11 @@ pub const COMMENT_APPROVAL: &str = "comment_approval";
 pub const MERGE_METHOD: &str = "merge_method";
 /// Loft's merge method, when the repo allows it.
 const SQUASH: &str = "squash";
-/// The GitHub publishing settings' choices, from what keeps the most in Loft to what sends the most to GitHub. Only
-/// the user widens them: a Lead could be talked into it by a comment mirrored from GitHub (#467).
-const USER_WIDENS: &[(&str, &[&str])] = &[(AUTO_PUBLISH, &["off", "on"]), (COMMENT_APPROVAL, &["ask", "own", "all"])];
+/// The settings only the user widens, each with its choices from narrowest to widest: the GitHub publishing ones,
+/// which a Lead could be talked into by a comment mirrored from GitHub (#467), and the shared build cache, where one
+/// agent's build can change what another's gets (#749).
+const USER_WIDENS: &[(&str, &[&str])] =
+    &[(AUTO_PUBLISH, &["off", "on"]), (COMMENT_APPROVAL, &["ask", "own", "all"]), (SCCACHE, &["off", "on"])];
 /// The team defaults, each with the agent field it sets.
 const TEAM: &[(&str, &str)] = &[(TEAM_MODEL, "model"), (TEAM_EFFORT, "effort"), (TEAM_SUBAGENT_MODEL, "subagent_model")];
 
@@ -174,12 +176,12 @@ const DEFS: &[Def] = &[
     Def {
         key: SCCACHE,
         label: "Rust build cache",
-        help: "Whether the project's agents build Rust through sccache, sharing compiled dependencies with the other agents. It's used only once sccache is installed; it counts from each agent's next run.",
+        help: "Whether the project's agents build Rust through sccache, sharing compiled dependencies with the other agents. Agents share one build cache, so one agent's build can change what another's gets. Off until you turn it on; it's used only once sccache is installed, and counts from each agent's next run.",
         choices: &[
-            ("on", "On", "Agents share compiled Rust dependencies through sccache."),
             ("off", "Off", "Agents build Rust without sccache."),
+            ("on", "On", "Agents share compiled Rust dependencies through one sccache cache."),
         ],
-        default: "on",
+        default: "off",
         kind: Kind::Choice,
     },
     Def {
@@ -309,9 +311,10 @@ pub fn ci_at_the_end(state: &AppState, project: &str) -> bool {
     !project.trim().is_empty() && value_of(state, project, CI_MODE) == AT_THE_END
 }
 
-/// Whether `project`'s agents build Rust through sccache (when it's installed): yes unless the project turned it off.
+/// Whether `project`'s agents build Rust through sccache (when it's installed): no unless the project turned it on.
+/// Only a saved `on` counts, so a project that had it on by Loft's old default is off.
 pub fn sccache_on(state: &AppState, project: &str) -> bool {
-    project.trim().is_empty() || value_of(state, project.trim(), SCCACHE) != "off"
+    !project.trim().is_empty() && value_of(state, project.trim(), SCCACHE) == "on"
 }
 
 /// Whether `project`'s new Loft issues are published to GitHub as they're made: no unless the project turned it on.
@@ -558,6 +561,13 @@ pub async fn get(State(state): State<AppState>, Query(q): Query<ProjectQuery>) -
     Ok(Json(view(&state, &project)))
 }
 
+/// Whether another project that still exists has sccache on. A project whose folder is missing doesn't count, but
+/// its saved `on` stays: the folder may only be unmounted for now.
+fn sccache_shared(state: &AppState, project: &str) -> Result<bool, String> {
+    let others = state.db.projects_with_setting(SCCACHE, &json!("on")).map_err(|e| e.to_string())?;
+    Ok(others.iter().any(|p| p.trim() != project.trim() && crate::repos::project_problem(state, p).is_none()))
+}
+
 #[derive(Deserialize)]
 pub struct Change {
     project: String,
@@ -589,6 +599,13 @@ pub async fn put(State(state): State<AppState>, Json(c): Json<Change>) -> ApiRes
 /// for the merge method.
 async fn save(state: &AppState, project: &str, key: &str, value: &Value, by: Option<&Agent>) -> Result<(), String> {
     on_github(state, project, key, value).await?;
+    // Turned on: the shared cache starts empty, so nothing built before it is trusted (#757). Not while another
+    // project's agents build through it: it's already shared with them, and a reset would break their builds.
+    if key.trim() == SCCACHE && value.as_str().is_some_and(|v| v.trim() == "on") && !sccache_on(state, project) {
+        if !sccache_shared(state, project)? {
+            crate::sccache::reset(state.settings.dir()).await;
+        }
+    }
     set(state, project, key, value, by)?;
     if key.trim() == MERGE_METHOD {
         crate::prs::merge_method_changed(state, project).await;
@@ -648,7 +665,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "set_project_setting",
-            "description": "As a project's Lead: change one of its Project settings, only once the user said yes to that change. Loft records you as who changed it, and when, on the project's settings page. Settings: `ci_mode` is `per_ticket` (each ticket closes only once its CI is green, the default) or `at_the_end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready); it never changes which workflows GitHub runs. `base_branch` is one of the repo's branches, the one the next spec PRs and standalone tickets start from and merge into, or empty for the repo's default branch on GitHub (the default); Deliveries already under way keep theirs. `ticket_reviewers` lists the roles that review each ticket of a Delivery, from `qa`, `security` and `code_reviewer` (default `qa` and `security`; the Code reviewer always does the final review of the spec PR, and on, it also reviews each ticket); a role with no agent on the team is skipped. `max_rounds` is how many rounds of changes a ticket, or the final review, gets before the Delivery waits for the user, from 1 to 5 (default 3), counted from the next round on. `ci_grace_minutes` is how many minutes a commit with no check at all waits for one when the repo has workflows before Loft takes it as \"no CI ran\", from 1 to 120 (default 10). `team_model`, `team_effort` and `team_subagent_model` are what new agents of the project start on: a model (`sonnet`, `opus`, `fable`, `haiku`), an effort (`low`, `medium`, `high`, `xhigh`, `max`) and the model their subagents run on, or empty for each agent's own (the default); the agents the team has keep theirs until the user applies them to the team on the settings page. `sccache` is `on` (the default) or `off`: whether the project's agents build Rust through the shared sccache. `auto_publish` is `off` (the default) or `on`: whether each new Loft issue of the project becomes a GitHub issue as it's made. `comment_approval` is which comments on the project's GitHub issues go straight to GitHub: `ask` (every one waits for the user's approval, the default), `own` (the user's go straight, agents' wait) or `all`. You can only narrow these two (`auto_publish` to `off`, `comment_approval` toward `ask`): only the user widens them, on the project's settings page. `merge_method` is how Merge on the project's pull request cards merges: `squash` (the default), `merge` or `rebase`, only one the repo allows on GitHub.",
+            "description": "As a project's Lead: change one of its Project settings, only once the user said yes to that change. Loft records you as who changed it, and when, on the project's settings page. Settings: `ci_mode` is `per_ticket` (each ticket closes only once its CI is green, the default) or `at_the_end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready); it never changes which workflows GitHub runs. `base_branch` is one of the repo's branches, the one the next spec PRs and standalone tickets start from and merge into, or empty for the repo's default branch on GitHub (the default); Deliveries already under way keep theirs. `ticket_reviewers` lists the roles that review each ticket of a Delivery, from `qa`, `security` and `code_reviewer` (default `qa` and `security`; the Code reviewer always does the final review of the spec PR, and on, it also reviews each ticket); a role with no agent on the team is skipped. `max_rounds` is how many rounds of changes a ticket, or the final review, gets before the Delivery waits for the user, from 1 to 5 (default 3), counted from the next round on. `ci_grace_minutes` is how many minutes a commit with no check at all waits for one when the repo has workflows before Loft takes it as \"no CI ran\", from 1 to 120 (default 10). `team_model`, `team_effort` and `team_subagent_model` are what new agents of the project start on: a model (`sonnet`, `opus`, `fable`, `haiku`), an effort (`low`, `medium`, `high`, `xhigh`, `max`) and the model their subagents run on, or empty for each agent's own (the default); the agents the team has keep theirs until the user applies them to the team on the settings page. `sccache` is `off` (the default) or `on`: whether the project's agents build Rust through the shared sccache, one cache all agents share. `auto_publish` is `off` (the default) or `on`: whether each new Loft issue of the project becomes a GitHub issue as it's made. `comment_approval` is which comments on the project's GitHub issues go straight to GitHub: `ask` (every one waits for the user's approval, the default), `own` (the user's go straight, agents' wait) or `all`. You can only narrow these three (`sccache` and `auto_publish` to `off`, `comment_approval` toward `ask`): only the user widens them, on the project's settings page. `merge_method` is how Merge on the project's pull request cards merges: `squash` (the default), `merge` or `rebase`, only one the repo allows on GitHub.",
             "inputSchema": { "type": "object", "properties": {
                 "project": { "type": "string", "description": "The project; your main project when omitted." },
                 "key": { "type": "string", "description": "The setting, like `ci_mode`." },
@@ -748,11 +765,32 @@ pub async fn lead_change(state: &AppState, me: &Agent, args: &Value) -> Result<S
         if args["value"].as_str().and_then(rank).zip(rank(&now)).is_some_and(|(new, now)| new > now) {
             let label = def(key).map_or(key, |d| d.label);
             return Err(format!(
-                "Only the user sends more of {project} to GitHub: {label} is {} and you can only narrow it. Ask the user to change it on {project}'s Project settings page.",
+                "Only the user widens {project}'s {label}: it is {} and you can only narrow it. Ask the user to change it on {project}'s Project settings page.",
                 quoted(&now)
             ));
         }
     }
     save(state, &project, key, &args["value"], Some(me)).await?;
     Ok(project)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_removed_project_with_sccache_on_is_not_another_project_using_it() {
+        let st = crate::planning::tests::state();
+        let root = st.settings.boot().projects_dir.clone();
+        let on = ProjectSetting { value: json!("on"), changed_by: String::new(), changed_by_name: String::new(), changed_at: String::new() };
+        for p in ["gone", "here", "me"] {
+            st.db.set_project_setting(p, SCCACHE, &on).unwrap();
+        }
+        std::fs::create_dir_all(root.join("here")).unwrap();
+        // "here" exists, so it's shared; "gone" has no folder.
+        assert!(sccache_shared(&st, "me").unwrap());
+        std::fs::remove_dir_all(root.join("here")).unwrap();
+        assert!(!sccache_shared(&st, "me").unwrap(), "only a removed project had it on");
+        assert_eq!(st.db.projects_with_setting(SCCACHE, &json!("on")).unwrap().len(), 3, "a missing folder keeps its row: it may be unmounted");
+    }
 }

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { sectionTitle, onVoiceChanged, VOICE_CHANGED, announced, isDownloading, isSlow, sentence, failedText, failedTitle, modelSize, needsSetup, timeLeft } from "../src/lib/voiceSetup.ts";
-import type { VoiceStatus, Whisper } from "../src/lib/api.ts";
+import { sectionTitle, onVoiceChanged, VOICE_CHANGED, announced, isDownloading, isSlow, sentence, failedText, failedTitle, unavailableText, modelSize, needsSetup, timeLeft, installStep, missingTools, stillMissing, isCommand, buildReason, logTail, restartWaits } from "../src/lib/voiceSetup.ts";
+import type { UpdateStatus, VoiceEngine, VoiceStatus, Whisper } from "../src/lib/api.ts";
 
 const base = { speech: { ready: false, text: "" }, cleanup: { on_device: false, text: "" } };
 const whisper = (state: Whisper["state"]): Whisper => ({
@@ -79,4 +79,44 @@ test("a model that won't load is not called a download", () => {
   assert.equal(failedTitle("couldn't load the voice model, so it was thrown away: oom"), "Voice couldn't start");
   assert.equal(failedTitle("the download stalled"), "The download didn't finish");
   assert.match(failedText("couldn't load the voice model, so it was thrown away: oom"), /starts the download over/);
+});
+
+test("a build without the voice engine says why, as a sentence", () => {
+  assert.equal(unavailableText("voice isn't installed in this build. Run ./setup.sh"), "Voice isn't installed in this build. Run ./setup.sh.");
+  assert.equal(unavailableText(undefined), "Voice isn't installed in this build.");
+  assert.equal(needsSetup({ whisper: { state: "unavailable", model: "small", models: [] } } as unknown as VoiceStatus), true);
+});
+
+const engine = (o: Partial<VoiceEngine> = {}): VoiceEngine => ({ on: false, built: false, cmake: true, libclang: true, compiler: true, command: "sudo apt-get install -y cmake", size: "about 850 MB", ...o });
+const update = (o: Partial<UpdateStatus> = {}): UpdateStatus => ({ phase: "up_to_date", current: "abc", latest: null, running_agents: 0, error: null, why: null, ...o });
+
+test("the install step follows the status: tools, ready, building, restarting, failed", () => {
+  assert.equal(installStep(engine({ libclang: false }), update(), false), "tools");
+  assert.equal(installStep(engine(), update(), false), "ready");
+  assert.equal(installStep(engine({ on: true }), update({ phase: "updating" }), false), "building");
+  assert.equal(installStep(engine({ on: true }), update({ phase: "restart" }), false), "restarting");
+  assert.equal(installStep(engine(), null, true), "restarting", "Loft doesn't answer while it restarts");
+  assert.equal(installStep(engine(), update({ phase: "error", error: "error: libclang" }), false), "failed");
+  assert.equal(installStep(engine({ built: true }), update({ phase: "error" }), false), "ready", "an update's error isn't voice's when it is built");
+});
+
+test("missing tools are named, and a command is told from a hint", () => {
+  assert.deepEqual(missingTools(engine({ cmake: false, libclang: false })), ["CMake", "LLVM"]);
+  assert.equal(stillMissing(engine({ libclang: false })), "Still missing: LLVM.");
+  assert.equal(isCommand("sudo dnf install -y cmake"), true);
+  assert.equal(isCommand("winget install -e --id LLVM.LLVM"), true);
+  assert.equal(isCommand("install CMake, a C++ compiler and libclang with your package manager"), false);
+});
+
+test("a failed build says why in a line, then shows the last two lines of its log", () => {
+  assert.equal(buildReason("error: Unable to find libclang"), "The build couldn't find libclang, part of LLVM.");
+  assert.equal(buildReason("failed to run cmake"), "The build couldn't find CMake.");
+  assert.equal(buildReason(null), "The build didn't finish.");
+  assert.equal(logTail("a\nb\n\nc\nd"), "c\nd");
+});
+
+test("the restart says it waits for running agents", () => {
+  assert.equal(restartWaits(update({ phase: "restart", running_agents: 2 })), "Waits for 2 agents to finish their runs.");
+  assert.equal(restartWaits(update({ phase: "restart", running_agents: 1 })), "Waits for 1 agent to finish their runs.");
+  assert.equal(restartWaits(update({ phase: "restart" })), "");
 });

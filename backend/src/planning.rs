@@ -8521,14 +8521,14 @@ pub(crate) mod tests {
         };
         let s = |v: &str| v.to_string();
 
-        // Loft's defaults: each agent its own, and sccache on.
+        // Loft's defaults: each agent its own, and sccache off.
         let Json(v) = read().await.unwrap();
         for key in ["team_model", "team_effort", "team_subagent_model"] {
             let t = one(&v, key);
             assert_eq!((&t["kind"], &t["value"], &t["default"]), (&json!("choice"), &json!(""), &json!("")), "{t}");
             assert_eq!(t["choices"][0]["label"], "Each agent's own");
         }
-        assert_eq!((&one(&v, "sccache")["value"], &one(&v, "sccache")["default"]), (&json!("on"), &json!("on")));
+        assert_eq!((&one(&v, "sccache")["value"], &one(&v, "sccache")["default"]), (&json!("off"), &json!("off")));
         let Json(a) = create(json!({ "name": "Plain", "project": "pteam" })).await.unwrap();
         assert_eq!(fields(a["id"].as_str().unwrap()), (s("sonnet"), s(""), s("")), "no team default: Loft's own");
         // Nothing to apply yet.
@@ -8584,16 +8584,16 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_lead_sets_the_team_defaults_and_sccache_with_the_tool() {
+    async fn the_lead_sets_the_team_defaults_and_turns_sccache_off_with_the_tool() {
         let st = state();
         planner_on(&st, "pteam-lead", None);
         let lead = busy(&st, "Lead", "pteam-lead", "lead");
         let out = settings_tool(&st, &lead, "set_project_setting", json!({ "key": "team_model", "value": "fable" })).await.unwrap();
         assert!(out.contains("- Team model (`team_model`): `fable`. Loft's default: empty. Choices: empty (New agents start on their template's model), `sonnet`"), "{out}");
         let out = settings_tool(&st, &lead, "set_project_setting", json!({ "key": "sccache", "value": "off" })).await.unwrap();
-        assert!(out.contains("- Rust build cache (`sccache`): `off`. Loft's default: `on`. Choices: `on` (Agents share compiled Rust dependencies through sccache), `off` (Agents build Rust without sccache). Changed by Lead at "), "{out}");
-        assert_eq!(settings_tool(&st, &lead, "set_project_setting", json!({ "key": "sccache", "value": "maybe" })).await.unwrap_err(), "Rust build cache takes `on` or `off`.");
-        assert!(!crate::project_settings::sccache_on(&st, "pteam-lead") && crate::project_settings::sccache_on(&st, "other") && crate::project_settings::sccache_on(&st, ""));
+        assert!(out.contains("- Rust build cache (`sccache`): `off`. Loft's default: `off`. Choices: `off` (Agents build Rust without sccache), `on` (Agents share compiled Rust dependencies through one sccache cache). Changed by Lead at "), "{out}");
+        assert_eq!(settings_tool(&st, &lead, "set_project_setting", json!({ "key": "sccache", "value": "maybe" })).await.unwrap_err(), "Rust build cache takes `off` or `on`.");
+        assert!(!crate::project_settings::sccache_on(&st, "pteam-lead") && !crate::project_settings::sccache_on(&st, ""));
         assert_eq!(crate::project_settings::team_defaults(&st, "pteam-lead"), vec![("model", "fable".to_string())]);
     }
 
@@ -8697,7 +8697,7 @@ pub(crate) mod tests {
         // Widening is refused and changes nothing: no comment goes straight to GitHub, no new issue is published.
         for (key, value) in [("comment_approval", "own"), ("comment_approval", "all"), ("auto_publish", "on")] {
             let err = tool(key, value).await.unwrap_err();
-            assert!(err.starts_with("Only the user sends more of gp-lead to GitHub:") && err.contains("Project settings page"), "{err}");
+            assert!(err.starts_with("Only the user widens gp-lead's ") && err.contains("Project settings page"), "{err}");
         }
         assert_eq!((auto_publish(&st, "gp-lead"), comment_approval(&st, "gp-lead")), (false, "ask".to_string()));
         assert!(st.db.project_settings("gp-lead").unwrap().is_empty(), "nothing recorded as changed");
@@ -8707,12 +8707,63 @@ pub(crate) mod tests {
         let _ = user("comment_approval", "all").await.unwrap();
         let _ = user("auto_publish", "on").await.unwrap();
         assert!(tool("comment_approval", " own ").await.unwrap().contains("(`comment_approval`): `own`."));
-        assert_eq!(tool("comment_approval", "all").await.unwrap_err(), "Only the user sends more of gp-lead to GitHub: Comments going to GitHub is `own` and you can only narrow it. Ask the user to change it on gp-lead's Project settings page.");
+        assert_eq!(tool("comment_approval", "all").await.unwrap_err(), "Only the user widens gp-lead's Comments going to GitHub: it is `own` and you can only narrow it. Ask the user to change it on gp-lead's Project settings page.");
         tool("comment_approval", "own").await.unwrap();
         tool("auto_publish", "off").await.unwrap();
         tool("comment_approval", "ask").await.unwrap();
         assert_eq!((auto_publish(&st, "gp-lead"), comment_approval(&st, "gp-lead")), (false, "ask".to_string()));
         assert!(tool("auto_publish", "on").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn only_the_user_turns_the_shared_build_cache_on() {
+        use crate::project_settings::{put, sccache_on};
+        let st = state();
+        planner_on(&st, "sc-lead", None);
+        let lead = busy(&st, "Lead", "sc-lead", "lead");
+        let tool = |value: &str| settings_tool(&st, &lead, "set_project_setting", json!({ "key": "sccache", "value": value }));
+
+        // The Lead can't turn it on, and nothing is recorded.
+        assert_eq!(tool("on").await.unwrap_err(), "Only the user widens sc-lead's Rust build cache: it is `off` and you can only narrow it. Ask the user to change it on sc-lead's Project settings page.");
+        assert!(!sccache_on(&st, "sc-lead"));
+        assert!(st.db.project_settings("sc-lead").unwrap().is_empty(), "nothing recorded as changed");
+
+        // The user turns it on on the page; the Lead can turn it off, but not back on.
+        let _ = put(State(st.clone()), Json(serde_json::from_value(json!({ "project": "sc-lead", "key": "sccache", "value": "on" })).unwrap())).await.unwrap();
+        assert!(sccache_on(&st, "sc-lead"));
+        tool("off").await.unwrap();
+        assert!(!sccache_on(&st, "sc-lead"));
+        assert!(tool("on").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn turning_the_shared_build_cache_on_empties_it_first() {
+        use crate::project_settings::put;
+        let st = state();
+        planner_on(&st, "sc-on", None);
+        let cache = crate::sccache::cache_dir(st.settings.dir());
+        let fill = || {
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(cache.join("entry"), "built before").unwrap();
+        };
+        let user = |value: &str| put(State(st.clone()), Json(serde_json::from_value(json!({ "project": "sc-on", "key": "sccache", "value": value })).unwrap()));
+        fill();
+        let _ = user("on").await.unwrap();
+        assert!(!cache.exists(), "off to on empties it");
+        // On to on, and on to off, leave it.
+        fill();
+        let _ = user("on").await.unwrap();
+        assert!(cache.join("entry").exists());
+        let _ = user("off").await.unwrap();
+        assert!(cache.join("entry").exists());
+
+        // While another project builds through it, turning one more on leaves it: it's already shared.
+        planner_on(&st, "sc-other", None);
+        let _ = put(State(st.clone()), Json(serde_json::from_value(json!({ "project": "sc-other", "key": "sccache", "value": "on" })).unwrap())).await.unwrap();
+        assert!(!cache.exists(), "the first project on empties it");
+        fill();
+        let _ = user("on").await.unwrap();
+        assert!(cache.join("entry").exists(), "not emptied under sc-other's builds");
     }
 
     // ---- Merge method per project (#468) ----

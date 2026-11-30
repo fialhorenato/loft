@@ -183,6 +183,7 @@ fn api_routes() -> Router<AppState> {
         .route("/voice/transcribe", post(voice::transcribe))
         .route("/voice/status", get(voice::status))
         .route("/voice/model", put(whisper::choose).delete(whisper::remove))
+        .route("/voice/engine", get(whisper::engine_status).put(whisper::engine_set))
         .route("/voice/model/download", post(whisper::download))
         .route("/voice/model/cancel", post(whisper::cancel))
         .route("/devices", get(devices::list).post(devices::register))
@@ -299,6 +300,8 @@ async fn serve() -> anyhow::Result<()> {
             tracing::warn!("GitHub settings migration: {e}");
         }
     }
+    // The cache that filled while sccache was on by default isn't trusted (#757).
+    sccache::reset_once(state.settings.dir()).await;
     // Before any run starts: the runs Deliveries were waiting on were lost with the last process.
     delivery::stall_lost_runs(&state);
     tokio::spawn(agents::scheduler(state.clone()));
