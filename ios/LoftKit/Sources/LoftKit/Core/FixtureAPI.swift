@@ -250,6 +250,12 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             ]
             agentList[0].queuedMessages = [15]
         }
+        // `-fixture-queued-agent`: another agent's message also waits in that queue (#743).
+        if args.contains("-fixture-queued-agent") {
+            msgs["orch", default: []].append(m(16, "orch", "user", "text", "Rebased #41 on main; please re-run the checks.", 0.5,
+                                               meta: ["from_agent": ["id": "be", "name": "Backend Agent"]]))
+            agentList[0].queuedMessages = (agentList[0].queuedMessages ?? []) + [16]
+        }
         perms = [
             PermissionRequest(id: "p1", agentId: "ios", source: "prompt", toolName: "Bash", input: ["command": "xcodebuild test -scheme Loft"],
                               reason: nil, rule: "Bash(xcodebuild *)", status: "pending", createdAt: ago(4)),
@@ -732,6 +738,20 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             agentList[i].queuedMessages?.removeAll { $0 == messageId }
             if let j = msgs[agentId]?.firstIndex(where: { $0.id == messageId }), case .object(var o)? = msgs[agentId]![j].meta ?? .object([:]) {
                 o["cancelled"] = true
+                msgs[agentId]![j].meta = .object(o)
+            }
+            return true
+        }
+    }
+    /// `-fixture-run-ending`: the run takes no more input, so Send now leaves the message queued.
+    public func sendQueuedNow(agentId: String, messageId: Int64) async throws -> Bool {
+        try check()
+        if ProcessInfo.processInfo.arguments.contains("-fixture-run-ending") { return false }
+        return locked {
+            guard let i = agentList.firstIndex(where: { $0.id == agentId }), agentList[i].queuedMessages?.contains(messageId) == true else { return false }
+            agentList[i].queuedMessages?.removeAll { $0 == messageId }
+            if let j = msgs[agentId]?.firstIndex(where: { $0.id == messageId }), case .object(var o)? = msgs[agentId]![j].meta ?? .object([:]) {
+                o["sent_now"] = true
                 msgs[agentId]![j].meta = .object(o)
             }
             return true

@@ -300,6 +300,8 @@ async fn serve() -> anyhow::Result<()> {
             tracing::warn!("GitHub settings migration: {e}");
         }
     }
+    // The cache that filled while sccache was on by default isn't trusted (#757).
+    sccache::reset_once(state.settings.dir()).await;
     // Before any run starts: the runs Deliveries were waiting on were lost with the last process.
     delivery::stall_lost_runs(&state);
     tokio::spawn(agents::scheduler(state.clone()));

@@ -31,6 +31,15 @@ final class MessageQueueTests: XCTestCase {
         XCTAssertFalse(msg().isCancelled)
     }
 
+    /// #743: a message Send now delivered into the run is marked sent now, from the web's `meta.sent_now` too.
+    func testAMessageSentNowIsMarkedSentNow() throws {
+        let m = try JSONCoding.decoder.decode(ChatMessage.self, from: Data(#"{"id":7,"agent_id":"dev","run_id":null,"role":"user","kind":"text","content":"Add a dark mode toggle","meta":{"sent_now":true},"created_at":"2026-11-24T12:00:00+00:00"}"#.utf8))
+        XCTAssertTrue(m.isSentNow)
+        XCTAssertEqual(QueueMark(m, in: try agent(queued: [])), .sentNow)
+        XCTAssertEqual(QueueMark(m, in: try agent(queued: [7])), .queued, "the queue wins while it holds it")
+        XCTAssertFalse(msg().isSentNow)
+    }
+
     func testCopyToBoxPutsTheTextAfterAnyDraft() {
         XCTAssertEqual(QueueMark.copiedToBox("", msg()), "Add a dark mode toggle")
         XCTAssertEqual(QueueMark.copiedToBox("  \n", msg()), "Add a dark mode toggle")

@@ -48,6 +48,9 @@ public protocol LoftAPI: Sendable {
     /// `POST /api/agents/{id}/messages/{mid}/cancel`: takes a message back out of the queue; false when the run
     /// already took it.
     func cancelQueued(agentId: String, messageId: Int64) async throws -> Bool
+    /// `POST /api/agents/{id}/messages/{mid}/send-now`: delivers a queued message into the run in progress; false
+    /// when it stays queued because the run takes no more input.
+    func sendQueuedNow(agentId: String, messageId: Int64) async throws -> Bool
     /// Bytes in the agent's workspace: what deleting it with the agent frees.
     func workspaceSize(agentId: String) async throws -> Int64
     /// Deletes the agent; with `purgeFiles` its workspace folder too.
@@ -362,6 +365,10 @@ public struct LiveLoftAPI: LoftAPI {
     public func cancelQueued(agentId: String, messageId: Int64) async throws -> Bool {
         struct Ok: Decodable { let ok: Bool }
         return try decode(Ok.self, try await send("POST", "/agents/\(agentId)/messages/\(messageId)/cancel")).ok
+    }
+    public func sendQueuedNow(agentId: String, messageId: Int64) async throws -> Bool {
+        struct Ok: Decodable { let ok: Bool }
+        return try decode(Ok.self, try await send("POST", "/agents/\(agentId)/messages/\(messageId)/send-now")).ok
     }
     public func workspaceSize(agentId: String) async throws -> Int64 {
         struct Size: Decodable { let bytes: Int64 }
