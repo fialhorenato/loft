@@ -552,12 +552,13 @@ pub async fn set_plan(State(state): State<AppState>, Path(account): Path<String>
     if account.is_empty() || account.len() > 39 || !account.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(bad(format!("`{account}` isn't a GitHub account or org.")));
     }
-    let plan = match body["plan"].as_str() {
-        None if body["plan"].is_null() => None,
-        Some("free") => Some(Plan::Free),
-        Some("team") => Some(Plan::Team),
-        Some("enterprise") => Some(Plan::Enterprise),
-        Some("other") => match body["minutes"].as_u64() {
+    // Only an explicit null forgets the pick: a body without `plan` (an old `{ "quota": n }`) is a mistake.
+    let plan = match body.get("plan").map(Value::as_str) {
+        Some(None) if body["plan"].is_null() => None,
+        Some(Some("free")) => Some(Plan::Free),
+        Some(Some("team")) => Some(Plan::Team),
+        Some(Some("enterprise")) => Some(Plan::Enterprise),
+        Some(Some("other")) => match body["minutes"].as_u64() {
             Some(n) if (1..=MAX_MINUTES).contains(&n) => u32::try_from(n).ok().map(|minutes| Plan::Other { minutes }),
             _ => return Err(bad("An `other` plan's Included usage is a whole number of minutes, from 1 to 1,000,000.")),
         },
@@ -996,6 +997,12 @@ mod tests {
         let v = accounts_now(&again).await;
         assert_eq!((&included(&v, "plans")["plan"], &included(&v, "elsewhere")["minutes"]), (&json!("free"), &json!(4500)));
         assert_eq!(included(&v, "plans")["source"], json!("chosen"));
+
+        // A body without `plan`, like an old quota, is refused and keeps the pick.
+        for body in [json!({}), json!({ "quota": 3000 })] {
+            assert_eq!(pick(&again, "plans", body).await.unwrap_err().0, axum::http::StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(included(&accounts_now(&again).await, "plans")["source"], json!("chosen"));
 
         // Null forgets the pick: Free is presumed again.
         let v = pick(&again, "plans", json!({ "plan": null })).await.unwrap();

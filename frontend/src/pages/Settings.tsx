@@ -166,7 +166,8 @@ function AccountUsage({ a, onSaved }: { a: ActionsAccount; onSaved: (v: ActionsA
   const save = useAction();
   const showOther = otherDraft !== null || saved === "other";
   const pick = (plan: string) => {
-    if (plan === "other") return setOtherDraft(savedMinutes || String(inc.minutes));
+    // Left empty: clicking away without typing keeps the plan as it was.
+    if (plan === "other") return setOtherDraft(savedMinutes);
     setOtherDraft(null);
     save.run(async () => onSaved(await api.setActionsPlan(a.account, plan === "" ? null : { plan: plan as Exclude<PlanName, "other"> })));
   };
