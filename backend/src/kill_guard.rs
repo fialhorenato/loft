@@ -166,8 +166,9 @@ struct Dirs {
     goes_on: bool,
     /// An earlier `ln`, `mv`, `cp` or `rm` names a path the guard can't tell (`"$LOCK"`).
     unreadable: bool,
-    /// A function named `cd`, `pushd`, `popd` or `chdir` was defined, or `disable` ran: a `cd` may not be the builtin.
-    shadowed: bool,
+    /// The names of `cd`, `chdir`, `pushd`, `popd` and `eval` a function was defined for, or that `disable` or `enable -n`
+    /// turned off: that one may not be the builtin. `*` when which isn't known.
+    shadowed: Vec<String>,
     /// The shell has `cd`'d (or `pushd`/`popd`'d) since the command began.
     moved: bool,
     /// `CDPATH` is set or exported, or `cdablevars` or `auto_cd` is on: a `cd x` may land somewhere else than `x`.
@@ -280,6 +281,11 @@ impl Dirs {
 
     /// A `cd` that may not run, or not in this shell (`Cmd::maybe`), left the shell in `places` too: they are seen by what
     /// follows, as after a `cd` that fails.
+    /// Whether `name` (`cd`, `eval`…) may not be the builtin: a function was defined for it, or it was disabled.
+    fn shadows(&self, name: &str) -> bool {
+        self.shadowed.iter().any(|s| s == "*" || s == name)
+    }
+
     fn may_stay(&mut self, places: Vec<PathBuf>) {
         self.pending_chain = if self.goes_on { usize::MAX } else { self.chain };
         for a in places {
@@ -558,7 +564,7 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
                 dirs.set_git_env(v);
             }
         }
-        let family = |n: &str| matches!(base(n), "cd" | "chdir" | "pushd" | "popd");
+        let family = |n: &str| matches!(base(n), "cd" | "chdir" | "pushd" | "popd" | "eval");
         // A loop's next pass starts where the last one ended: its body is checked once more when it ends.
         while loops.last().is_some_and(|&(done, _)| done == i) {
             let (done, start) = loops.pop().unwrap();
@@ -589,7 +595,21 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
             // `functions+=(cd :)`: the array holds pairs of a name and a body.
             || all.iter().any(|w| w.strip_prefix("functions+=(").is_some_and(|r| r.trim_end_matches(')').split_whitespace().any(family)))
             || (all.iter().any(|w| w == "autoload") && all.iter().any(|n| family(n)));
-        dirs.shadowed |= defines || all.iter().any(|w| w == "disable");
+        if defines {
+            // Which of them: every one the command names (a body that calls `cd` counts too, as before).
+            let named = all.iter().flat_map(|w| w.trim_start_matches("functions[").trim_start_matches("functions+=(").split([']', ')', ' '])).filter(|n| family(n));
+            dirs.shadowed.extend(named.map(|n| base(n).to_string()));
+        }
+        // `disable -r time` turns off only `time`; a pattern (`disable -m 'c*'`) may be any.
+        if let Some(d) = all.iter().position(|w| w == "disable" || (w == "enable" && all.iter().any(|a| a == "-n"))) {
+            for a in &all[d + 1..] {
+                if a == "-m" || a.contains(['*', '?', '[']) {
+                    dirs.shadowed.push("*".into());
+                } else if !a.starts_with('-') {
+                    dirs.shadowed.push(base(a).to_string());
+                }
+            }
+        }
         if all.iter().any(|w| w == "add-zsh-hook" || w.contains("_functions")) {
             // The shell runs a function by itself (`chpwd_functions=(f)`): where, the guard can't tell.
             out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: all.join(" ") }));
@@ -616,7 +636,7 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
         // `${functions[cd]::=:}`): a `cd` may be shadowed and a body may run anything, so it asks outright.
         if opaque {
             dirs.cd_search = true;
-            dirs.shadowed = true;
+            dirs.shadowed.push("*".into());
             dirs.lose();
             out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: all.join(" ") }));
         }
@@ -812,7 +832,7 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
         // Another program's `cd` doesn't move the shell, for the commands after it too. Nor does another program's `eval`
         // (`env eval`, `/x/eval`, zsh's `command eval`), which runs nothing in the shell: its text is still read, but a `cd`
         // in it only may have moved the shell.
-        let foreign = matches!(name, "cd" | "chdir" | "pushd" | "popd" | "eval") && (dirs.shadowed || !shell_builtin(&all[..all.len() - words.len()], &cmds[i].quoted, &words[0]));
+        let foreign = matches!(name, "cd" | "chdir" | "pushd" | "popd" | "eval") && (dirs.shadows(name) || !shell_builtin(&all[..all.len() - words.len()], &cmds[i].quoted, &words[0]));
         dirs.goes_on |= foreign;
         let maybe = cmds[i].maybe || cmds[i].piped || foreign;
         let before: Vec<PathBuf> = dirs.alts.iter().cloned().chain(dirs.cwd.clone()).collect();
@@ -827,7 +847,7 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
                         dirs.alts.clear();
                         dirs.cd(dirs::home_dir());
                     }
-                    Some((d, _)) if (d != "-" && two_words) || dirs.cd_search || dirs.shadowed => dirs.lose(),
+                    Some((d, _)) if (d != "-" && two_words) || dirs.cd_search || dirs.shadows(name) => dirs.lose(),
                     Some(("-", _)) => {
                         // After a failed `cd` or a `popd` the folder `cd -` goes to may be any the command left.
                         let keep = !dirs.alts.is_empty() || dirs.popped;
@@ -904,7 +924,7 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
                 let left = dirs.left.clone();
                 dirs.popped = true;
                 match dirs.stack.pop() {
-                    _ if !plain || dirs.cd_search || dirs.shadowed => dirs.lose(),
+                    _ if !plain || dirs.cd_search || dirs.shadows(name) => dirs.lose(),
                     // The folder pushed was one the guard lost.
                     Some(None) => dirs.lose(),
                     Some(to) => {
@@ -4376,6 +4396,26 @@ mod tests {
     }
 
     #[test]
+    fn redefining_one_builtin_leaves_the_others_builtins() {
+        let (u, w) = (USER, CLONE);
+        // Another name redefined or disabled: the `cd` is still the shell's, so the reset runs in the user's checkout.
+        for before in ["disable -r time", "disable eval", "pushd() { : }", "popd() { : }", "eval() { : }", "enable -n pushd", "function chdir { : }", "autoload pushd"] {
+            let cmd = format!("{before}; cd {u}; git reset --hard");
+            assert!(!asks_all(&cmd, w).is_empty(), "should ask: {cmd}");
+        }
+        // A function named `eval` runs instead of it: the `cd` in its text doesn't happen.
+        for before in ["eval() { : }", "function eval { : }", "disable eval", "enable -n eval"] {
+            let cmd = format!("{before}; cd {u}; eval 'cd {w}'; git reset --hard");
+            assert!(!asks_all(&cmd, w).is_empty(), "should ask: {cmd}");
+        }
+        // A redefined or disabled `cd` itself, or one the guard can't name, still isn't followed.
+        for before in ["cd() { : }", "disable cd", "enable -n cd", "disable -m 'c*'", "functions[cd]=:"] {
+            let cmd = format!("cd {u}; {before}; cd {w}; pnpm install");
+            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
+        }
+    }
+
+    #[test]
     fn an_eval_another_program_runs_doesnt_move_the_shell() {
         let (u, w) = (USER, CLONE);
         // Nothing runs `cd` in the shell (`env: eval: No such file or directory`), so the reset runs in the user's checkout.
@@ -4483,7 +4523,7 @@ mod tests {
             // A `cd` redefined, or disabled.
             format!("cd() {{ :; }}; cd {w}; pnpm install"),
             format!("function cd {{ :; }}; cd {w}; pnpm install"),
-            format!("function cd {{ :; }}; pushd {w}; pnpm install"),
+            format!("function pushd {{ :; }}; pushd {w}; pnpm install"),
             format!("pushd() {{ :; }}; pushd {w}; pnpm install"),
             format!("function cd() {{ :; }}; cd {w}; pnpm install"),
             format!("{{ cd() {{ :; }} }}; cd {w}; pnpm install"),
