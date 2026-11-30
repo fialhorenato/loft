@@ -647,7 +647,7 @@ export type GithubBudget = {
 export type IncludedUsage = { plan: PlanName; minutes: number; dollars: number; source: "github" | "chosen" | "presumed" };
 
 /** A Billing account's (org or account) GitHub Actions minutes this month, in UTC, as Linux minutes and dollars: the
- *  minutes GitHub's usage summary took off the org's Included usage, its private repos' (`billing`, when the token has
+ *  minutes GitHub's billing took off the org's Included usage, its private repos' (`billing`, when the token has
  *  `admin:org`), or the sum of its private repos Loft knows
  *  (`repos`), against its Included usage, which resets at `resets_at`. */
 export type ActionsAccount = {
@@ -668,7 +668,15 @@ export type ActionsAccount = {
   repos: { repo: string; minutes: number; private: boolean }[];
 };
 
-export type ActionsAccounts = { month: string; accounts: ActionsAccount[] };
+/** The Billing accounts' months, with the plans to pick and their Included usage, a Linux minute's price and the
+ *  runners' weights in words ("macOS jobs count 10.3×, Windows 1.67×"). An older server doesn't send the last three. */
+export type ActionsAccounts = {
+  month: string;
+  accounts: ActionsAccount[];
+  plans?: { plan: Exclude<PlanName, "other">; minutes: number; dollars: number }[];
+  linux_dollars_per_minute?: number;
+  weights?: string;
+};
 
 /** A plan to pick for a Billing account: one of GitHub's, or other minutes. */
 export type PlanChoice = { plan: Exclude<PlanName, "other"> } | { plan: "other"; minutes: number };

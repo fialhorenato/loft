@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { RotateCw, TriangleAlert } from "lucide-react";
 import { api, type ActionsAccount, type ActionsAccounts, type AgentDevice, type AgentsSummary, type BackupStatus, type CleanLog, type CleanSkip, type GithubBudget, type WorkspaceSizes, type Settings, type SettingsView } from "../lib/api";
-import { ESTIMATE_COMMAND, limitLine, monthName, parseMinutes, planLabel, percentText, PLANS, resetLine, usageLine, usagePercent, usageTone, type PlanName } from "../lib/includedUsage";
+import { ESTIMATE_COMMAND, limitLine, monthName, parseMinutes, planLabel, percentText, resetLine, usageLine, usagePercent, usageTone, type PlanName } from "../lib/includedUsage";
 import { exactDollars } from "../lib/usage";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { PushSettings } from "./PushSettings";
@@ -166,16 +166,16 @@ function IncludedUsages() {
       {err && !v && <ErrorLine error={err} />}
       {!v && !err && <div className="skeleton h-12 rounded-xl" />}
       {v && v.accounts.length === 0 && <p className="text-[12.5px] text-fg-3">No repo on GitHub read yet: Loft reads each project's repo every 15 minutes.</p>}
-      {v?.accounts.map((a) => <AccountUsage key={a.account} a={a} onSaved={setV} />)}
+      {v?.accounts.map((a) => <AccountUsage key={a.account} a={a} plans={v.plans ?? []} onSaved={setV} />)}
       <p className="text-[11.5px] text-fg-3">
-        Per Billing account (the org or account that owns the repos), in minutes of GitHub's Linux runner ($0.006 each): the sum of its private repos Loft knows, each job rounded up to the minute (public repos are free) and weighted as GitHub uses up Included usage, by each runner's price over Linux's (a macOS minute counts about 10.3, $0.062; a Windows one about 1.67, $0.010; self-hosted and skipped jobs none), or the org's own billed minutes when the token has <code className="font-mono">admin:org</code>.
+        Per Billing account (the org or account that owns the repos), in minutes of GitHub's Linux runner{v?.linux_dollars_per_minute ? ` ($${v.linux_dollars_per_minute} each)` : ""}: the sum of its private repos Loft knows, each job rounded up to the minute (public repos are free) and weighted as GitHub uses up Included usage, by each runner's price over Linux's ({v?.weights ? `${v.weights}; ` : ""}self-hosted and skipped jobs none), or the org's own billed minutes when the token has <code className="font-mono">admin:org</code>.
         The Included usage comes from the plan GitHub says when the token may read it (<code className="font-mono">admin:org</code> on an org you own, <code className="font-mono">read:user</code> for your own account), else the plan you pick, Free until you do, and resets at 00:00 UTC on the 1st. At 70%, 90% and 100% of it, Needs you tells you, once a month each, with a link to the Billing account's billing on GitHub. When the token may read an org's budgets (an org admin or billing manager), its Actions budget says what happens once it's used up: the CI stops, or GitHub charges up to the budget.
       </p>
     </div>
   );
 }
 
-function AccountUsage({ a, onSaved }: { a: ActionsAccount; onSaved: (v: ActionsAccounts) => void }) {
+function AccountUsage({ a, plans, onSaved }: { a: ActionsAccount; plans: NonNullable<ActionsAccounts["plans"]>; onSaved: (v: ActionsAccounts) => void }) {
   const inc = a.included;
   const saved: PlanName | "" = inc.source === "chosen" ? inc.plan : "";
   const savedMinutes = inc.plan === "other" && inc.source === "chosen" ? String(inc.minutes) : "";
@@ -234,9 +234,9 @@ function AccountUsage({ a, onSaved }: { a: ActionsAccount; onSaved: (v: ActionsA
             onChange={(e) => pick(e.target.value)}
           >
             <option value="">Plan not picked</option>
-            {PLANS.map((p) => (
+            {plans.map((p) => (
               <option key={p.plan} value={p.plan}>
-                {p.label} ({p.minutes.toLocaleString()} min / ${p.dollars})
+                {planLabel(p.plan)} ({p.minutes.toLocaleString()} min / ${p.dollars})
               </option>
             ))}
             <option value="other">Other minutes</option>

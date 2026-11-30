@@ -739,12 +739,17 @@ fn month_json(u: &AccountMonth, now: DateTime<Utc>) -> Value {
 }
 
 fn months_json(state: &AppState, now: DateTime<Utc>) -> Value {
-    json!({ "month": month_of(now), "accounts": months(state, now).iter().map(|u| month_json(u, now)).collect::<Vec<_>>() })
+    let plans = [Plan::Free, Plan::Team, Plan::Enterprise].map(|p| json!({ "plan": p.name(), "minutes": p.minutes(), "dollars": dollars(p.minutes()) }));
+    json!({
+        "month": month_of(now), "accounts": months(state, now).iter().map(|u| month_json(u, now)).collect::<Vec<_>>(),
+        "plans": plans, "linux_dollars_per_minute": LINUX_DOLLARS_PER_MINUTE, "weights": weights_text(),
+    })
 }
 
 /// `GET /api/actions/accounts`: each Billing account's Actions minutes this month, its Included usage, where both
 /// come from (`estimate` when either wasn't read from GitHub), when the Included usage resets, and an org's Actions
-/// `budget` (null when none could be read): whether the CI stops or GitHub charges up to it once it's used up.
+/// `budget` (null when none could be read): whether the CI stops or GitHub charges up to it once it's used up. With
+/// the `plans` to pick (each one's Included usage), a Linux minute's price and the runners' `weights` in words.
 pub async fn accounts_get(State(state): State<AppState>) -> Json<Value> {
     Json(months_json(&state, Utc::now()))
 }
@@ -846,6 +851,10 @@ mod tests {
         let own = json!({ "conclusion": "success", "started_at": "2026-11-24T10:00:00Z", "completed_at": "2026-11-24T10:10:00Z", "labels": ["self-hosted", "macOS"] });
         // 2 min on Linux, 3 on macOS, 6 on Windows: 11 minutes of jobs, 2 + 31 + 10 of the included ones. A skipped job
         // and one on a self-hosted runner cost none, whatever their labels.
+        // Settings shows the prices, weights and plans as the API gives them, not copies of its own.
+        let v = accounts_now(&st).await;
+        assert_eq!((&v["linux_dollars_per_minute"], &v["weights"]), (&json!(0.006), &json!("macOS jobs count 10.3×, Windows 1.67×")));
+        assert_eq!(v["plans"], json!([{ "plan": "free", "minutes": 2000, "dollars": 12.0 }, { "plan": "team", "minutes": 3000, "dollars": 18.0 }, { "plan": "enterprise", "minutes": 50000, "dollars": 300.0 }]));
         fake.route("GET", &format!("/repos/{repo}/actions/runs/1/jobs"), 200, json!({ "total_count": 5, "jobs": [job(120, "ubuntu-latest"), job(180, "macos-14"), job(360, "windows-latest"), skipped, own] }));
         let out = of_branch(&st, repo, "spec/1-x", "2026-11-24T09:00:00Z", &BTreeMap::new()).await.unwrap();
         let weighted = (2.0 + 3.0 * mac + 6.0 * win).round() as u32;

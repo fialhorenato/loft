@@ -2,16 +2,12 @@
 
 export type PlanName = "free" | "team" | "enterprise" | "other";
 
-/** The plans the user can pick, with their Included usage in Linux minutes and dollars; `other` takes its minutes. */
-export const PLANS: { plan: Exclude<PlanName, "other">; label: string; minutes: number; dollars: number }[] = [
-  { plan: "free", label: "Free", minutes: 2_000, dollars: 12 },
-  { plan: "team", label: "Team or Pro", minutes: 3_000, dollars: 18 },
-  { plan: "enterprise", label: "Enterprise", minutes: 50_000, dollars: 300 },
-];
+/** Each plan's name as the user reads it. Their Included usage comes from the API (`plans`). */
+const PLAN_LABELS: Record<PlanName, string> = { free: "Free", team: "Team or Pro", enterprise: "Enterprise", other: "Other" };
 
 /** A plan's name as the user reads it: "Team or Pro", "Other". */
 export function planLabel(plan: PlanName): string {
-  return PLANS.find((p) => p.plan === plan)?.label ?? "Other";
+  return PLAN_LABELS[plan] ?? "Other";
 }
 
 /** What lets Loft's token read a Billing account's plan and minutes: `admin:org` (on an org the user owns) and
