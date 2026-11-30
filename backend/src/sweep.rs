@@ -1254,7 +1254,7 @@ fn has_marker(dir: &Path, marker: &str) -> bool {
 }
 
 /// Whether `path` is build output.
-fn is_build(path: &Path) -> bool {
+pub(crate) fn is_build(path: &Path) -> bool {
     RULES.iter().any(|r| r.matches(path))
 }
 
@@ -2363,11 +2363,11 @@ mod tests {
         };
         // A test Loft's fake project: `git init`, a made-up remote, no commit.
         git(&s.join("412/projects/demo"), &["init", "-q", "-b", "main"]);
-        git(&s.join("412/projects/demo"), &["remote", "add", "origin", "git@github.com:octo/demo.git"]);
+        git(&s.join("412/projects/demo"), &["remote", "add", "origin", "https://127.0.0.1:1/demo.git"]);
         file(&s.join("412/out.log"));
         git(&s.join("no-remote"), &["init", "-q"]);
         git(&s.join("deep/a/b/c/d/repo"), &["init", "-q"]);
-        // Everything committed and pushed, to a remote outside the folder; and to one inside it, which goes too.
+        // Everything committed and pushed, to a remote outside agent storage; and to one inside it, which can go too.
         let pushed_to = |entry: &str, remote: &Path| {
             git(remote, &["init", "-q", "--bare", "-b", "main"]);
             git(&s.join(entry), &["clone", "-q", remote.to_str().unwrap(), "repo"]);
@@ -2378,7 +2378,9 @@ mod tests {
             git(&repo, &["push", "-q", "-u", "origin", "main"]);
             repo
         };
-        pushed_to("pushed", &ws.join("remote.git"));
+        // The remote is outside agent storage, so it outlasts the folder.
+        let remote = temp().join("remote.git");
+        pushed_to("pushed", &remote);
         pushed_to("inside", &s.join("inside/origin.git"));
         file(&s.join("plain/out.log"));
 
@@ -2387,7 +2389,7 @@ mod tests {
         git(&s.join("local/repo"), &["init", "-q", "-b", "main"]);
         config(&s.join("local/repo"));
         commit_in(&s.join("local/repo"), "a.txt");
-        git(&s.join("stashed"), &["clone", "-q", ws.join("remote.git").to_str().unwrap(), "repo"]);
+        git(&s.join("stashed"), &["clone", "-q", remote.to_str().unwrap(), "repo"]);
         let stashed = s.join("stashed/repo");
         config(&stashed);
         fs::write(stashed.join("a.txt"), "changed").unwrap();
@@ -2407,7 +2409,7 @@ mod tests {
         std::os::unix::fs::symlink(s.join("linked/real/.git"), s.join("linked/repo/.git")).unwrap();
         let kept = vec![
             ("dirty", "projects/demo: Uncommitted changes (1 file)".to_string()),
-            ("inside", "repo: 1 commit not pushed (main) · repo: Remote origin is inside the folder: it would go too".into()),
+            ("inside", "repo: 1 commit not pushed (main) · repo: Remote origin is inside agent storage: it can go too".into()),
             ("local", "repo: 1 commit not pushed (main)".into()),
             ("stashed", "repo: Stashed changes".into()),
             ("self", "self: 1 commit not pushed (main)".into()),
@@ -2488,7 +2490,7 @@ mod tests {
         commit_in(&demo, "a.txt");
         let mut log = Log::default();
         apply(&st.cfg.storage_dir.canonicalize().unwrap(), p.folders, &|_| false, &git_check, &mut log, &|_| {});
-        assert_eq!(log.skipped, [skip(&a.id, "scratch/412", "kept: projects/demo: 1 commit not pushed (main)")]);
+        assert_eq!(log.skipped, [skip(&a.id, "scratch/412", "kept: projects/demo: Can't check: remote origin can't be reached")]);
         assert_eq!(removed_rels(&log), ["scratch/deep", "scratch/no-remote", "scratch/plain", "scratch/pushed"]);
         assert!(demo.join("a.txt").exists());
         for (n, _) in &kept {
