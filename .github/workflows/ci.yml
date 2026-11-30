@@ -135,6 +135,11 @@ jobs:
         working-directory: backend
         run: cargo test --locked
 
+      # Voice (whisper.cpp) is an optional feature: the tests above run without it, these with it (the runners have CMake and LLVM).
+      - name: Voice tests, with the whisper feature
+        working-directory: backend
+        run: cargo test --locked --features whisper whisper
+
       - name: Web build and tests
         run: |
           . scripts/frontend-pm.sh

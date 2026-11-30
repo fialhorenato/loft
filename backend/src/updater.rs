@@ -194,13 +194,15 @@ fn stale_modules(has_modules_yaml: bool) -> bool {
     !has_modules_yaml
 }
 
-async fn install(root: &Path) -> Result<()> {
-    run(root, "git", &["pull", "--ff-only", "--quiet"]).await?;
-    // Backend first: if it fails, the live frontend bundle stays in step with the running binary.
+/// `cargo build` of the backend, with voice (whisper.cpp) when the voice setting is on and CMake and libclang are there
+/// (scripts/voice-feature.sh prints the feature flag, or nothing): an update never fails for lack of them.
+async fn build_backend(root: &Path) -> Result<()> {
     let mut cargo = vec!["build"];
     if !cfg!(debug_assertions) {
         cargo.push("--release");
     }
+    let voice = run(root, "bash", &["scripts/voice-feature.sh"]).await.unwrap_or_default();
+    cargo.extend(voice.split_whitespace());
     let aside = match running_build() {
         Some(exe) if cfg!(windows) => set_aside(&exe).map_err(|e| anyhow::anyhow!("Couldn't set the running build aside: {e}"))?,
         _ => SetAside::default(),
@@ -208,7 +210,34 @@ async fn install(root: &Path) -> Result<()> {
     let built = run(&root.join("backend"), "cargo", &cargo).await;
     // A failed build leaves the running build where a restart finds it.
     aside.restore();
-    built?;
+    built.map(drop)
+}
+
+/// Rebuild the backend as it is now (no pull) and restart into it: the voice setting changed, which changes what the
+/// build includes. It goes through the update status, so Settings shows it like an update. `undo` runs if the build
+/// fails, to put the setting back to what the running build has.
+pub fn rebuild(state: AppState, root: PathBuf, undo: impl FnOnce(&AppState) + Send + 'static) {
+    tokio::spawn(async move {
+        let head = short(BUILT_FROM);
+        set(&state, |s| *s = UpdateStatus { phase: Phase::Updating, current: head.clone(), why: Some("Rebuilding with the new voice setting".into()), ..Default::default() });
+        match build_backend(&root).await {
+            Ok(()) => {
+                before_restart(&state, false).await;
+                restart(&state);
+            }
+            Err(e) => {
+                tracing::error!("voice rebuild failed: {e:#}");
+                undo(&state);
+                set(&state, |s| *s = UpdateStatus { phase: Phase::Error, current: head, error: Some(e.to_string()), ..Default::default() });
+            }
+        }
+    });
+}
+
+async fn install(root: &Path) -> Result<()> {
+    run(root, "git", &["pull", "--ff-only", "--quiet"]).await?;
+    // Backend first: if it fails, the live frontend bundle stays in step with the running binary.
+    build_backend(root).await?;
     build_frontend(&root.join("frontend"), &tool).await?;
     // The Herdr UI client, once it was set up: rebuilt so new chat tabs run the new version.
     let herdr = root.join("herdr");

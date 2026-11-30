@@ -33,9 +33,14 @@ windows-sys = { version = "0.61", features = ["Wdk_System_Threading", "Win32_Fou
 [dev-dependencies]
 regex = "1"
 
-# Windows and Linux transcribe with whisper.cpp (whisper.rs); a Mac has Apple's model.
+# Windows and Linux transcribe with whisper.cpp (whisper.rs); a Mac has Apple's model. whisper.cpp needs CMake and
+# libclang to build, so it is a feature, turned on by the build scripts (`scripts/voice-feature.sh`) when the user's voice setting is on
+# and the tools are there.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-whisper-rs = "0.16"
+whisper-rs = { version = "0.16", optional = true }
+
+[features]
+whisper = ["dep:whisper-rs"]
 
 [profile.dev]
 debug = "line-tables-only"

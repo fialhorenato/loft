@@ -566,6 +566,8 @@ export type Settings = {
   backup_dir: string;
   /** Hours with no run before an agent counts as idle and Loft shuts its Simulator device down. At least 1. */
   idle_timeout_hours: number;
+  /** Windows and Linux: build with voice (CMake and LLVM needed). Off until the user turns it on. */
+  voice: boolean;
 };
 
 /** The backups folder, its newest backup and the last attempt's error (a good backup clears it). */
@@ -672,11 +674,12 @@ export type VoiceStatus = { speech: { ready: boolean; text: string }; cleanup: {
 /** Windows and Linux only (a Mac has no `whisper`): the voice model that transcribes on this machine. */
 export type WhisperModelId = "large-v3-turbo" | "small";
 export type Whisper = {
-  state: "not_installed" | "downloading" | "ready" | "failed";
+  state: "not_installed" | "downloading" | "ready" | "failed" | "unavailable";
   model: WhisperModelId;
   /** 0 to 1, while downloading. */
   progress?: number;
   downloaded_bytes?: number;
+  /** Why it failed, or (`unavailable`) why this build has no voice engine and what to run. */
   reason?: string;
   /** `ready`, and another model downloading (`progress`) or failed (`reason`): the ready one still transcribes. */
   switching?: { model: WhisperModelId; progress?: number; downloaded_bytes?: number; reason?: string } | null;

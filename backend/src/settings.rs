@@ -47,6 +47,9 @@ pub struct Settings {
     pub backup_dir: String,
     /// Hours with no run after which an agent counts as idle: Loft then shuts its Simulator device down.
     pub idle_timeout_hours: u32,
+    /// Windows and Linux: build Loft with voice (whisper.cpp, which needs CMake and LLVM). The user's choice, off until
+    /// setup.sh or Settings turns it on; the build scripts read it (scripts/voice-feature.sh). A Mac ignores it.
+    pub voice: bool,
 }
 
 /// APNs push. Not secret: the key itself is a file only the user can read (see apns.rs).
@@ -89,6 +92,7 @@ impl Default for Settings {
             push: Push::default(),
             backup_dir: String::new(),
             idle_timeout_hours: 4,
+            voice: false,
         }
     }
 }

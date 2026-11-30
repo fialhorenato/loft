@@ -2,6 +2,11 @@
 use std::process::Command;
 
 fn main() {
+    // The voice engine is whisper.cpp where the feature is on, and never on a Mac (the feature adds nothing there).
+    println!("cargo:rustc-check-cfg=cfg(whisper_engine)");
+    if std::env::var_os("CARGO_FEATURE_WHISPER").is_some() && std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os != "macos") {
+        println!("cargo:rustc-cfg=whisper_engine");
+    }
     let git = |args: &[&str]| Command::new("git").args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
     println!("cargo:rustc-env=LOFT_COMMIT={}", git(&["rev-parse", "HEAD"]).unwrap_or_default());
     // Rebuild when HEAD moves (a checkout, a pull), including from a worktree.

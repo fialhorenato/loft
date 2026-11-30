@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { sectionTitle, onVoiceChanged, VOICE_CHANGED, announced, isDownloading, isSlow, sentence, modelSize, needsSetup, timeLeft } from "../src/lib/voiceSetup.ts";
+import { sectionTitle, onVoiceChanged, VOICE_CHANGED, announced, isDownloading, isSlow, sentence, failedText, failedTitle, unavailableText, modelSize, needsSetup, timeLeft } from "../src/lib/voiceSetup.ts";
 import type { VoiceStatus, Whisper } from "../src/lib/api.ts";
 
 const base = { speech: { ready: false, text: "" }, cleanup: { on_device: false, text: "" } };
@@ -33,7 +33,8 @@ test("time left and a slow download", () => {
 });
 
 test("a reason starts with a capital", () => {
-  assert.equal(sentence("the download stalled"), "The download stalled");
+  assert.equal(sentence("the download stalled"), "The download stalled.");
+  assert.equal(sentence("couldn't reach the server."), "Couldn't reach the server.");
   assert.equal(sentence(undefined), "");
 });
 
@@ -64,4 +65,24 @@ test("only the voice entry follows the machine", () => {
   assert.equal(sectionTitle("voice", "Voice on this Mac", true), "Voice on this machine");
   assert.equal(sectionTitle("voice", "Voice on this Mac", false), "Voice on this Mac");
   assert.equal(sectionTitle("push", "Push notifications", true), "Push notifications");
+});
+
+test("a failed download reads as two sentences, and only says it resumes when a part was kept", () => {
+  assert.equal(failedText("the download stalled"), "The download stalled. Try again picks up where it stopped.");
+  assert.equal(
+    failedText("the downloaded file's checksum doesn't match, so it was thrown away"),
+    "The downloaded file's checksum doesn't match, so it was thrown away. Try again starts the download over.",
+  );
+});
+
+test("a model that won't load is not called a download", () => {
+  assert.equal(failedTitle("couldn't load the voice model, so it was thrown away: oom"), "Voice couldn't start");
+  assert.equal(failedTitle("the download stalled"), "The download didn't finish");
+  assert.match(failedText("couldn't load the voice model, so it was thrown away: oom"), /starts the download over/);
+});
+
+test("a build without the voice engine says why, as a sentence", () => {
+  assert.equal(unavailableText("voice isn't installed in this build. Run ./setup.sh"), "Voice isn't installed in this build. Run ./setup.sh.");
+  assert.equal(unavailableText(undefined), "Voice isn't installed in this build.");
+  assert.equal(needsSetup({ whisper: { state: "unavailable", model: "small", models: [] } } as unknown as VoiceStatus), true);
 });

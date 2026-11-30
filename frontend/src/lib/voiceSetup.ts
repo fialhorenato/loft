@@ -38,9 +38,15 @@ export function isSlow(remaining: number, bytesPerSecond: number): boolean {
   return bytesPerSecond > 0 && remaining / bytesPerSecond > 15 * 60;
 }
 
-/** A reason from the server starts a sentence: "couldn't reach…" reads as "Couldn't reach…". */
+/** A reason from the server is a sentence: "couldn't reach…" reads as "Couldn't reach…." (one full stop). */
 export function sentence(s: string | undefined): string {
-  return s ? s[0].toUpperCase() + s.slice(1) : "";
+  return s ? s[0].toUpperCase() + s.slice(1).replace(/\.?$/, ".") : "";
+}
+
+/** What a failed download says, and what Try again does: a rejected file (checksum, size) is thrown away, so it starts over. */
+export function failedText(reason: string | undefined): string {
+  const again = reason?.includes("thrown away") ? "Try again starts the download over." : "Try again picks up where it stopped.";
+  return `${sentence(reason)} ${again}`;
 }
 
 /** A model is on its way, the chosen one or another beside a working one: the status changes by itself. */
@@ -62,4 +68,14 @@ export function onVoiceChanged(fn: () => void): () => void {
 /** Settings' "On this page" title for a card: the voice card says "this machine" where Whisper transcribes. */
 export function sectionTitle(id: string, title: string, onThisMachine: boolean): string {
   return id === "voice" && onThisMachine ? "Voice on this machine" : title;
+}
+
+/** The title of a failed screen: a model that downloaded but wouldn't load isn't "the download". */
+export function failedTitle(reason: string | undefined): string {
+  return reason?.toLowerCase().startsWith("couldn't load") ? "Voice couldn't start" : "The download didn't finish";
+}
+
+/** Why this build has no voice: the server's reason as a sentence ("This build has no voice engine. … run ./setup.sh …."). */
+export function unavailableText(reason: string | undefined): string {
+  return sentence(reason) || "Voice isn't installed in this build.";
 }
