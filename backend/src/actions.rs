@@ -1,9 +1,11 @@
 //! GitHub Actions minutes: how long the workflow runs of a branch took, each job rounded up to the minute as
 //! GitHub bills it. A Delivery keeps its branch's runs, so its card and its done summary say what it spent.
 //!
-//! Each owner (an org or an account) has its month too: the sum of its private repos Loft knows, weighted as GitHub
-//! uses up included minutes (macOS jobs 10×, Windows 2×), or the org's own billed minutes when the token may read them (`admin:org`), against a quota the user sets in Settings. Reaching 70%
-//! and 90% of it is a Needs you item each, once a month.
+//! Each Billing account (the org or account that owns a repo) has its month too: the sum of its private repos Loft
+//! knows, weighted as GitHub uses up Included usage (macOS jobs 10×, Windows 2×), or the org's own billed minutes when
+//! the token may read them (`admin:org`), against its Included usage in Linux minutes: the plan the user picked in
+//! Settings, else Free. It resets at 00:00 UTC on the 1st. Reaching 70% and 90% of a picked plan's is a Needs you item
+//! each, once a month.
 
 use crate::api::{ApiResult, bad};
 use crate::state::AppState;
@@ -29,7 +31,7 @@ pub struct RunMinutes {
     pub minutes: u32,
     /// The run had completed: it isn't read again until a rerun.
     pub done: bool,
-    /// `minutes` as they use up an owner's included minutes: each job's times its runner's [`job_weight`].
+    /// `minutes` as they use up a Billing account's Included usage: each job's times its runner's [`job_weight`].
     #[serde(default)]
     pub weighted: u32,
 }
@@ -39,12 +41,12 @@ pub fn total(runs: &BTreeMap<String, RunMinutes>) -> u32 {
     runs.values().map(|r| r.minutes).sum()
 }
 
-/// The weighted total of `runs`: what they used up of their owner's included minutes.
+/// The weighted total of `runs`: what they used up of their Billing account's Included usage.
 pub fn weighted_total(runs: &BTreeMap<String, RunMinutes>) -> u32 {
     runs.values().map(|r| r.weighted).sum()
 }
 
-/// How many of an owner's included minutes one minute of `job` uses up: 10 on a macOS runner, 2 on Windows, 1 on
+/// How many minutes of a Billing account's Included usage one minute of `job` uses up: 10 on a macOS runner, 2 on Windows, 1 on
 /// Linux, by the runner's labels.
 pub fn job_weight(job: &Value) -> u32 {
     let labels = job["labels"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_ascii_lowercase).collect::<Vec<_>>();
@@ -116,7 +118,7 @@ async fn run_minutes(state: &AppState, repo: &str, id: i64) -> anyhow::Result<(u
     Ok((minutes, weighted))
 }
 
-// ---- Each owner's month, against its quota ----
+// ---- Each Billing account's month, against its Included usage ----
 
 /// How often each repo's month, and each org's billing, is read again.
 const MONTH_EVERY: std::time::Duration = std::time::Duration::from_secs(15 * 60);
@@ -128,11 +130,56 @@ const META_HOURS: i64 = 6;
 /// queued and run for longer than this isn't read again. A rerun of an older run isn't either.
 const OVERLAP_DAYS: i64 = 2;
 
-/// The warning lines, in percent of an owner's quota.
+/// The warning lines, in percent of a Billing account's Included usage.
 pub const LINES: [u32; 2] = [70, 90];
 
-/// The largest quota, in minutes.
-const MAX_QUOTA: u64 = 1_000_000;
+/// The most minutes of an `other` plan.
+const MAX_MINUTES: u64 = 1_000_000;
+
+/// What a minute of GitHub's standard Linux runner costs, in dollars: Loft shows Included usage, a dollar amount on
+/// GitHub, as these minutes.
+pub const LINUX_DOLLARS_PER_MINUTE: f64 = 0.006;
+
+/// `minutes` of the Linux runner in dollars, to the cent.
+pub fn dollars(minutes: u32) -> f64 {
+    (f64::from(minutes) * LINUX_DOLLARS_PER_MINUTE * 100.0).round() / 100.0
+}
+
+/// A Billing account's GitHub plan, which sets its Included usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "name")]
+pub enum Plan {
+    /// US$12.
+    Free,
+    /// Team or Pro: US$18.
+    Team,
+    /// US$300.
+    Enterprise,
+    /// Any other Included usage, in Linux minutes.
+    Other { minutes: u32 },
+}
+
+impl Plan {
+    /// Its Included usage in Linux minutes.
+    pub fn minutes(self) -> u32 {
+        match self {
+            Plan::Free => 2_000,
+            Plan::Team => 3_000,
+            Plan::Enterprise => 50_000,
+            Plan::Other { minutes } => minutes,
+        }
+    }
+
+    /// Its name in the API.
+    pub fn name(self) -> &'static str {
+        match self {
+            Plan::Free => "free",
+            Plan::Team => "team",
+            Plan::Enterprise => "enterprise",
+            Plan::Other { .. } => "other",
+        }
+    }
+}
 
 /// A repo's Actions minutes in a month, as Loft keeps it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -154,16 +201,19 @@ pub struct RepoMonth {
     pub read_at: String,
 }
 
-/// What Loft keeps of an owner: the quota the user set, the org's billed minutes, and the lines reached.
+/// What Loft keeps of a Billing account: the plan the user picked, the org's billed minutes, and the lines reached.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Owner {
-    /// Minutes a month; none set, no warnings.
+pub struct Account {
+    /// None picked: Free is presumed.
     #[serde(default)]
-    pub quota: Option<u32>,
+    pub plan: Option<Plan>,
+    /// The minutes a month the user typed before plans: read as an `other` plan of as many, and no longer saved.
+    #[serde(default, skip_serializing)]
+    quota: Option<u32>,
     /// The org's minutes as GitHub bills them, read when the token may (`admin:org`).
     #[serde(default)]
     pub billed: Option<Billed>,
-    /// `YYYY-MM:<line>` -> when the month's minutes first reached that line of the quota (RFC 3339).
+    /// `YYYY-MM:<line>` -> when the month's minutes first reached that line of the Included usage (RFC 3339).
     #[serde(default)]
     pub crossed: BTreeMap<String, String>,
 }
@@ -174,10 +224,10 @@ pub struct Billed {
     pub minutes: u32,
 }
 
-/// An owner's month: its minutes, where they come from, and its quota.
-#[derive(Debug, Clone, Default)]
-pub struct OwnerMonth {
-    pub owner: String,
+/// A Billing account's month: its minutes, where they come from, and its Included usage.
+#[derive(Debug, Clone)]
+pub struct AccountMonth {
+    pub account: String,
     /// `Organization` or `User`; empty when no repo of it was read yet.
     pub kind: String,
     /// The month's minutes: `billed` when GitHub gave the org's own, else the sum of its private repos.
@@ -185,8 +235,17 @@ pub struct OwnerMonth {
     pub billed: bool,
     /// Its repos read this month: (`owner/repo`, minutes, private).
     pub repos: Vec<(String, u32, bool)>,
-    pub quota: Option<u32>,
+    /// The plan its Included usage comes from: the one the user picked, else Free.
+    pub plan: Plan,
+    /// The user picked `plan`; otherwise it's presumed.
+    pub chosen: bool,
     pub crossed: BTreeMap<String, String>,
+}
+
+impl AccountMonth {
+    fn new(account: &str) -> Self {
+        AccountMonth { account: account.to_string(), kind: String::new(), minutes: 0, billed: false, repos: vec![], plan: Plan::Free, chosen: false, crossed: BTreeMap::new() }
+    }
 }
 
 /// The month `now` is in, `YYYY-MM`, as GitHub bills it (UTC).
@@ -198,7 +257,14 @@ fn month_start(now: DateTime<Utc>) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0).single().unwrap_or(now)
 }
 
-fn owner_of(repo: &str) -> &str {
+/// When the Included usage resets after `now`: 00:00 UTC on the 1st of the next month.
+pub fn next_reset(now: DateTime<Utc>) -> DateTime<Utc> {
+    let (year, month) = if now.month() == 12 { (now.year() + 1, 1) } else { (now.year(), now.month() + 1) };
+    Utc.with_ymd_and_hms(year, month, 1, 0, 0, 0).single().unwrap_or(now)
+}
+
+/// The Billing account of `repo`: its owner on GitHub.
+fn account_of(repo: &str) -> &str {
     repo.split('/').next().unwrap_or(repo)
 }
 
@@ -206,9 +272,9 @@ fn at(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s).ok().map(|t| t.with_timezone(&Utc))
 }
 
-/// `minutes` reached `line` percent of `quota`.
-fn reached(minutes: u32, quota: u32, line: u32) -> bool {
-    u64::from(minutes) * 100 >= u64::from(quota) * u64::from(line)
+/// `minutes` reached `line` percent of `included` minutes.
+fn reached(minutes: u32, included: u32, line: u32) -> bool {
+    u64::from(minutes) * 100 >= u64::from(included) * u64::from(line)
 }
 
 /// What was read of `repo` in `month`.
@@ -216,47 +282,63 @@ pub fn repo_month(state: &AppState, repo: &str, month: &str) -> Option<RepoMonth
     state.db.actions_month(repo, month).ok().flatten().and_then(|d| serde_json::from_str(&d).ok())
 }
 
-fn owners(state: &AppState) -> BTreeMap<String, Owner> {
-    state.db.actions_owners().unwrap_or_default().into_iter().map(|(o, d)| (o, serde_json::from_str(&d).unwrap_or_default())).collect()
+/// The Billing accounts Loft keeps, a quota saved before plans read as the `other` plan.
+fn accounts(state: &AppState) -> BTreeMap<String, Account> {
+    state
+        .db
+        .actions_owners()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, d)| {
+            let mut a: Account = serde_json::from_str(&d).unwrap_or_default();
+            if let Some(minutes) = a.quota.take().filter(|&m| m > 0) {
+                a.plan = a.plan.or(Some(Plan::Other { minutes }));
+            }
+            (name, a)
+        })
+        .collect()
 }
 
-fn save_owner(state: &AppState, owner: &str, o: &Owner) {
-    if let Err(e) = serde_json::to_string(o).map_err(anyhow::Error::from).and_then(|d| state.db.save_actions_owner(owner, &d)) {
-        tracing::warn!("actions: saving owner {owner}: {e}");
+fn save_account(state: &AppState, name: &str, a: &Account) {
+    if let Err(e) = serde_json::to_string(a).map_err(anyhow::Error::from).and_then(|d| state.db.save_actions_owner(name, &d)) {
+        tracing::warn!("actions: saving Billing account {name}: {e}");
     }
 }
 
-/// Each owner's month at `now`: the owners of the repos read this month, and those with a quota.
-pub fn months(state: &AppState, now: DateTime<Utc>) -> Vec<OwnerMonth> {
+/// Each Billing account's month at `now`: those of the repos read this month, and those with a plan picked.
+pub fn months(state: &AppState, now: DateTime<Utc>) -> Vec<AccountMonth> {
     let month = month_of(now);
-    let saved = owners(state);
-    let mut by: BTreeMap<String, OwnerMonth> = BTreeMap::new();
+    let saved = accounts(state);
+    let mut by: BTreeMap<String, AccountMonth> = BTreeMap::new();
     for (repo, data) in state.db.actions_months(&month).unwrap_or_default() {
         let Ok(m) = serde_json::from_str::<RepoMonth>(&data) else { continue };
-        let o = by.entry(owner_of(&repo).to_string()).or_default();
+        let name = account_of(&repo);
+        let a = by.entry(name.to_string()).or_insert_with(|| AccountMonth::new(name));
         let minutes = if m.private { weighted_total(&m.runs) } else { 0 };
         if m.private {
-            o.minutes += minutes;
+            a.minutes += minutes;
         }
         if !m.owner_type.is_empty() {
-            o.kind = m.owner_type.clone();
+            a.kind = m.owner_type.clone();
         }
-        o.repos.push((repo, minutes, m.private));
+        a.repos.push((repo, minutes, m.private));
     }
-    for (owner, o) in &saved {
-        if o.quota.is_some() {
-            by.entry(owner.clone()).or_default();
+    for (name, a) in &saved {
+        if a.plan.is_some() {
+            by.entry(name.clone()).or_insert_with(|| AccountMonth::new(name));
         }
     }
-    by.into_iter()
-        .map(|(owner, mut u)| {
-            if let Some(o) = saved.get(&owner) {
-                if let Some(b) = o.billed.as_ref().filter(|b| b.month == month && u.kind == "Organization") {
+    by.into_values()
+        .map(|mut u| {
+            if let Some(a) = saved.get(&u.account) {
+                if let Some(b) = a.billed.as_ref().filter(|b| b.month == month && u.kind == "Organization") {
                     (u.minutes, u.billed) = (b.minutes, true);
                 }
-                (u.quota, u.crossed) = (o.quota, o.crossed.clone());
+                if let Some(plan) = a.plan {
+                    (u.plan, u.chosen) = (plan, true);
+                }
+                u.crossed = a.crossed.clone();
             }
-            u.owner = owner;
             u
         })
         .collect()
@@ -277,8 +359,8 @@ fn due(state: &AppState, key: &str) -> bool {
     due
 }
 
-/// Reads the month of each repo Loft knows, and each org's billing, every `MONTH_EVERY`, then notes the quota lines
-/// reached.
+/// Reads the month of each repo Loft knows, and each org's billing, every `MONTH_EVERY`, then notes the lines of
+/// Included usage reached.
 pub async fn poller(state: AppState) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
     crate::github::as_source("actions", async {
@@ -302,7 +384,7 @@ pub(crate) async fn follow(state: &AppState, now: DateTime<Utc>) {
             tracing::warn!("actions: {repo}: {e}");
         }
         if repo_month(state, &repo, &month).is_some_and(|m| m.private && m.owner_type == "Organization") {
-            orgs.insert(owner_of(&repo).to_string());
+            orgs.insert(account_of(&repo).to_string());
         }
     }
     for org in orgs {
@@ -342,8 +424,8 @@ fn refused(e: &anyhow::Error) -> bool {
 /// they were on any other error.
 async fn read_billed(state: &AppState, org: &str, now: DateTime<Utc>) {
     let got = billed_minutes(state, org, now).await;
-    let mut o = owners(state).remove(org).unwrap_or_default();
-    o.billed = match got {
+    let mut a = accounts(state).remove(org).unwrap_or_default();
+    a.billed = match got {
         Ok(minutes) => minutes.map(|minutes| Billed { month: month_of(now), minutes }),
         Err(e) => {
             if !crate::github::is_paused(&e) {
@@ -352,7 +434,7 @@ async fn read_billed(state: &AppState, org: &str, now: DateTime<Utc>) {
             return;
         }
     };
-    save_owner(state, org, &o);
+    save_account(state, org, &a);
 }
 
 /// `org`'s Actions minutes this month as GitHub bills them; none when the token may not read its billing.
@@ -376,85 +458,96 @@ async fn billed_minutes(state: &AppState, org: &str, now: DateTime<Utc>) -> anyh
     }
 }
 
-/// Notes when each owner's month first reached each line of its quota, and forgets the lines of other months.
+/// Notes when each Billing account's month first reached each line of its Included usage, and forgets the lines of
+/// other months. Only a plan the user picked counts for now.
 pub(crate) fn note_crossed(state: &AppState, now: DateTime<Utc>) {
     let month = month_of(now);
     for u in months(state, now) {
-        let mut o = owners(state).remove(&u.owner).unwrap_or_default();
-        let before = o.crossed.clone();
-        o.crossed.retain(|k, _| k.starts_with(&format!("{month}:")));
-        if let Some(quota) = o.quota {
-            for line in LINES.into_iter().filter(|&l| reached(u.minutes, quota, l)) {
-                o.crossed.entry(format!("{month}:{line}")).or_insert_with(|| now.to_rfc3339());
+        let mut a = accounts(state).remove(&u.account).unwrap_or_default();
+        let before = a.crossed.clone();
+        a.crossed.retain(|k, _| k.starts_with(&format!("{month}:")));
+        if u.chosen {
+            for line in LINES.into_iter().filter(|&l| reached(u.minutes, u.plan.minutes(), l)) {
+                a.crossed.entry(format!("{month}:{line}")).or_insert_with(|| now.to_rfc3339());
             }
         }
-        if o.crossed != before {
-            save_owner(state, &u.owner, &o);
+        if a.crossed != before {
+            save_account(state, &u.account, &a);
         }
     }
 }
 
-/// An owner over a line of its quota this month, for Needs you.
+/// A Billing account over a line of its Included usage this month, for Needs you.
 pub struct Warning {
-    pub owner: String,
+    pub account: String,
     pub month: String,
     pub line: u32,
     pub minutes: u32,
-    pub quota: u32,
+    /// The Included usage, in Linux minutes.
+    pub included: u32,
     pub billed: bool,
     /// When the month's minutes reached the line.
     pub at: String,
 }
 
-/// The owners over a line of their quota: the highest line each reached this month and is still over.
+/// The Billing accounts over a line of the Included usage of the plan picked for them: the highest line each reached
+/// this month and is still over.
 pub fn warnings(state: &AppState, now: DateTime<Utc>) -> Vec<Warning> {
     let month = month_of(now);
     months(state, now)
         .into_iter()
+        .filter(|u| u.chosen)
         .filter_map(|u| {
-            let quota = u.quota?;
-            let line = LINES.into_iter().rev().find(|&l| reached(u.minutes, quota, l) && u.crossed.contains_key(&format!("{month}:{l}")))?;
+            let included = u.plan.minutes();
+            let line = LINES.into_iter().rev().find(|&l| reached(u.minutes, included, l) && u.crossed.contains_key(&format!("{month}:{l}")))?;
             let at = u.crossed[&format!("{month}:{line}")].clone();
-            Some(Warning { owner: u.owner, month: month.clone(), line, minutes: u.minutes, quota, billed: u.billed, at })
+            Some(Warning { account: u.account, month: month.clone(), line, minutes: u.minutes, included, billed: u.billed, at })
         })
         .collect()
 }
 
-fn month_json(u: &OwnerMonth) -> Value {
+fn month_json(u: &AccountMonth, now: DateTime<Utc>) -> Value {
     json!({
-        "owner": u.owner, "kind": u.kind, "minutes": u.minutes, "source": if u.billed { "billing" } else { "repos" }, "quota": u.quota,
+        "account": u.account, "kind": u.kind, "minutes": u.minutes, "dollars": dollars(u.minutes), "source": if u.billed { "billing" } else { "repos" },
+        "included": { "plan": u.plan.name(), "minutes": u.plan.minutes(), "dollars": dollars(u.plan.minutes()), "source": if u.chosen { "chosen" } else { "presumed" } },
+        "resets_at": next_reset(now).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         "repos": u.repos.iter().map(|(repo, minutes, private)| json!({ "repo": repo, "minutes": minutes, "private": private })).collect::<Vec<_>>(),
     })
 }
 
 fn months_json(state: &AppState, now: DateTime<Utc>) -> Value {
-    json!({ "month": month_of(now), "owners": months(state, now).iter().map(month_json).collect::<Vec<_>>() })
+    json!({ "month": month_of(now), "accounts": months(state, now).iter().map(|u| month_json(u, now)).collect::<Vec<_>>() })
 }
 
-/// `GET /api/actions/owners`: each owner's Actions minutes this month and its quota.
-pub async fn owners_get(State(state): State<AppState>) -> Json<Value> {
+/// `GET /api/actions/accounts`: each Billing account's Actions minutes this month, its Included usage and when that
+/// resets.
+pub async fn accounts_get(State(state): State<AppState>) -> Json<Value> {
     Json(months_json(&state, Utc::now()))
 }
 
-/// `PUT /api/actions/owners/{owner}` with `{ "quota": <minutes> }`, or `null` for none: sets the owner's monthly quota.
-/// Every owner's month after it.
-pub async fn set_quota(State(state): State<AppState>, Path(owner): Path<String>, Json(body): Json<Value>) -> ApiResult<Value> {
-    let owner = owner.trim();
-    if owner.is_empty() || owner.len() > 39 || !owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-        return Err(bad(format!("`{owner}` isn't a GitHub account or org.")));
+/// `PUT /api/actions/accounts/{account}` with `{ "plan": "free" | "team" | "enterprise" }`, `{ "plan": "other",
+/// "minutes": <n> }`, or `{ "plan": null }` to presume Free again: picks the Billing account's plan. Every Billing
+/// account's month after it.
+pub async fn set_plan(State(state): State<AppState>, Path(account): Path<String>, Json(body): Json<Value>) -> ApiResult<Value> {
+    let account = account.trim();
+    if account.is_empty() || account.len() > 39 || !account.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(bad(format!("`{account}` isn't a GitHub account or org.")));
     }
-    let quota = match &body["quota"] {
-        Value::Null => None,
-        q => match q.as_u64() {
-            Some(0) => None,
-            Some(n) if n <= MAX_QUOTA => u32::try_from(n).ok(),
-            _ => return Err(bad("The quota is a whole number of minutes, up to 1,000,000, or empty for none.")),
+    let plan = match body["plan"].as_str() {
+        None if body["plan"].is_null() => None,
+        Some("free") => Some(Plan::Free),
+        Some("team") => Some(Plan::Team),
+        Some("enterprise") => Some(Plan::Enterprise),
+        Some("other") => match body["minutes"].as_u64() {
+            Some(n) if (1..=MAX_MINUTES).contains(&n) => u32::try_from(n).ok().map(|minutes| Plan::Other { minutes }),
+            _ => return Err(bad("An `other` plan's Included usage is a whole number of minutes, from 1 to 1,000,000.")),
         },
+        _ => return Err(bad("The plan is `free`, `team`, `enterprise`, `other` with its `minutes`, or null to presume Free.")),
     };
     let now = Utc::now();
-    let mut o = owners(&state).remove(owner).unwrap_or_default();
-    o.quota = quota;
-    save_owner(&state, owner, &o);
+    let mut a = accounts(&state).remove(account).unwrap_or_default();
+    a.plan = plan;
+    save_account(&state, account, &a);
     note_crossed(&state, now);
     Ok(Json(months_json(&state, now)))
 }
@@ -464,7 +557,8 @@ pub struct ProjectQuery {
     project: String,
 }
 
-/// `GET /api/actions/project?project=<name>`: the project's repo minutes this month, and its owner's month and quota.
+/// `GET /api/actions/project?project=<name>`: the project's repo minutes this month, and its Billing account's month
+/// and Included usage.
 pub async fn project(State(state): State<AppState>, Query(q): Query<ProjectQuery>) -> ApiResult<Value> {
     let project = crate::project_settings::known_project(&state, &q.project)?;
     let repo = match crate::repos::github_repo(&state, &project).await {
@@ -473,11 +567,12 @@ pub async fn project(State(state): State<AppState>, Query(q): Query<ProjectQuery
     };
     let now = Utc::now();
     let m = repo_month(&state, &repo, &month_of(now));
-    let owner = months(&state, now).into_iter().find(|u| u.owner == owner_of(&repo)).unwrap_or_else(|| OwnerMonth { owner: owner_of(&repo).to_string(), ..Default::default() });
+    let name = account_of(&repo);
+    let account = months(&state, now).into_iter().find(|u| u.account == name).unwrap_or_else(|| AccountMonth::new(name));
     Ok(Json(json!({
         "project": project, "repo": repo, "month": month_of(now), "read": m.is_some(),
         "private": m.as_ref().map(|m| m.private), "minutes": m.as_ref().filter(|m| m.private).map_or(0, |m| weighted_total(&m.runs)),
-        "owner": month_json(&owner),
+        "account": month_json(&account, now),
     })))
 }
 
@@ -508,7 +603,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_owners_month_weights_macos_and_windows_jobs_as_github_uses_up_included_minutes() {
+    async fn a_billing_accounts_month_weights_macos_and_windows_jobs_as_github_uses_up_included_minutes() {
         assert_eq!([json!(["ubuntu-latest"]), json!(["macos-14"]), json!(["macOS-latest-xlarge"]), json!(["windows-2022"]), json!(null)].iter().map(|l| job_weight(&json!({ "labels": l }))).collect::<Vec<_>>(), vec![1, 10, 10, 2, 1]);
         let st = crate::tasks::tests::state();
         let fake = crate::github::tests::own_fake(&st);
@@ -522,8 +617,8 @@ mod tests {
         let out = of_branch(&st, repo, "spec/1-x", "2026-11-24T09:00:00Z", &BTreeMap::new()).await.unwrap();
         assert_eq!((total(&out), weighted_total(&out)), (7, 28));
         follow(&st, Utc::now()).await;
-        let v = owners_now(&st).await;
-        assert_eq!((&owner(&v, "mobile")["minutes"], &owner(&v, "mobile")["repos"][0]["minutes"]), (&json!(28), &json!(28)));
+        let v = accounts_now(&st).await;
+        assert_eq!((&account(&v, "mobile")["minutes"], &account(&v, "mobile")["repos"][0]["minutes"]), (&json!(28), &json!(28)));
     }
 
     /// A finished job of a minute.
@@ -573,7 +668,7 @@ mod tests {
         assert_eq!(fake.seen(&format!("{runs}?")).len(), 1);
     }
 
-    // ---- Each owner's month (#472) ----
+    // ---- Each Billing account's month (#472, #528) ----
 
     /// A project folder in the projects folder with this `origin`, if any.
     fn project(st: &AppState, name: &str, origin: Option<&str>) {
@@ -599,19 +694,26 @@ mod tests {
         }
     }
 
-    async fn owners_now(st: &AppState) -> Value {
-        owners_get(State(st.clone())).await.0
+    async fn accounts_now(st: &AppState) -> Value {
+        accounts_get(State(st.clone())).await.0
     }
 
-    fn owner<'a>(v: &'a Value, name: &str) -> &'a Value {
-        v["owners"].as_array().unwrap().iter().find(|o| o["owner"] == name).unwrap_or_else(|| panic!("no {name} in {v:#}"))
+    fn account<'a>(v: &'a Value, name: &str) -> &'a Value {
+        v["accounts"].as_array().unwrap().iter().find(|o| o["account"] == name).unwrap_or_else(|| panic!("no {name} in {v:#}"))
     }
 
-    async fn quota(st: &AppState, owner: &str, q: Value) -> Result<Value, (axum::http::StatusCode, String)> {
-        set_quota(State(st.clone()), Path(owner.to_string()), Json(json!({ "quota": q }))).await.map(|j| j.0).map_err(|e| (e.0, e.1))
+    /// `PUT /api/actions/accounts/{account}` with `body`.
+    async fn pick(st: &AppState, account: &str, body: Value) -> Result<Value, (axum::http::StatusCode, String)> {
+        set_plan(State(st.clone()), Path(account.to_string()), Json(body)).await.map(|j| j.0).map_err(|e| (e.0, e.1))
     }
 
-    /// The Needs you items about Actions quotas: (id, title, reason).
+    /// Picks the `other` plan of `minutes`, or none with null.
+    async fn quota(st: &AppState, account: &str, minutes: Value) -> Result<Value, (axum::http::StatusCode, String)> {
+        let body = if minutes.is_null() { json!({ "plan": null }) } else { json!({ "plan": "other", "minutes": minutes }) };
+        pick(st, account, body).await
+    }
+
+    /// The Needs you items about Actions Included usage: (id, title, reason).
     fn quota_items(st: &AppState) -> Vec<(String, String, String)> {
         let v = crate::needs_you::snapshot(st).unwrap();
         v["items"].as_array().unwrap().iter().filter(|i| i["type"] == "actions_quota").map(|i| (i["id"].as_str().unwrap().into(), i["title"].as_str().unwrap().into(), i["reason"].as_str().unwrap().into())).collect()
@@ -623,7 +725,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_owners_month_sums_its_private_repos_and_warns_at_70_and_90_percent_of_its_quota_once_a_month() {
+    async fn a_billing_accounts_month_sums_its_private_repos_and_warns_at_70_and_90_percent_of_a_picked_plan_once_a_month() {
         let st = crate::tasks::tests::state();
         let fake = crate::github::tests::own_fake(&st);
         project(&st, "acme-api", Some("https://github.com/acme/api.git"));
@@ -640,35 +742,38 @@ mod tests {
         let now = Utc::now();
         let month = month_of(now);
         follow(&st, now).await;
-        let v = owners_now(&st).await;
+        let v = accounts_now(&st).await;
         assert_eq!(v["month"], json!(month));
-        let acme = owner(&v, "acme");
-        assert_eq!((&acme["minutes"], &acme["source"], &acme["kind"], &acme["quota"]), (&json!(7), &json!("repos"), &json!("Organization"), &Value::Null));
+        let acme = account(&v, "acme");
+        assert_eq!((&acme["minutes"], &acme["source"], &acme["kind"]), (&json!(7), &json!("repos"), &json!("Organization")));
+        assert_eq!(acme["included"], json!({ "plan": "free", "minutes": 2000, "dollars": 12.0, "source": "presumed" }));
         assert_eq!(acme["repos"], json!([{ "repo": "acme/api", "minutes": 7, "private": true }, { "repo": "acme/site", "minutes": 0, "private": false }]));
-        assert_eq!((&owner(&v, "solo-dev")["minutes"], &owner(&v, "solo-dev")["kind"]), (&json!(1), &json!("User")));
+        assert_eq!((&account(&v, "solo-dev")["minutes"], &account(&v, "solo-dev")["kind"]), (&json!(1), &json!("User")));
         assert!(fake.seen("/repos/acme/site/actions").is_empty(), "a public repo's runs aren't read");
         let listed = fake.seen("/repos/acme/api/actions/runs?")[0].path.clone();
         assert_eq!(listed, format!("/repos/acme/api/actions/runs?created=%3E%3D{month}-01&per_page=100&page=1"));
         assert!(fake.seen("/orgs/").is_empty(), "a 403 isn't the older billing's cue");
         assert!(fake.seen("/organizations/solo-dev").is_empty(), "an account has no org billing");
-        assert!(quota_items(&st).is_empty(), "no quota, no warning");
+        assert!(quota_items(&st).is_empty(), "a presumed plan doesn't warn yet");
 
         // Within `MONTH_EVERY` nothing is read again.
         let reads = fake.seen("/repos/").len();
         follow(&st, now).await;
         assert_eq!(fake.seen("/repos/").len(), reads);
 
-        // A quota the minutes are past 70% of: one item, with a push, at once.
+        // A plan of other minutes the month is past 70% of: one item, with a push, at once.
         assert_eq!(quota(&st, "acme", json!(0.5)).await.unwrap_err().0, axum::http::StatusCode::BAD_REQUEST);
-        assert_eq!(quota(&st, "acme", json!(2_000_000)).await.unwrap_err().1, "The quota is a whole number of minutes, up to 1,000,000, or empty for none.");
+        assert_eq!(quota(&st, "acme", json!(2_000_000)).await.unwrap_err().1, "An `other` plan's Included usage is a whole number of minutes, from 1 to 1,000,000.");
+        assert_eq!(quota(&st, "acme", json!(0)).await.unwrap_err().0, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(pick(&st, "acme", json!({ "plan": "business" })).await.unwrap_err().1, "The plan is `free`, `team`, `enterprise`, `other` with its `minutes`, or null to presume Free.");
         assert_eq!(quota(&st, "acme/../x", json!(10)).await.unwrap_err().1, "`acme/../x` isn't a GitHub account or org.");
         let v = quota(&st, "acme", json!(10)).await.unwrap();
-        assert_eq!(owner(&v, "acme")["quota"], json!(10));
+        assert_eq!(account(&v, "acme")["included"], json!({ "plan": "other", "minutes": 10, "dollars": 0.06, "source": "chosen" }));
         let id70 = format!("actions_quota:acme:{month}:70");
-        assert_eq!(quota_items(&st), vec![(id70.clone(), "acme used 70% of its GitHub Actions minutes".into(), "7 of 10 minutes this month, past 70% of the quota.".into())]);
+        assert_eq!(quota_items(&st), vec![(id70.clone(), "acme used 70% of its GitHub Actions Included usage".into(), "7 of 10 minutes this month, past 70% of the Included usage.".into())]);
         let item = crate::needs_you::collect(&st).unwrap().into_iter().find(|i| i.kind == "actions_quota").unwrap();
         let push = crate::needs_you::to_push(&item);
-        assert_eq!((push.title.as_str(), push.kind), ("GitHub Actions: acme at 70% of its quota", "delivery_stalled"), "phones get it with Delivery stalled");
+        assert_eq!((push.title.as_str(), push.kind), ("GitHub Actions: acme at 70% of its Included usage", "delivery_stalled"), "phones get it with Delivery stalled");
 
         // Two minutes more: 90% takes 70%'s place.
         repo_on(&fake, "acme/api", true, "Organization", &[(1, &[121, 240]), (2, &[90])]);
@@ -685,10 +790,10 @@ mod tests {
         again(&st);
         follow(&st, now).await;
         assert!(quota_items(&st).is_empty());
-        let crossed = |st: &AppState| owners(st)["acme"].crossed.keys().cloned().collect::<Vec<_>>();
+        let crossed = |st: &AppState| accounts(st)["acme"].crossed.keys().cloned().collect::<Vec<_>>();
         assert_eq!(crossed(&st), vec![format!("{month}:70"), format!("{month}:90")]);
 
-        // A higher quota: under the lines, nothing to warn about.
+        // A bigger plan: under the lines, nothing to warn about.
         quota(&st, "acme", json!(100)).await.unwrap();
         assert!(warnings(&st, now).is_empty());
         quota(&st, "acme", json!(10)).await.unwrap();
@@ -703,10 +808,10 @@ mod tests {
         assert_eq!(w.iter().map(|w| (w.month.clone(), w.line, w.minutes)).collect::<Vec<_>>(), vec![(month_of(next), 90, 9)]);
         assert_eq!(crossed(&st), vec![format!("{}:70", month_of(next)), format!("{}:90", month_of(next))], "last month's lines are forgotten");
 
-        // No quota, no warnings.
+        // No plan picked, no warnings yet.
         quota(&st, "acme", Value::Null).await.unwrap();
         assert!(warnings(&st, next).is_empty());
-        assert_eq!(months(&st, next).iter().find(|u| u.owner == "acme").map(|u| (u.minutes, u.quota)), Some((9, None)));
+        assert_eq!(months(&st, next).iter().find(|u| u.account == "acme").map(|u| (u.minutes, u.plan, u.chosen)), Some((9, Plan::Free, false)));
     }
 
     #[tokio::test]
@@ -724,7 +829,7 @@ mod tests {
         ] }));
         let now = Utc::now();
         follow(&st, now).await;
-        let o = owner(&owners_now(&st).await, "bigco").clone();
+        let o = account(&accounts_now(&st).await, "bigco").clone();
         assert_eq!((&o["minutes"], &o["source"]), (&json!(1501), &json!("billing")));
         assert_eq!(o["repos"][0]["minutes"], json!(1), "its repos are still listed");
         assert!(fake.seen(usage)[0].path.ends_with(&format!("?year={}&month={}", now.year(), now.month())));
@@ -734,31 +839,31 @@ mod tests {
         fake.route("GET", "/orgs/bigco/settings/billing/actions", 200, json!({ "total_minutes_used": 2400, "included_minutes": 3000 }));
         again(&st);
         follow(&st, now).await;
-        assert_eq!(owner(&owners_now(&st).await, "bigco")["minutes"], json!(2400));
+        assert_eq!(account(&accounts_now(&st).await, "bigco")["minutes"], json!(2400));
 
         // A server error keeps what was read; a token without `admin:org` falls back to the repos.
         fake.route("GET", "/orgs/bigco/settings/billing/actions", 502, json!({ "message": "Bad Gateway" }));
         again(&st);
         follow(&st, now).await;
-        assert_eq!(owner(&owners_now(&st).await, "bigco")["minutes"], json!(2400));
+        assert_eq!(account(&accounts_now(&st).await, "bigco")["minutes"], json!(2400));
         fake.route("GET", "/orgs/bigco/settings/billing/actions", 403, json!({ "message": "Must have admin rights to Repository." }));
         again(&st);
         follow(&st, now).await;
-        let o = owner(&owners_now(&st).await, "bigco").clone();
+        let o = account(&accounts_now(&st).await, "bigco").clone();
         assert_eq!((&o["minutes"], &o["source"]), (&json!(1), &json!("repos")));
 
-        // The billed minutes count against the quota too.
+        // The billed minutes count against the Included usage too.
         fake.route("GET", usage, 200, json!({ "usageItems": [{ "product": "actions", "unitType": "Minutes", "quantity": 2800 }] }));
         again(&st);
         follow(&st, now).await;
         quota(&st, "bigco", json!(3000)).await.unwrap();
         let items = quota_items(&st);
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].2, "2800 of 3000 minutes this month, past 90% of the quota.");
+        assert_eq!(items[0].2, "2800 of 3000 minutes this month, past 90% of the Included usage.");
     }
 
     #[tokio::test]
-    async fn a_projects_page_shows_its_repos_minutes_and_its_owners_quota() {
+    async fn a_projects_page_shows_its_repos_minutes_and_its_billing_accounts_included_usage() {
         let st = crate::tasks::tests::state();
         let fake = crate::github::tests::own_fake(&st);
         project(&st, "shop", Some("https://github.com/acme2/shop"));
@@ -768,13 +873,13 @@ mod tests {
         repo_on(&fake, "acme2/docs", true, "User", &[(2, &[300])]);
         let read = |name: &'static str| project_get(&st, name);
         let v = read("shop").await.unwrap();
-        assert_eq!((&v["repo"], &v["read"], &v["minutes"], &v["owner"]["quota"]), (&json!("acme2/shop"), &json!(false), &json!(0), &Value::Null), "nothing read yet");
+        assert_eq!((&v["repo"], &v["read"], &v["minutes"], &v["account"]["included"]["source"]), (&json!("acme2/shop"), &json!(false), &json!(0), &json!("presumed")), "nothing read yet");
 
         follow(&st, Utc::now()).await;
         quota(&st, "acme2", json!(60)).await.unwrap();
         let v = read("shop").await.unwrap();
         assert_eq!((&v["read"], &v["private"], &v["minutes"]), (&json!(true), &json!(true), &json!(10)));
-        assert_eq!((&v["owner"]["owner"], &v["owner"]["minutes"], &v["owner"]["quota"]), (&json!("acme2"), &json!(15), &json!(60)));
+        assert_eq!((&v["account"]["account"], &v["account"]["minutes"], &v["account"]["included"]["minutes"]), (&json!("acme2"), &json!(15), &json!(60)));
 
         let v = read("local").await.unwrap();
         assert_eq!((&v["repo"], &v["why"]), (&Value::Null, &json!("The project local has no `origin` remote.")));
@@ -788,7 +893,7 @@ mod tests {
         project(&st, "app", Some("https://github.com/facts/app"));
         repo_on(&fake, "facts/app", true, "User", &[(1, &[60])]);
         let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
-        let minutes = |st: &AppState, now| months(st, now).iter().find(|u| u.owner == "facts").map(|u| u.minutes);
+        let minutes = |st: &AppState, now| months(st, now).iter().find(|u| u.account == "facts").map(|u| u.minutes);
         let listed = |fake: &crate::github::tests::Fake| fake.seen("/repos/facts/app/actions/runs?").last().unwrap().path.clone();
 
         // The 1st of the month lists from the 1st; the next read, from two days before the last one.
@@ -831,6 +936,84 @@ mod tests {
         follow(&st, at("2026-11-23T16:00:00Z")).await;
         assert_eq!(minutes(&st, now), Some(11));
         assert_eq!(repo_month(&st, "facts/app", "2026-11").unwrap().read_at, "2026-11-22T16:00:00+00:00", "a failed read isn't a read");
+    }
+
+    #[tokio::test]
+    async fn a_billing_account_presumes_free_until_the_user_picks_a_plan_and_the_pick_outlives_a_restart() {
+        let st = crate::tasks::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        project(&st, "app", Some("https://github.com/plans/app"));
+        repo_on(&fake, "plans/app", true, "Organization", &[(1, &[600])]);
+        fake.route("GET", "/organizations/plans/settings/billing/usage", 403, json!({ "message": "Must have admin rights" }));
+        follow(&st, Utc::now()).await;
+        let v = accounts_now(&st).await;
+        let plans = account(&v, "plans");
+        assert_eq!((&plans["minutes"], &plans["dollars"]), (&json!(10), &json!(0.06)));
+        assert_eq!(plans["included"], json!({ "plan": "free", "minutes": 2000, "dollars": 12.0, "source": "presumed" }));
+
+        let included = |v: &Value, name: &str| account(v, name)["included"].clone();
+        let v = pick(&st, "plans", json!({ "plan": "team" })).await.unwrap();
+        assert_eq!(included(&v, "plans"), json!({ "plan": "team", "minutes": 3000, "dollars": 18.0, "source": "chosen" }));
+        let v = pick(&st, "plans", json!({ "plan": "enterprise" })).await.unwrap();
+        assert_eq!(included(&v, "plans"), json!({ "plan": "enterprise", "minutes": 50000, "dollars": 300.0, "source": "chosen" }));
+        // Picking Free is a choice, not a presumption.
+        let v = pick(&st, "plans", json!({ "plan": "free" })).await.unwrap();
+        assert_eq!(included(&v, "plans")["source"], json!("chosen"));
+        // A Billing account with a plan picked is listed before any repo of it is read.
+        let v = pick(&st, "elsewhere", json!({ "plan": "other", "minutes": 4500 })).await.unwrap();
+        assert_eq!((included(&v, "elsewhere"), &account(&v, "elsewhere")["minutes"]), (json!({ "plan": "other", "minutes": 4500, "dollars": 27.0, "source": "chosen" }), &json!(0)));
+
+        // Loft restarted: the same database, a new state.
+        let again = AppState { db: crate::db::Db::open(&st.cfg.root.join("loft.db")).unwrap(), ..st.clone() };
+        let v = accounts_now(&again).await;
+        assert_eq!((&included(&v, "plans")["plan"], &included(&v, "elsewhere")["minutes"]), (&json!("free"), &json!(4500)));
+        assert_eq!(included(&v, "plans")["source"], json!("chosen"));
+
+        // Null forgets the pick: Free is presumed again.
+        let v = pick(&again, "plans", json!({ "plan": null })).await.unwrap();
+        assert_eq!(included(&v, "plans")["source"], json!("presumed"));
+    }
+
+    #[tokio::test]
+    async fn a_quota_saved_before_plans_is_an_other_plan_of_as_many_minutes() {
+        let st = crate::tasks::tests::state();
+        let month = month_of(Utc::now());
+        st.db.save_actions_owner("old", &json!({ "quota": 2500, "crossed": { format!("{month}:70"): "2026-11-02T10:00:00+00:00" } }).to_string()).unwrap();
+        st.db.save_actions_owner("none", &json!({ "quota": null }).to_string()).unwrap();
+        let v = accounts_now(&st).await;
+        assert_eq!(account(&v, "old")["included"], json!({ "plan": "other", "minutes": 2500, "dollars": 15.0, "source": "chosen" }));
+        assert!(v["accounts"].as_array().unwrap().iter().all(|a| a["account"] != "none"), "no quota, no plan: nothing to list");
+        assert_eq!(accounts(&st)["old"].crossed.len(), 1, "the lines reached stay");
+
+        // Saved again, it keeps the plan and drops the quota.
+        pick(&st, "old", json!({ "plan": "team" })).await.unwrap();
+        let saved: Value = serde_json::from_str(&st.db.actions_owners().unwrap().into_iter().find(|(n, _)| n == "old").unwrap().1).unwrap();
+        assert_eq!((&saved["plan"], saved.get("quota")), (&json!({ "name": "team" }), None));
+        // A plan saved beside an old quota wins over it.
+        st.db.save_actions_owner("both", &json!({ "plan": { "name": "enterprise" }, "quota": 10 }).to_string()).unwrap();
+        assert_eq!(account(&accounts_now(&st).await, "both")["included"]["plan"], json!("enterprise"));
+    }
+
+    #[test]
+    fn the_included_usage_resets_at_midnight_utc_on_the_first_of_the_next_month() {
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let reset = |s: &str| next_reset(at(s)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        assert_eq!(reset("2026-11-30T23:59:59Z"), "2026-12-01T00:00:00Z");
+        assert_eq!(reset("2026-11-01T00:00:00Z"), "2026-12-01T00:00:00Z");
+        assert_eq!(reset("2026-12-01T00:00:00Z"), "2027-01-01T00:00:00Z", "at the reset, the next one is a month away");
+        assert_eq!(reset("2026-12-31T23:30:00Z"), "2027-01-01T00:00:00Z");
+        assert_eq!(reset("2027-02-14T12:00:00-03:00"), "2027-03-01T00:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn each_billing_account_says_when_its_included_usage_resets() {
+        let st = crate::tasks::tests::state();
+        pick(&st, "acme", json!({ "plan": "team" })).await.unwrap();
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let v = months_json(&st, at("2026-12-31T22:00:00Z"));
+        assert_eq!((&v["month"], &account(&v, "acme")["resets_at"]), (&json!("2026-12"), &json!("2027-01-01T00:00:00Z")));
+        let v = accounts_now(&st).await;
+        assert_eq!(account(&v, "acme")["resets_at"], json!(next_reset(Utc::now()).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)));
     }
 
     async fn project_get(st: &AppState, name: &str) -> Result<Value, (axum::http::StatusCode, String)> {

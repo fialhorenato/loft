@@ -898,11 +898,12 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
         });
     }
 
-    // An owner's GitHub Actions minutes reached 70% or 90% of the quota the user set: one item a line, a month. A
-    // higher line takes the lower one's place, and the item goes if the minutes fall under it (a higher quota).
+    // A Billing account's GitHub Actions minutes reached 70% or 90% of the Included usage of the plan the user picked:
+    // one item a line, a month. A higher line takes the lower one's place, and the item goes if the minutes fall under
+    // it (a bigger plan).
     for w in crate::actions::warnings(state, Utc::now()) {
-        let id = format!("actions_quota:{}:{}:{}", w.owner, w.month, w.line);
-        let pct = u64::from(w.minutes) * 100 / u64::from(w.quota.max(1));
+        let id = format!("actions_quota:{}:{}:{}", w.account, w.month, w.line);
+        let pct = u64::from(w.minutes) * 100 / u64::from(w.included.max(1));
         let mut actions = vec![];
         if let Some(web) = crate::tailnet::web_url(state.cfg.port) {
             actions.push(json!({ "kind": "open", "label": "Open Settings", "target": { "url": format!("{web}/settings#github") } }));
@@ -914,13 +915,13 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             urgency: 1,
             agent: None,
             task_id: None,
-            title: text(&format!("{} used {pct}% of its GitHub Actions minutes", w.owner), MAX_TITLE),
-            reason: text(&format!("{} of {} minutes this month, past {}% of the quota.", w.minutes, w.quota, w.line), MAX_REASON),
-            text: text(&format!("{} of {} minutes this month ({source}). When the quota runs out GitHub stops running its jobs. Settings → GitHub API shows each repo's minutes and changes the quota; a project's CI mode `at the end` (Project settings) runs the CI only when the spec PR is ready.", w.minutes, w.quota), MAX_TEXT),
+            title: text(&format!("{} used {pct}% of its GitHub Actions Included usage", w.account), MAX_TITLE),
+            reason: text(&format!("{} of {} minutes this month, past {}% of the Included usage.", w.minutes, w.included, w.line), MAX_REASON),
+            text: text(&format!("{} of {} minutes this month ({source}). When the Included usage runs out GitHub stops running its jobs or starts charging. Settings → GitHub API shows each repo's minutes and changes the plan; a project's CI mode `at the end` (Project settings) runs the CI only when the spec PR is ready.", w.minutes, w.included), MAX_TEXT),
             created_at: w.at.clone(),
             links: vec![json!({ "label": "Settings → GitHub API", "path": "/settings#github" })],
             actions,
-            push: (format!("GitHub Actions: {} at {}% of its quota", w.owner, w.line), format!("{} of {} minutes this month", w.minutes, w.quota)),
+            push: (format!("GitHub Actions: {} at {}% of its Included usage", w.account, w.line), format!("{} of {} minutes this month", w.minutes, w.included)),
             project: None,
             pr: None,
             id,
