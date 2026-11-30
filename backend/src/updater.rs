@@ -513,6 +513,7 @@ mod tests {
 
     /// The script reads the voice setting from `.loft/settings.json` under the checkout; the backend writes it where
     /// its Store says. They must be the same file, or turning voice on in Settings builds nothing.
+    #[cfg(unix)]
     #[test]
     fn the_script_reads_the_setting_where_the_backend_writes_it() {
         let root = crate::testdir::TempDir::new("voice-path");
