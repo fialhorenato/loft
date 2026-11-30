@@ -570,6 +570,8 @@ export type Settings = {
   idle_timeout_hours: number;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
   handoff_auto_approve?: "none" | "low" | "medium" | "high";
+  /** Windows and Linux: build with voice (CMake and LLVM needed). Off until the user turns it on. */
+  voice: boolean;
 };
 
 /** The backups folder, its newest backup and the last attempt's error (a good backup clears it). */
@@ -671,16 +673,20 @@ export type MirrorSync = {
 
 /** Loft's https address on the tailnet (null when `tailscale serve` doesn't serve it), and the command that turns it on. */
 export type Https = { url: string | null; host: string | null; command: string };
+/** Windows and Linux: whether Loft is built with the voice engine, which tools that needs are here, and what to run for the rest. */
+export type VoiceEngine = { on: boolean; built: boolean; cmake: boolean; libclang: boolean; compiler: boolean; command: string; size: string };
+
 /** Whether this Mac can transcribe the web's voice, and whether cleanup runs on Apple's on-device model or on Haiku. */
 export type VoiceStatus = { speech: { ready: boolean; text: string }; cleanup: { on_device: boolean; text: string }; whisper?: Whisper };
 /** Windows and Linux only (a Mac has no `whisper`): the voice model that transcribes on this machine. */
 export type WhisperModelId = "large-v3-turbo" | "small";
 export type Whisper = {
-  state: "not_installed" | "downloading" | "ready" | "failed";
+  state: "not_installed" | "downloading" | "ready" | "failed" | "unavailable";
   model: WhisperModelId;
   /** 0 to 1, while downloading. */
   progress?: number;
   downloaded_bytes?: number;
+  /** Why it failed, or (`unavailable`) why this build has no voice engine and what to run. */
   reason?: string;
   /** `ready`, and another model downloading (`progress`) or failed (`reason`): the ready one still transcribes. */
   switching?: { model: WhisperModelId; progress?: number; downloaded_bytes?: number; reason?: string } | null;
@@ -824,6 +830,9 @@ export const api = {
   /** Asks Tailscale whether it serves Loft over https. */
   https: () => req<Https>("GET", "/system/https"),
   /** Checks the transcriber and the on-device model now. */
+  /** Windows and Linux: the engine's build. `voiceEngineSet(true)` rebuilds and restarts Loft (the tools must be there). */
+  voiceEngine: () => req<VoiceEngine>("GET", "/voice/engine"),
+  voiceEngineSet: (on: boolean) => req<VoiceEngine>("PUT", "/voice/engine", { on }),
   voiceStatus: () => req<VoiceStatus>("GET", "/voice/status"),
   /** Windows and Linux: downloads a voice model (resuming a part), chooses it once installed, cancels or removes it. */
   voiceDownload: (model: WhisperModelId) => req<Whisper>("POST", "/voice/model/download", { model }),

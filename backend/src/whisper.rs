@@ -221,8 +221,24 @@ fn settle(dir: &Path, m: &'static Model, r: Result<(), String>) {
 
 // ---- status ---------------------------------------------------------------------------------------------------
 
-/// `{ state: "not_installed" | "downloading" | "ready" | "failed", model, progress?, reason?, models }`.
+/// Why there is no voice here: the build has no whisper.cpp, which the user chooses (and which needs CMake and libclang).
+pub const UNAVAILABLE: &str = "voice isn't installed in this build. It needs CMake and LLVM: answer yes to Install voice in ./setup.sh, or turn voice on in Settings";
+
+/// Whether this machine would transcribe with whisper.cpp but this build has none (a Mac never does).
+const ENGINE_OFF: bool = cfg!(not(any(target_os = "macos", whisper_engine)));
+
+/// `unavailable`: the same shape as any status, with the reason and no way to download a model that couldn't run.
+fn off_status(dir: &Path) -> Value {
+    let models: Vec<Value> = MODELS.iter().map(|m| json!({ "id": m.id, "bytes": m.bytes, "recommended": m.recommended, "installed": installed(dir, m) })).collect();
+    json!({ "state": "unavailable", "model": chosen(dir).id, "reason": UNAVAILABLE, "models": models })
+}
+
 pub fn status(dir: &Path) -> Value {
+    if ENGINE_OFF { off_status(dir) } else { model_status(dir) }
+}
+
+/// `{ state: "not_installed" | "downloading" | "ready" | "failed" | "unavailable", model, progress?, reason?, models }`.
+pub fn model_status(dir: &Path) -> Value {
     let m = chosen(dir);
     let here = installed(dir, m);
     let (state, extra) = with_voice(dir, |v| {
@@ -261,6 +277,7 @@ pub fn summary(s: &Value) -> (bool, String) {
         "ready" => (true, format!("Ready ({model}, on this machine)")),
         "downloading" => (false, format!("Downloading the {model} voice model: {}%", (s["progress"].as_f64().unwrap_or(0.0) * 100.0).round() as u32)),
         "failed" => (false, format!("The voice model failed: {}", s["reason"].as_str().unwrap_or("unknown"))),
+        "unavailable" => (false, format!("Voice is off: {}", s["reason"].as_str().unwrap_or("unknown"))),
         _ => (false, "Not installed: set up voice to download a model".into()),
     }
 }
@@ -368,7 +385,7 @@ static SESSIONS: LazyLock<Mutex<HashMap<String, Session>>> = LazyLock::new(Defau
 
 // ---- the engine -----------------------------------------------------------------------------------------------
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(whisper_engine)]
 mod engine {
     use super::{Engine, Segment};
     use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
@@ -423,16 +440,24 @@ static LOADED: LazyLock<Mutex<Option<(PathBuf, Arc<dyn Engine>)>>> = LazyLock::n
 
 #[cfg(not(target_os = "macos"))]
 fn engine_for(dir: &Path, m: &'static Model) -> Result<Arc<dyn Engine>, String> {
-    let path = dir.join(m.file);
-    let mut loaded = LOADED.lock().unwrap();
-    if let Some((p, e)) = loaded.as_ref()
-        && *p == path
+    #[cfg(not(whisper_engine))]
     {
-        return Ok(e.clone());
+        let _ = (dir, m);
+        Err(UNAVAILABLE.into())
     }
-    let e: Arc<dyn Engine> = Arc::new(engine::Whisper::load(&path)?);
-    *loaded = Some((path, e.clone()));
-    Ok(e)
+    #[cfg(whisper_engine)]
+    {
+        let path = dir.join(m.file);
+        let mut loaded = LOADED.lock().unwrap();
+        if let Some((p, e)) = loaded.as_ref()
+            && *p == path
+        {
+            return Ok(e.clone());
+        }
+        let e: Arc<dyn Engine> = Arc::new(engine::Whisper::load(&path)?);
+        *loaded = Some((path, e.clone()));
+        Ok(e)
+    }
 }
 
 /// `voice::transcribe` on Windows and Linux: the session's text so far, or a 503 with the reason.
@@ -515,15 +540,22 @@ fn pick(p: &Pick, dir: &Path) -> Result<&'static Model, ApiError> {
     }
 }
 
-fn mac() -> ApiError {
-    ApiError(StatusCode::SERVICE_UNAVAILABLE, "A Mac transcribes with Apple's on-device model: there is no model to download.".into())
+/// The endpoints have nothing to do on a Mac, or where this build has no voice engine.
+fn unsupported() -> Option<ApiError> {
+    if cfg!(target_os = "macos") {
+        Some(ApiError(StatusCode::SERVICE_UNAVAILABLE, "A Mac transcribes with Apple's on-device model: there is no model to download.".into()))
+    } else if ENGINE_OFF {
+        Some(ApiError(StatusCode::SERVICE_UNAVAILABLE, format!("Voice is off: {UNAVAILABLE}.")))
+    } else {
+        None
+    }
 }
 
 /// `POST /api/voice/model/download { model? }`: starts downloading a model (the chosen one by default); it is chosen once installed.
 pub async fn download(State(state): State<AppState>, p: Option<Json<Pick>>) -> Result<Json<Value>, ApiError> {
     let p = p.map(|Json(p)| p).unwrap_or(Pick { model: None });
-    if cfg!(target_os = "macos") {
-        return Err(mac());
+    if let Some(e) = unsupported() {
+        return Err(e);
     }
     let dir = dir(&state);
     let m = pick(&p, &dir)?;
@@ -540,8 +572,8 @@ pub async fn download(State(state): State<AppState>, p: Option<Json<Pick>>) -> R
 
 /// `DELETE /api/voice/model`: removes every model and part. Not while it downloads.
 pub async fn remove(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    if cfg!(target_os = "macos") {
-        return Err(mac());
+    if let Some(e) = unsupported() {
+        return Err(e);
     }
     let dir = dir(&state);
     remove_models(&dir)?;
@@ -574,8 +606,8 @@ fn remove_models(dir: &Path) -> Result<(), ApiError> {
 
 /// `POST /api/voice/model/cancel`: stops the download; what was downloaded stays, to resume.
 pub async fn cancel(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    if cfg!(target_os = "macos") {
-        return Err(mac());
+    if let Some(e) = unsupported() {
+        return Err(e);
     }
     let dir = dir(&state);
     with_voice(&dir, |v| {
@@ -595,14 +627,107 @@ pub async fn cancel(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
 
 /// `PUT /api/voice/model { model }`: chooses the model that transcribes.
 pub async fn choose(State(state): State<AppState>, Json(p): Json<Pick>) -> Result<Json<Value>, ApiError> {
-    if cfg!(target_os = "macos") {
-        return Err(mac());
+    if let Some(e) = unsupported() {
+        return Err(e);
     }
     let dir = dir(&state);
     let m = pick(&p, &dir)?;
     save_choice(&dir, m)?;
     with_voice(&dir, |v| v.failed = None);
     Ok(Json(status(&dir)))
+}
+
+// ---- the engine's build: the user's choice ----------------------------------------------------------------------
+
+/// The command that installs what voice needs (CMake, a C++ compiler, libclang) here. Loft never runs it: it is shown to
+/// the user to copy (and `setup.sh` runs it, asking first). `has` says whether a program is on this machine.
+pub fn install_command(windows: bool, has: impl Fn(&str) -> bool) -> String {
+    if windows {
+        return "winget install -e --id Kitware.CMake; winget install -e --id LLVM.LLVM".into();
+    }
+    if has("apt-get") {
+        "sudo apt-get install -y cmake build-essential libclang-dev".into()
+    } else if has("dnf") {
+        "sudo dnf install -y cmake gcc-c++ clang-devel".into()
+    } else if has("pacman") {
+        "sudo pacman -S cmake base-devel clang".into()
+    } else {
+        "install CMake, a C++ compiler and libclang with your package manager".into()
+    }
+}
+
+/// What the tools weigh on this OS (measured, the numbers setup.sh shows): the size the dialog quotes.
+pub fn install_size(windows: bool, has: impl Fn(&str) -> bool) -> &'static str {
+    if windows {
+        "about 900 MB to download"
+    } else if has("apt-get") {
+        "about 850 MB"
+    } else if has("dnf") {
+        "about 290 MB to download"
+    } else {
+        "a few hundred MB"
+    }
+}
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file() || d.join(format!("{program}.exe")).is_file()))
+}
+
+/// What scripts/voice-feature.sh says about the tools (`cmake=1`, `libclang=0`): the one place that knows how to look.
+async fn tools(root: &Path) -> (bool, bool) {
+    let out = tokio::process::Command::new("bash").args(["scripts/voice-feature.sh", "tools"]).current_dir(root).output().await;
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    (text.contains("cmake=1"), text.contains("libclang=1"))
+}
+
+/// `GET /api/voice/engine`: `{ on, built, cmake, libclang, compiler, command, size }`: the voice setting, whether the
+/// running build has the engine, which of the tools are here, the command that installs them and what they weigh.
+pub async fn engine_status(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    if cfg!(target_os = "macos") {
+        return Err(unsupported().unwrap());
+    }
+    let (cmake, libclang) = tools(&state.cfg.root).await;
+    // Windows has the C++ compiler already (Rust's MSVC tools).
+    let compiler = cfg!(windows) || ["c++", "g++", "clang++"].into_iter().any(on_path);
+    Ok(Json(json!({
+        "on": state.settings.get().voice, "built": !ENGINE_OFF, "cmake": cmake, "libclang": libclang, "compiler": compiler,
+        "command": install_command(cfg!(windows), on_path), "size": install_size(cfg!(windows), on_path),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct EngineSet {
+    on: bool,
+}
+
+/// `PUT /api/voice/engine { on }`: turns voice on or off, then rebuilds and restarts Loft (as an update does) when the
+/// running build doesn't match. On needs the tools; it never installs them.
+pub async fn engine_set(State(state): State<AppState>, Json(p): Json<EngineSet>) -> Result<Json<Value>, ApiError> {
+    if cfg!(target_os = "macos") {
+        return Err(unsupported().unwrap());
+    }
+    if matches!(state.update.lock().unwrap().phase, crate::updater::Phase::Updating) {
+        return Err(ApiError(StatusCode::CONFLICT, "Loft is already rebuilding.".into()));
+    }
+    if p.on {
+        let (cmake, libclang) = tools(&state.cfg.root).await;
+        if !(cmake && libclang) {
+            return Err(ApiError(StatusCode::CONFLICT, "Voice needs CMake and LLVM first: install them, then try again.".into()));
+        }
+    }
+    let was = state.settings.get().voice;
+    let mut s = state.settings.get();
+    s.voice = p.on;
+    state.settings.save(s).map_err(|e| bad(e.to_string()))?;
+    // The running build has the engine already (or lacks it already, for off): the setting is all there is to change.
+    if p.on != !ENGINE_OFF {
+        crate::updater::rebuild(state.clone(), state.cfg.root.clone(), move |st: &AppState| {
+            let mut s = st.settings.get();
+            s.voice = was;
+            let _ = st.settings.save(s);
+        });
+    }
+    engine_status(State(state)).await
 }
 
 #[cfg(test)]
@@ -791,11 +916,23 @@ mod tests {
         assert!(LOADED.lock().unwrap().is_none());
     }
 
+    #[test]
+    fn a_build_without_the_engine_says_unavailable_with_the_reason_and_the_fix() {
+        let dir = tmp("whisper-off");
+        let s = off_status(&dir);
+        assert_eq!((s["state"].as_str(), s["model"].as_str()), (Some("unavailable"), Some("large-v3-turbo")));
+        assert!(s["reason"].as_str().unwrap().contains("CMake and LLVM") && s["reason"].as_str().unwrap().contains("./setup.sh"));
+        let (ready, text) = summary(&s);
+        assert!(!ready && text.starts_with("Voice is off: "), "{text}");
+        // The status route of a build with the engine, or a Mac, is the model's.
+        assert_eq!(status(&dir)["state"], if ENGINE_OFF { "unavailable" } else { "not_installed" });
+    }
+
     #[tokio::test]
     async fn the_endpoints_refuse_what_they_should_and_choose_an_installed_model_at_once() {
         let st = crate::tasks::tests::state();
         let dir = dir(&st);
-        if cfg!(target_os = "macos") {
+        if cfg!(target_os = "macos") || ENGINE_OFF {
             assert_eq!(download(St(st.clone()), None).await.unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(cancel(St(st.clone())).await.unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
             return;
@@ -817,15 +954,15 @@ mod tests {
     #[tokio::test]
     async fn status_goes_from_not_installed_through_downloading_to_ready_or_failed() {
         let dir = tmp("whisper-status");
-        assert_eq!(status(&dir)["state"], "not_installed");
-        assert_eq!(summary(&status(&dir)), (false, "Not installed: set up voice to download a model".into()));
+        assert_eq!(model_status(&dir)["state"], "not_installed");
+        assert_eq!(summary(&model_status(&dir)), (false, "Not installed: set up voice to download a model".into()));
         let m = &MODELS[1];
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("model"), "small").unwrap();
         // Downloading, with progress.
         let done = Arc::new(AtomicU64::new(m.bytes / 4));
         with_voice(&dir, |v| v.download = Some(Download { model: m.id, done, cancel: Arc::default() }));
-        let s = status(&dir);
+        let s = model_status(&dir);
         assert_eq!((s["state"].as_str(), s["model"].as_str()), (Some("downloading"), Some("small")));
         assert!((s["progress"].as_f64().unwrap() - 0.25).abs() < 0.001);
         assert!(summary(&s).1.contains("25%"));
@@ -834,12 +971,12 @@ mod tests {
             v.download = None;
             v.failed = Some((m.id, "disk full".into()));
         });
-        assert_eq!((status(&dir)["state"].as_str(), status(&dir)["reason"].as_str()), (Some("failed"), Some("disk full")));
+        assert_eq!((model_status(&dir)["state"].as_str(), model_status(&dir)["reason"].as_str()), (Some("failed"), Some("disk full")));
         // Ready.
         with_voice(&dir, |v| v.failed = None);
         std::fs::write(dir.join(m.file), b"x").unwrap();
-        assert_eq!(status(&dir)["state"], "ready");
-        assert!(summary(&status(&dir)).0);
+        assert_eq!(model_status(&dir)["state"], "ready");
+        assert!(summary(&model_status(&dir)).0);
     }
 
     #[tokio::test]
@@ -878,17 +1015,17 @@ mod tests {
         std::fs::write(dir.join(MODELS[1].file), b"x").unwrap();
         let done = Arc::new(AtomicU64::new(MODELS[0].bytes / 2));
         with_voice(&dir, |v| v.download = Some(Download { model: MODELS[0].id, done, cancel: Arc::default() }));
-        let s = status(&dir);
+        let s = model_status(&dir);
         assert_eq!((s["state"].as_str(), s["model"].as_str()), (Some("ready"), Some("small")));
         assert_eq!(s["switching"]["model"], "large-v3-turbo");
         assert!((s["switching"]["progress"].as_f64().unwrap() - 0.5).abs() < 0.001);
         assert!(summary(&s).0, "Talk keeps working");
         settle(&dir, &MODELS[0], Err("disk full".into()));
-        let s = status(&dir);
+        let s = model_status(&dir);
         assert_eq!((s["state"].as_str(), s["switching"]["reason"].as_str()), (Some("ready"), Some("disk full")));
         // The failure of the working model itself still stops voice.
         with_voice(&dir, |v| v.failed = Some(("small", "won't load".into())));
-        assert_eq!(status(&dir)["state"], "failed");
+        assert_eq!(model_status(&dir)["state"], "failed");
     }
 
     #[test]
@@ -916,7 +1053,7 @@ mod tests {
         remove_models(&dir).unwrap();
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
         assert!(left.is_empty(), "{left:?}");
-        assert_eq!(status(&dir)["state"], "not_installed");
+        assert_eq!(model_status(&dir)["state"], "not_installed");
     }
 
     /// An engine that hears one word per 1000 samples (a segment of 3 words ends 3000 samples in, for each 3),
@@ -1033,7 +1170,7 @@ mod tests {
 
     /// With a real model (`LOFT_WHISPER_TEST_MODEL=/path/to/ggml-small-q5_1.bin`, on Windows or Linux): an English
     /// and a Portuguese clip come back in their own language, and a session in chunks ends with the one-pass text.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(whisper_engine)]
     #[test]
     fn a_real_model_hears_english_and_portuguese_as_spoken() {
         let Some(path) = std::env::var_os("LOFT_WHISPER_TEST_MODEL") else {
@@ -1059,5 +1196,18 @@ mod tests {
             eprintln!("{file} in chunks: {text}");
             assert!(words.iter().filter(|w| text.to_lowercase().contains(**w)).count() >= 2, "{file} in chunks: {text}");
         }
+    }
+
+    #[test]
+    fn the_install_command_is_the_one_for_this_machine() {
+        assert!(install_command(true, |_| false).contains("winget install -e --id Kitware.CMake") && install_command(true, |_| false).contains("LLVM.LLVM"));
+        assert_eq!(install_command(false, |p| p == "apt-get"), "sudo apt-get install -y cmake build-essential libclang-dev");
+        assert!(install_command(false, |p| p == "dnf").starts_with("sudo dnf install"));
+        assert!(install_command(false, |p| p == "pacman").starts_with("sudo pacman"));
+        assert!(install_command(false, |_| false).starts_with("install CMake"));
+        assert_eq!(install_size(true, |_| false), "about 900 MB to download");
+        assert_eq!(install_size(false, |p| p == "apt-get"), "about 850 MB");
+        assert_eq!(install_size(false, |p| p == "dnf"), "about 290 MB to download");
+        assert_eq!(install_size(false, |_| false), "a few hundred MB");
     }
 }

@@ -7,7 +7,7 @@ import { CheckButton, SettingsCard } from "../components/SettingsCard";
 import { ActionButton, DANGER } from "../components/ActionButton";
 import { ConfirmDialog } from "../components/Dialog";
 import { fmtBytes } from "../lib/format";
-import { onVoiceChanged, announced, isDownloading, MODEL_NAME, modelSize, openVoiceSetup, sentence, VOICE_CHANGED } from "../lib/voiceSetup";
+import { onVoiceChanged, announced, isDownloading, MODEL_NAME, modelSize, openVoiceSetup, sentence, unavailableText, VOICE_CHANGED } from "../lib/voiceSetup";
 
 /** Settings → Voice on this Mac: whether Talk in the browser can be transcribed here, and where its cleanup runs. */
 export function VoiceOnThisMac() {
@@ -72,6 +72,7 @@ function OnThisMachine({ w, run, busy }: { w: Whisper; run: () => void; busy: bo
     downloading: `Downloading the ${MODEL_NAME[w.model]} model…`,
     failed: `The ${MODEL_NAME[w.model]} model failed: ${sentence(w.reason)}`,
     not_installed: "Voice isn't set up yet.",
+    unavailable: `Voice is off: ${unavailableText(w.reason)}`,
   }[w.state];
   return (
     <SettingsCard
@@ -81,7 +82,7 @@ function OnThisMachine({ w, run, busy }: { w: Whisper; run: () => void; busy: bo
       action={<CheckButton busy={busy} onClick={run} icon={Mic} />}
       error={act.error}
     >
-      <p className={w.state === "ready" ? "text-[13px] text-good" : w.state === "failed" ? "text-[13px] text-bad" : "text-[13px] text-fg-2"}>{line}</p>
+      <p className={w.state === "ready" ? "text-[13px] text-good" : w.state === "failed" || w.state === "unavailable" ? "text-[13px] text-bad" : "text-[13px] text-fg-2"}>{line}</p>
       {dl && (
         <div className="space-y-2">
           {w.state === "ready" && <p className="text-[13px] text-fg-2">Downloading the {MODEL_NAME[dl.model]} model. {MODEL_NAME[w.model]} keeps working until it is ready.</p>}

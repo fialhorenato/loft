@@ -27,8 +27,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # The hosted machines keep voice: whisper.cpp needs CMake (on the runner) and libclang.
+      - name: Voice build tools
+        run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev
       - name: Build the backend
-        run: cargo build --release --locked
+        run: cargo build --release --locked --features whisper
         working-directory: backend
       - name: Build the web app
         run: |
@@ -54,7 +57,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked
+      # Both ways: Loft must build and test without voice (no CMake or LLVM), and with it.
+      - name: Without voice
+        run: cargo test --locked
+        working-directory: backend
+      - name: Voice build tools
+        run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev
+      - name: With voice
+        run: cargo test --locked --features whisper
         working-directory: backend
 
   publish:

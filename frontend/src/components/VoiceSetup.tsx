@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, Mic, MicOff } from "lucide-react";
-import { api, type Whisper, type WhisperModelId } from "../lib/api";
+import { AlertTriangle, Check, Mic, MicOff, RotateCw, X } from "lucide-react";
+import { api, type UpdateStatus, type VoiceEngine, type Whisper, type WhisperModelId } from "../lib/api";
+import { usePoll } from "../hooks/usePoll";
 import { useWhisper } from "../hooks/voice";
 import { Dialog } from "./Dialog";
 import { ActionButton } from "./ActionButton";
@@ -8,7 +9,7 @@ import { Bars, record, type Recorder } from "./Talk";
 import { cx, fmtBytes } from "../lib/format";
 import { errorText, useAction } from "../lib/useAction";
 import { micBlocked, openTalk, talkSession, type TalkSession } from "../lib/talk";
-import { announced, failedText, failedTitle, isSlow, MODEL_NAME, modelSize, OPEN_VOICE_SETUP, timeLeft, VOICE_CHANGED } from "../lib/voiceSetup";
+import { announced, buildReason, failedText, failedTitle, installStep, isCommand, isSlow, logTail, MODEL_NAME, missingTools, modelSize, OPEN_VOICE_SETUP, restartWaits, stillMissing, timeLeft, VOICE_CHANGED } from "../lib/voiceSetup";
 
 /** One dialog for the whole page, opened by `openVoiceSetup`: Talk's mic and Settings. */
 export function VoiceSetup() {
@@ -28,6 +29,8 @@ function SetupDialog({ agent, close }: { agent: string | null; close: () => void
   const [step, setStep] = useState<Step | null>(null);
   const [model, setModel] = useState<WhisperModelId>("large-v3-turbo");
   const act = useAction();
+  // Voice was installed from this dialog: the model step greets it ("Voice is installed").
+  const [installed, setInstalled] = useState(false);
 
   // Where to start, once the status is known: a download in progress or a model that is there skips ahead.
   useEffect(() => {
@@ -56,8 +59,10 @@ function SetupDialog({ agent, close }: { agent: string | null; close: () => void
     <Dialog title="Set up voice" size="lg" onClose={close} className="flex min-h-[420px] flex-col gap-4 p-5 max-sm:min-h-0">
       {!w || !step ? (
         <div aria-busy className="h-40 animate-pulse rounded-xl bg-white/[0.05]" />
+      ) : w.state === "unavailable" ? (
+        <Install close={close} done={() => { setInstalled(true); window.dispatchEvent(new Event(VOICE_CHANGED)); }} />
       ) : step === "choose" ? (
-        <Choose w={w} model={model} setModel={setModel} pending={act.busy} error={act.error} start={() => start(model)} close={close} />
+        <Choose w={w} installed={installed} model={model} setModel={setModel} pending={act.busy} error={act.error} start={() => start(model)} close={close} />
       ) : step === "download" ? (
         <Download w={w} model={model} start={start} pending={act.busy} error={act.error} close={close} refresh={refresh} back={(m) => { if (m) setModel(m); setStep("choose"); }} />
       ) : (
@@ -67,13 +72,125 @@ function SetupDialog({ agent, close }: { agent: string | null; close: () => void
   );
 }
 
-function Choose({ w, model, setModel, pending, error, start, close }: { w: Whisper; model: WhisperModelId; setModel: (m: WhisperModelId) => void; pending: boolean; error: string | null; start: () => void; close: () => void }) {
+/** This build has no voice engine: install it (tools, build, restart). The status says which step, so closing and reopening
+ * lands where it was; nothing here runs sudo. */
+function Install({ close, done }: { close: () => void; done: () => void }) {
+  const [engine, setEngine] = useState<VoiceEngine | null>(null);
+  const [update, setUpdate] = useState<UpdateStatus | null>(null);
+  // Loft doesn't answer: it is restarting into the new build.
+  const [down, setDown] = useState(false);
+  const [checked, setChecked] = useState<string | null>(null);
+  const act = useAction();
+  const look = () =>
+    Promise.all([api.voiceEngine(), api.update()]).then(
+      ([e, u]) => { setEngine(e); setUpdate(u); setDown(false); },
+      () => setDown(true),
+    );
+  const step = engine ? installStep(engine, update, down) : null;
+  usePoll(look, step === "building" || step === "restarting" ? 2000 : 30_000);
+  // Loft came back with the engine: on to the models.
+  useEffect(() => { if (engine?.built) done(); }, [engine?.built]);
+
+  const install = () => act.run(async () => { setEngine(await api.voiceEngineSet(true)); await look(); });
+  const check = () => act.run(async () => { const e = await api.voiceEngine(); setEngine(e); setChecked(missingTools(e).length ? stillMissing(e) : null); });
+
+  if (!engine || !step) return <div aria-busy className="h-40 animate-pulse rounded-xl bg-white/[0.05]" />;
+  const working = step === "building" || step === "restarting";
+  const waits = restartWaits(update);
+  return (
+    <>
+      {step === "failed" ? (
+        <div className="space-y-1.5">
+          <AlertTriangle className="size-7 text-bad" />
+          <h2 className="text-[18px] font-medium tracking-tight">Voice didn't build</h2>
+          <p className="text-[13.5px] text-fg-2">{buildReason(update?.error ?? null)} Loft is still running as before, without voice.</p>
+        </div>
+      ) : (
+        <div className="space-y-1.5">
+          <h2 className="text-[18px] font-medium tracking-tight">{working ? "Installing voice" : "Talk to your agents"}</h2>
+          <p className="text-[13.5px] text-fg-2">
+            {step === "building" ? "Loft keeps working while it builds."
+              : step === "restarting" ? "Loft is restarting. The chat is away for about a minute, then this goes on by itself."
+              : "Speak instead of typing. Your speech turns into text on this machine, and nothing you say leaves it."}
+          </p>
+        </div>
+      )}
+      {(step === "tools" || step === "ready") && (
+        <div className="space-y-2.5 rounded-xl border border-line bg-white/[0.03] p-3">
+          {step === "tools" && <p className="text-[13px] text-fg-2">Loft builds voice in, which needs <b className="font-medium text-fg">CMake and LLVM</b> on this machine ({engine.size}).</p>}
+          <ul aria-label="Build tools" className="flex flex-wrap gap-x-4 gap-y-1.5 text-[13px]">
+            {([["CMake", engine.cmake], ["C++ compiler", engine.compiler], ["LLVM", engine.libclang]] as const).map(([name, ok]) => (
+              <li key={name} className="inline-flex items-center gap-1.5">
+                {ok ? <Check className="size-3.5 text-good" /> : <X className="size-3.5 text-bad" />}
+                {name} <span className="text-[11.5px] text-fg-3">{ok ? "found" : "missing"}</span>
+              </li>
+            ))}
+          </ul>
+          {step === "tools" && (isCommand(engine.command) ? <CommandBox command={engine.command} /> : <p className="text-[13px] text-fg-2">Install CMake and LLVM (libclang) with your package manager, then check again. See docs/voice.md.</p>)}
+          {step === "tools" && isCommand(engine.command) && <p className="text-[12px] text-fg-3">Run it in a terminal on this machine. Loft never runs sudo itself.</p>}
+          {step === "ready" && <p className="text-[13px] text-fg-2">Loft rebuilds itself with voice and restarts. That takes a few minutes ({engine.size}); the chat is away for about a minute at the end.</p>}
+          {checked && step === "tools" && <p role="status" className="text-[12.5px] text-warn">{checked}</p>}
+        </div>
+      )}
+      {working && (
+        <ol role="status" aria-label="Install progress" className="space-y-2.5 text-[13.5px]">
+          <li className={cx("flex items-center gap-2.5", step === "building" ? "font-medium text-fg" : "text-fg-2")}>
+            {step === "restarting" ? <Check className="size-4 text-good" /> : <span className="size-3.5 animate-spin rounded-full border-2 border-white/15 border-t-accent" />}
+            {step === "restarting" ? "Built voice into Loft" : "Building voice into Loft"}
+          </li>
+          <li className={cx("flex items-center gap-2.5", step === "restarting" ? "font-medium text-fg" : "text-fg-3")}>
+            {step === "restarting" ? <span className="size-3.5 animate-spin rounded-full border-2 border-white/15 border-t-accent" /> : <span className="size-3.5 rounded-full border-2 border-white/15" />}
+            <span>Restarting Loft{waits && <small className="block text-[12px] font-normal text-fg-3">{waits}</small>}</span>
+          </li>
+          <li className="flex items-center gap-2.5 text-fg-3"><span className="size-3.5 rounded-full border-2 border-white/15" />Choosing a voice model</li>
+        </ol>
+      )}
+      {step === "failed" && <pre aria-label="End of the build log" className="overflow-x-auto whitespace-pre-wrap rounded-lg border border-line bg-black/40 p-2.5 font-mono text-[11.5px] leading-relaxed text-fg-3">{logTail(update?.error ?? null)}</pre>}
+      {step === "failed" && <p className="text-center text-[12.5px] text-fg-3">Try again checks the tools first and shows the command if one is missing.</p>}
+      {working && step === "building" && <p className="text-center text-[12.5px] text-fg-3">You can close this. It goes on, and opening voice again comes back here.</p>}
+      {act.error && <p role="alert" className="text-[12.5px] text-bad">{act.error}</p>}
+      <div className="mt-auto flex items-center gap-2">
+        {working ? (
+          <>
+            <span className="flex-1" />
+            <button className="btn" onClick={close}>Close</button>
+          </>
+        ) : (
+          <>
+            <button className="btn-ghost" onClick={close}>Not now</button>
+            <span className="flex-1" />
+            {step === "tools" ? (
+              <ActionButton pending={act.busy} pendingLabel="Checking…" onClick={check}><RotateCw className="size-3.5" /> Check again</ActionButton>
+            ) : (
+              <ActionButton pending={act.busy} pendingLabel="Starting…" onClick={install}>{step === "failed" ? <><RotateCw className="size-3.5" /> Try again</> : <><Mic className="size-3.5" /> Install voice</>}</ActionButton>
+            )}
+          </>
+        )}
+      </div>
+    </>
+  );
+}
+
+function CommandBox({ command }: { command: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = () => {
+    navigator.clipboard?.writeText(command).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); }, () => {});
+  };
+  return (
+    <div className="flex items-start gap-2 rounded-lg border border-line-strong bg-black/40 py-2 pl-3 pr-2">
+      <code className="min-w-0 flex-1 whitespace-pre-wrap break-all pt-0.5 font-mono text-[12px] leading-relaxed"><span className="select-none text-fg-4">$ </span>{command}</code>
+      <button className="btn px-2.5 py-0.5 text-[12px]" onClick={copy} aria-label="Copy command">{copied ? "Copied" : "Copy"}</button>
+    </div>
+  );
+}
+
+function Choose({ w, installed, model, setModel, pending, error, start, close }: { w: Whisper; installed: boolean; model: WhisperModelId; setModel: (m: WhisperModelId) => void; pending: boolean; error: string | null; start: () => void; close: () => void }) {
   const hint = { "large-v3-turbo": "Most accurate.", small: "For weaker machines." };
   return (
     <>
       <div className="space-y-1.5">
-        <h2 className="text-[18px] font-medium tracking-tight">Talk to your agents</h2>
-        <p className="text-[13.5px] text-fg-2">Voice runs on this machine. Nothing you say leaves it.</p>
+        <h2 className="flex items-center gap-2 text-[18px] font-medium tracking-tight">{installed ? <><Check className="size-5 text-good" /> Voice is installed</> : "Talk to your agents"}</h2>
+        <p className="text-[13.5px] text-fg-2">{installed ? "Now choose the model that turns your speech into text." : "Voice runs on this machine. Nothing you say leaves it."}</p>
       </div>
       <div
         role="radiogroup"
