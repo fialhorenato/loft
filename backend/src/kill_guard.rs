@@ -714,7 +714,7 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
             }
         }
         // A shell the guard doesn't read (`tcsh -c 'cd x; …'`, `tcsh <<< 'cd x'`, `fish --command`): what it runs is unknown, whatever its flags.
-        if unread_shell(name) {
+        if !shell_name(&program(name.trim_start_matches('='))) && unread_shell(name) {
             out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: words.join(" ") }));
             dirs.made = true;
             continue;
@@ -757,11 +757,11 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
                 }
             }
         }
-        // zsh's `=zsh` is the path of `zsh`.
-        let name = base(name.trim_start_matches('='));
-        // A shell is found under any case (`BASH`, which macOS runs as `bash`).
-        let lower = name.to_lowercase();
-        let name = if shell_name(&lower) { lower.as_str() } else { name };
+        // zsh's `=zsh` is the path of `zsh`. A program is found under any case and Windows extension (`GIT`, `git.exe`);
+        // a builtin only as written (`program`).
+        let written = base(name.trim_start_matches('='));
+        let prog = program(written);
+        let name = prog.as_str();
         let chdir = env_chdir(&all[..all.len() - words.len()]);
         // GNU coreutils under their Homebrew names (`gmv`, `gln`, `gcp`).
         let tool = name.strip_prefix('g').filter(|n| matches!(*n, "ln" | "mv" | "cp" | "rm" | "install")).unwrap_or(name);
@@ -943,7 +943,8 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
                 continue;
             }
             // An alias this line defined, called by name or named in the text `eval` runs (`eval 'true; g'`).
-            n if dirs.aliases.iter().any(|a| a == n) || (n == "eval" && !dirs.aliases.is_empty()) => {
+            // An alias is called only as it was defined (`alias G=…` then `G`, not `g`).
+            n if dirs.aliases.iter().any(|a| a == written) || (n == "eval" && !dirs.aliases.is_empty()) => {
                 // An alias this line defined: what it runs isn't followed.
                 out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: words.join(" ") }));
                 dirs.made = true;
@@ -1129,8 +1130,7 @@ fn reads_state(all: &[String]) -> (bool, bool) {
         }
         // A shell may be started by any program in front of it (`nohup zsh -T -c …`, `xargs zsh`): look at any place in the
         // words. Its options come before the script or the `-c` text, whose first word isn't one.
-        let name = base(w.trim_start_matches('='));
-        let name = name.to_lowercase();
+        let name = program(w.trim_start_matches('='));
         let name = name.as_str();
         if matches!(name, "zsh" | "bash" | "sh" | "ksh" | "dash") {
             let mut args = all[i + 1..].iter();
@@ -1325,7 +1325,7 @@ fn stack_entry(word: &str) -> bool {
 /// (a relative one goes from the one before), as one option or bundled (`-iC <folder>`).
 fn env_chdir(prefix: &[String]) -> Vec<&str> {
     let mut found = vec![];
-    let mut it = prefix.iter().skip_while(|w| base(w) != "env").skip(1);
+    let mut it = prefix.iter().skip_while(|w| program(w) != "env").skip(1);
     while let Some(o) = it.next() {
         if let Some(d) = o.strip_prefix("--chdir=") {
             found.push(d);
@@ -2028,17 +2028,18 @@ fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
             }
         };
         let Some((name, args)) = words.split_first() else { continue };
+        let prog = program(name);
         match base(name) {
-            _ if shell_name(&base(name).to_lowercase()) => {
+            _ if shell_name(&prog) => {
                 if let Some(text) = shell_script(cmds, i, args) {
                     f.add(scan(&text, depth + 1, true));
                 }
             }
-            k if KILLS.contains(&k) => {
+            _ if KILLS.contains(&prog.as_str()) => {
                 f.kill = true;
-                f.unscoped |= bypass || name.contains('/') || (k == "kill" && shell);
+                f.unscoped |= bypass || name.contains('/') || (prog == "kill" && shell);
             }
-            "find" => runs.extend(find_execs(args)),
+            _ if prog == "find" => runs.extend(find_execs(args)),
             "eval" => f.add(scan(&args.join(" "), depth + 1, shell)),
             // Removing or replacing Loft's functions, or pointing the name at the real command.
             // Only a name that is exactly kill, pkill or killall counts: `unset skills` or `alias skillcheck=...`
@@ -2138,7 +2139,7 @@ fn shell_script(cmds: &[Cmd], i: usize, args: &[String]) -> Option<String> {
     let mut text = c.stdin.clone();
     for up in cmds.iter().filter(|up| up.pipes.iter().any(|&(p, at)| c.pipes.contains(&(p, at + 1)))) {
         if let Run::Words([name, args @ ..]) = unwrap(&up.words, &mut false) {
-            match base(name) {
+            match program(name).as_str() {
                 "echo" | "printf" => text += &args.join(" ").replace("\\n", "\n"),
                 "cat" => text += &up.stdin,
                 _ => {}
@@ -2191,6 +2192,38 @@ fn unread_shell(name: &str) -> bool {
 
 fn base(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or_default()
+}
+
+/// Shell builtins the guards match by name. Only the exact name is the builtin: `EVAL` or `CD` is a program (macOS
+/// runs /usr/bin/cd, which moves nothing) or no command at all.
+const BUILTINS: &[&str] = &["cd", "chdir", "pushd", "popd", "eval", "source", "alias", "unalias", "trap", "exec", "builtin", "export", "declare", "typeset", "local", "readonly", "unset", "unfunction", "unhash", "functions", "hash", "enable", "disable", "noglob", "nocorrect", "coproc", "repeat"];
+
+/// The program a command word runs, as both guards match it: its name without the path, case-folded and without a
+/// Windows `.exe`, `.cmd`, `.bat` or `.com`. macOS and Windows find a program under any case (`GIT`, and `baſh` with
+/// a long s, run git and bash), and Windows under those extensions (`git.exe`, `npm.cmd`). A shell builtin's name is
+/// kept as written.
+fn program(name: &str) -> String {
+    let written = base(name);
+    // Case folding as APFS does it: lower case, and the letters that fold to ASCII ones lower case leaves alone.
+    let mut folded = String::new();
+    for c in written.chars().flat_map(char::to_lowercase) {
+        match c {
+            'ſ' => folded.push('s'),
+            'ß' => folded.push_str("ss"),
+            'ﬀ' => folded.push_str("ff"),
+            'ﬁ' => folded.push_str("fi"),
+            'ﬂ' => folded.push_str("fl"),
+            'ﬃ' => folded.push_str("ffi"),
+            'ﬄ' => folded.push_str("ffl"),
+            'ﬅ' | 'ﬆ' => folded.push_str("st"),
+            c => folded.push(c),
+        }
+    }
+    let folded = match folded.rsplit_once('.') {
+        Some((stem, "exe" | "cmd" | "bat" | "com")) if !stem.is_empty() => stem.to_string(),
+        _ => folded,
+    };
+    if BUILTINS.contains(&folded.as_str()) && folded != written { written.to_string() } else { folded }
 }
 
 /// The key of an element of a zsh special parameter that holds functions or aliases (`functions[kill]`,
@@ -2305,7 +2338,8 @@ fn unwrap<'a>(words: &'a [String], bypass: &mut bool) -> Run<'a> {
         // `env -iC <folder>`: a bundle whose last option takes the next word.
         let ends_valued = |o: &str| !o.starts_with("--") && o.find(['C', 'u', 'P', 'S']).is_some_and(|at| at + 1 == o.len());
         // Each wrapper with its options that take a value.
-        let name = base(w);
+        let prog = program(w);
+        let name = prog.as_str();
         let valued: &[&str] = match name {
             "sudo" => &["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T"],
             "doas" => &["-u", "-C"],
@@ -3440,6 +3474,77 @@ mod tests {
             assert_eq!(asks(cmd, cwd), user, "should ask: {cmd} (in {cwd})");
         }
         assert_eq!(asks("cd frontend && pnpm install", USER), Some(PathBuf::from("/nowhere/dev/loft/frontend")));
+    }
+
+    #[test]
+    fn program_names_are_matched_in_any_case_and_windows_form() {
+        assert_eq!(program("GIT"), "git");
+        assert_eq!(program("/usr/bin/Git"), "git");
+        assert_eq!(program("git.exe"), "git");
+        assert_eq!(program("NPM.CMD"), "npm");
+        assert_eq!(program("build.bat"), "build");
+        assert_eq!(program("more.com"), "more");
+        assert_eq!(program("build.sh"), "build.sh");
+        assert_eq!(program(".exe"), ".exe");
+        assert_eq!(program("baſh"), "bash");
+        assert_eq!(program("ſudo"), "sudo");
+        assert_eq!(program("/usr/bin/xargſ"), "xargs");
+        // Builtins only as written.
+        assert_eq!(program("EVAL"), "EVAL");
+        assert_eq!(program("eval.exe"), "eval.exe");
+        assert_eq!(program("Cd"), "Cd");
+        assert_eq!(program("eval"), "eval");
+        let user = Some(PathBuf::from(USER));
+        for (cmd, cwd) in [
+            ("GIT -C /nowhere/dev/loft reset --hard", CLONE),
+            ("Git -C /nowhere/dev/loft reset --hard", CLONE),
+            ("git.exe -C /nowhere/dev/loft reset --hard", CLONE),
+            ("GIT.EXE reset --hard", USER),
+            ("/usr/bin/GIT reset --hard", USER),
+            ("npm.cmd install", USER),
+            ("PNPM install", USER),
+            ("cargo.exe build", USER),
+            ("ENV git reset --hard", USER),
+            ("env.exe git.exe reset --hard", USER),
+            ("SUDO git reset --hard", USER),
+            ("NICE -n 5 git reset --hard", USER),
+            ("ENV -C /nowhere/dev/loft git reset --hard", CLONE),
+            ("bash.exe -c 'git -C /nowhere/dev/loft reset --hard'", CLONE),
+            ("BASH.EXE -c 'git -C /nowhere/dev/loft reset --hard'", CLONE),
+            // The long s: APFS folds `baſh` to bash.
+            ("baſh -c 'git -C /nowhere/dev/loft reset --hard'", CLONE),
+            ("ſudo git -C /nowhere/dev/loft reset --hard", CLONE),
+            ("echo x | xargſ git -C /nowhere/dev/loft reset --hard", CLONE),
+            ("ENV ſh -c 'git -C /nowhere/dev/loft reset --hard'", CLONE),
+            ("PRINTF 'GIT -C /nowhere/dev/loft reset --hard' | SH", CLONE),
+            ("echo.exe 'git -C /nowhere/dev/loft reset --hard' | bash", CLONE),
+        ] {
+            assert_eq!(asks(cmd, cwd), user, "should ask: {cmd} (in {cwd})");
+        }
+        // Not naming a user checkout, they run as before.
+        for (cmd, cwd) in [("GIT reset --hard", CLONE), ("git.exe -C /nowhere/dev/loft status", CLONE), ("NPM.CMD install", CLONE), ("GIT status", USER)] {
+            assert_eq!(asks(cmd, cwd), None, "should run: {cmd} (in {cwd})");
+        }
+        // Only the shell's own `cd` moves it: `CD` runs /usr/bin/cd, and git stays in the agent's clone.
+        assert_eq!(asks("CD /nowhere/dev/loft; git reset --hard", CLONE), None);
+        // `EVAL` isn't the builtin: the shell stays in the user's checkout.
+        for cmd in ["cd /nowhere/dev/loft; EVAL 'cd /nowhere/dev/loft/agent-local-storage/abc/loft'; git reset --hard", "cd /nowhere/dev/loft; eval.exe 'cd /nowhere/dev/loft/agent-local-storage/abc/loft'; git reset --hard"] {
+            assert!(asks_all(cmd, CLONE).contains(&PathBuf::from(USER)), "should ask: {cmd}");
+        }
+        // An alias is called as it was defined: `G` runs it, whatever it does.
+        for cmd in ["alias g='git reset --hard'; g", "alias G='git reset --hard'; G"] {
+            assert_eq!(asks(cmd, USER), Some(PathBuf::from(USER)), "should ask: {cmd}");
+        }
+    }
+
+    #[test]
+    fn kill_wrappers_are_seen_through_in_any_case_and_windows_form() {
+        for cmd in ["ENV /bin/kill 12", "Env -i kill 12", "env.exe -i taskkill.exe; /bin/kill 12", "SUDO kill 12", "XARGS /bin/kill", "xargs.exe /bin/kill", "NOHUP /bin/kill 12", "BASH -c 'kill 12'", "sh.exe -c 'kill 12'", "FIND . -exec /bin/kill {} ;", "ENV PATH=/bin KILL 12", "/bin/KILL 12", "/bin/kill.exe 12", "PRINTF 'kill 12' | sh", "ECHO 'kill 12' | bash", "echo 'kill 12' | BASH", "printf.exe 'kill 12' | sh.exe", "CAT <<'EOF' | sh\nkill 12\nEOF", "baſh -c 'kill 12'", "ſudo kill 12", "xargſ /bin/kill", "ſh -c 'kill 12'", "ſudo -u me pkill x"] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+        for cmd in ["XARGS kill", "ENV FOO=1 pkill x", "env.exe taskkill.exe /pid 12", "NICE -n 5 killall node", "KILL 12"] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+        }
     }
 
     #[test]
