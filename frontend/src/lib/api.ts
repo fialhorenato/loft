@@ -647,7 +647,8 @@ export type GithubBudget = {
 export type IncludedUsage = { plan: PlanName; minutes: number; dollars: number; source: "github" | "chosen" | "presumed" };
 
 /** A Billing account's (org or account) GitHub Actions minutes this month, in UTC, as Linux minutes and dollars: the
- *  org's billed minutes (`billing`, when the token has `admin:org`) or the sum of its private repos Loft knows
+ *  minutes GitHub's usage summary took off the org's Included usage, its private repos' (`billing`, when the token has
+ *  `admin:org`), or the sum of its private repos Loft knows
  *  (`repos`), against its Included usage, which resets at `resets_at`. */
 export type ActionsAccount = {
   account: string;

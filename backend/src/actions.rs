@@ -436,8 +436,8 @@ pub async fn poller(state: AppState) {
 /// One tick of [`poller`], as at `now`.
 pub(crate) async fn follow(state: &AppState, now: DateTime<Utc>) {
     let month = month_of(now);
-    // Each org, with whether it has a private repo: only those have billing to read.
-    let mut orgs: BTreeMap<String, bool> = BTreeMap::new();
+    // Each org, with whether it has a private repo (only those have billing to read) and its public repos.
+    let mut orgs: BTreeMap<String, (bool, Vec<String>)> = BTreeMap::new();
     let mut users = BTreeSet::new();
     for repo in known_repos(state).await {
         if due(state, &repo)
@@ -447,20 +447,26 @@ pub(crate) async fn follow(state: &AppState, now: DateTime<Utc>) {
             tracing::warn!("actions: {repo}: {e}");
         }
         match repo_month(state, &repo, &month) {
-            Some(m) if m.owner_type == "Organization" => *orgs.entry(account_of(&repo).to_string()).or_default() |= m.private,
+            Some(m) if m.owner_type == "Organization" => {
+                let (private, public) = orgs.entry(account_of(&repo).to_string()).or_default();
+                *private |= m.private;
+                if !m.private {
+                    public.push(repo.clone());
+                }
+            }
             Some(m) if m.owner_type == "User" => {
                 users.insert(account_of(&repo).to_string());
             }
             _ => {}
         }
     }
-    for (org, private) in orgs {
+    for (org, (private, public)) in orgs {
         if due(state, &format!("org:{org}")) {
             if let Some(v) = plan_answer(state, &org, &format!("/orgs/{org}")).await {
                 keep_plan(state, &org, plan_of(&v));
             }
             if private {
-                read_billed(state, &org, now).await;
+                read_billed(state, &org, &public, now).await;
             }
         }
     }
@@ -533,8 +539,8 @@ fn keep_plan(state: &AppState, account: &str, plan: Option<Plan>) {
 
 /// Reads `org`'s billed minutes this month: kept when the token may read them, dropped when it may not, and left as
 /// they were on any other error.
-async fn read_billed(state: &AppState, org: &str, now: DateTime<Utc>) {
-    let got = billed_minutes(state, org, now).await;
+async fn read_billed(state: &AppState, org: &str, public: &[String], now: DateTime<Utc>) {
+    let got = billed_minutes(state, org, public, now).await;
     let mut a = accounts(state).remove(org).unwrap_or_default();
     a.billed = match got {
         Ok(minutes) => minutes.map(|minutes| Billed { month: month_of(now), minutes }),
@@ -548,25 +554,30 @@ async fn read_billed(state: &AppState, org: &str, now: DateTime<Utc>) {
     save_account(state, org, &a);
 }
 
-/// `org`'s Actions minutes this month as GitHub bills them; none when the token may not read its billing.
-async fn billed_minutes(state: &AppState, org: &str, now: DateTime<Utc>) -> anyhow::Result<Option<u32>> {
-    let minutes = |q: f64| u32::try_from(q.max(0.0).ceil() as u64).unwrap_or(u32::MAX);
-    let usage = format!("/organizations/{org}/settings/billing/usage?year={}&month={}", now.year(), now.month());
-    match crate::github::get(state, &usage).await {
-        Ok(v) => {
-            let items = v["usageItems"].as_array().cloned().unwrap_or_default();
-            let is = |i: &Value, k: &str, want: &str| i[k].as_str().is_some_and(|s| s.eq_ignore_ascii_case(want));
-            Ok(Some(minutes(items.iter().filter(|i| is(i, "product", "actions") && is(i, "unitType", "minutes")).filter_map(|i| i["quantity"].as_f64()).sum())))
+/// What `org`'s Actions minutes took off its Included usage this month, in minutes of the Linux runner, from GitHub's
+/// usage summary: its discount, less that of its public repos Loft knows, whose standard runners are free and don't
+/// draw from the Included usage. None when the token may not read the org's billing.
+async fn billed_minutes(state: &AppState, org: &str, public: &[String], now: DateTime<Utc>) -> anyhow::Result<Option<u32>> {
+    let summary = format!("/organizations/{org}/settings/billing/usage/summary?year={}&month={}&product=actions", now.year(), now.month());
+    let discount = async {
+        let mut dollars = discount(&crate::github::get(state, &summary).await?);
+        for repo in public {
+            dollars -= discount(&crate::github::get(state, &format!("{summary}&repository={repo}")).await?);
         }
-        // An org not on GitHub's newer billing answers the older endpoint.
-        Err(e) if crate::github::is_gone(&e) => match crate::github::get(state, &format!("/orgs/{org}/settings/billing/actions")).await {
-            Ok(v) => Ok(v["total_minutes_used"].as_f64().map(minutes)),
-            Err(e) if refused(&e) => Ok(None),
-            Err(e) => Err(e),
-        },
+        anyhow::Ok(dollars)
+    };
+    match discount.await {
+        Ok(dollars) => Ok(Some(u32::try_from((dollars.max(0.0) / LINUX_DOLLARS_PER_MINUTE).round() as u64).unwrap_or(u32::MAX))),
         Err(e) if refused(&e) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// The dollars a usage summary took off the Included usage for Actions minutes (not storage).
+fn discount(summary: &Value) -> f64 {
+    let is = |i: &Value, k: &str, want: &str| i[k].as_str().is_some_and(|s| s.eq_ignore_ascii_case(want));
+    let items = summary["usageItems"].as_array().map(Vec::as_slice).unwrap_or_default();
+    items.iter().filter(|i| is(i, "product", "actions") && is(i, "unitType", "minutes")).filter_map(|i| i["discountAmount"].as_f64()).sum()
 }
 
 /// Notes when each Billing account's month first reached each line of its Included usage, picked or presumed, and
@@ -865,7 +876,7 @@ mod tests {
         repo_on(&fake, "acme/site", false, "Organization", &[(9, &[600])]);
         repo_on(&fake, "solo-dev/tool", true, "User", &[(5, &[30])]);
         // The token may not read the org's billing: its month is the sum of its repos.
-        fake.route("GET", "/organizations/acme/settings/billing/usage", 403, json!({ "message": "Must have admin rights" }));
+        fake.route("GET", "/organizations/acme/settings/billing/usage/summary", 403, json!({ "message": "Must have admin rights" }));
 
         let now = Utc::now();
         let month = month_of(now);
@@ -880,7 +891,7 @@ mod tests {
         assert!(fake.seen("/repos/acme/site/actions").is_empty(), "a public repo's runs aren't read");
         let listed = fake.seen("/repos/acme/api/actions/runs?")[0].path.clone();
         assert_eq!(listed, format!("/repos/acme/api/actions/runs?created=%3E%3D{month}-01&per_page=100&page=1"));
-        assert!(fake.seen("/orgs/acme/settings").is_empty(), "a 403 isn't the older billing's cue");
+        assert!(fake.seen("/orgs/acme/settings").is_empty(), "GitHub removed the older billing");
         assert!(fake.seen("/organizations/solo-dev").is_empty(), "an account has no org billing");
         assert!(quota_items(&st).is_empty(), "7 minutes are far under the presumed Free's 2000");
 
@@ -957,7 +968,7 @@ mod tests {
         project(&st, "api", Some("https://github.com/acme/api"));
         project(&st, "site", Some("https://github.com/acme/site"));
         project(&st, "tool", Some("https://github.com/solo-dev/tool"));
-        fake.route("GET", "/organizations/acme/settings/billing/usage", 403, json!({ "message": "Must have admin rights" }));
+        fake.route("GET", "/organizations/acme/settings/billing/usage/summary", 403, json!({ "message": "Must have admin rights" }));
         // No plan picked: the presumed Free's 2000 minutes.
         // acme/api's runs so far, a completed run being read once: each new one brings the month to `minutes`.
         let runs = std::cell::RefCell::new(vec![(1i64, vec![1399 * 60])]);
@@ -1031,45 +1042,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn with_admin_org_an_orgs_month_is_what_github_bills_it() {
+    async fn with_admin_org_an_orgs_month_is_what_its_private_repos_took_off_the_included_usage() {
         let st = crate::tasks::tests::state();
         let fake = crate::github::tests::own_fake(&st);
         project(&st, "big", Some("https://github.com/bigco/big"));
+        project(&st, "site", Some("https://github.com/bigco/site"));
         repo_on(&fake, "bigco/big", true, "Organization", &[(1, &[60])]);
-        let usage = "/organizations/bigco/settings/billing/usage";
-        fake.route("GET", usage, 200, json!({ "usageItems": [
-            { "product": "actions", "unitType": "Minutes", "quantity": 1200.5 },
-            { "product": "Actions", "unitType": "minutes", "quantity": 300 },
-            { "product": "actions", "unitType": "GigabyteHours", "quantity": 99 },
-            { "product": "packages", "unitType": "Minutes", "quantity": 50 },
-        ] }));
+        repo_on(&fake, "bigco/site", false, "Organization", &[]);
         let now = Utc::now();
+        let usage = "/organizations/bigco/settings/billing/usage/summary";
+        let query = format!("?year={}&month={}&product=actions", now.year(), now.month());
+        // The org's summary: what its Linux and macOS minutes took off the Included usage, its public site's free
+        // minutes among them; storage and Packages don't count, nor the minutes billed past it.
+        fake.route("GET", usage, 200, json!({ "timePeriod": { "year": now.year(), "month": now.month() }, "organization": "bigco", "usageItems": [
+            { "product": "Actions", "sku": "actions_linux", "unitType": "Minutes", "pricePerUnit": 0.006, "grossQuantity": 2100.0, "grossAmount": 12.6, "discountQuantity": 2100.0, "discountAmount": 12.6, "netQuantity": 0.0, "netAmount": 0.0 },
+            { "product": "actions", "sku": "actions_macos", "unitType": "minutes", "pricePerUnit": 0.062, "grossQuantity": 50.0, "grossAmount": 3.1, "discountQuantity": 25.0, "discountAmount": 1.55, "netQuantity": 25.0, "netAmount": 1.55 },
+            { "product": "actions", "sku": "actions_storage", "unitType": "GigabyteHours", "pricePerUnit": 0.0003, "grossQuantity": 1000.0, "grossAmount": 0.3, "discountQuantity": 1000.0, "discountAmount": 0.3, "netQuantity": 0.0, "netAmount": 0.0 },
+            { "product": "packages", "sku": "packages_storage", "unitType": "Minutes", "pricePerUnit": 0.0, "grossQuantity": 9.0, "grossAmount": 9.0, "discountQuantity": 9.0, "discountAmount": 9.0, "netQuantity": 0.0, "netAmount": 0.0 },
+        ] }));
+        // Its public site's 600 Linux minutes: free, so they aren't the Included usage's.
+        fake.route("GET", &format!("{usage}{query}&repository=bigco/site"), 200, json!({ "repository": "bigco/site", "usageItems": [
+            { "product": "Actions", "sku": "actions_linux", "unitType": "Minutes", "pricePerUnit": 0.006, "grossQuantity": 600.0, "grossAmount": 3.6, "discountQuantity": 600.0, "discountAmount": 3.6, "netQuantity": 0.0, "netAmount": 0.0 },
+        ] }));
         follow(&st, now).await;
         let o = account(&accounts_now(&st).await, "bigco").clone();
-        assert_eq!((&o["minutes"], &o["source"]), (&json!(1501), &json!("billing")));
+        // ($12.60 + $1.55 − $3.60) / $0.006 a Linux minute.
+        assert_eq!((&o["minutes"], &o["dollars"], &o["source"]), (&json!(1758), &json!(10.55), &json!("billing")));
         assert_eq!(o["repos"][0]["minutes"], json!(1), "its repos are still listed");
-        assert!(fake.seen(usage)[0].path.ends_with(&format!("?year={}&month={}", now.year(), now.month())));
+        let asked: Vec<String> = fake.seen(usage).into_iter().map(|s| s.path).collect();
+        assert_eq!(asked, [format!("{usage}{query}"), format!("{usage}{query}&repository=bigco/site")]);
+        assert!(fake.seen("/orgs/bigco/settings").is_empty() && fake.seen("/organizations/bigco/settings/billing/usage?").is_empty(), "GitHub removed the older billing");
 
-        // An org not on the newer billing: the older endpoint.
-        fake.route("GET", usage, 404, json!({ "message": "Not Found" }));
-        fake.route("GET", "/orgs/bigco/settings/billing/actions", 200, json!({ "total_minutes_used": 2400, "included_minutes": 3000 }));
+        // A server error keeps what was read, even on the public site's summary.
+        fake.route("GET", usage, 502, json!({ "message": "Bad Gateway" }));
         again(&st);
         follow(&st, now).await;
-        assert_eq!(account(&accounts_now(&st).await, "bigco")["minutes"], json!(2400));
+        assert_eq!(account(&accounts_now(&st).await, "bigco")["minutes"], json!(1758));
+        fake.route("GET", usage, 200, json!({ "usageItems": [] }));
+        fake.route("GET", &format!("{usage}{query}&repository=bigco/site"), 503, json!({ "message": "Service unavailable" }));
+        again(&st);
+        follow(&st, now).await;
+        assert_eq!(account(&accounts_now(&st).await, "bigco")["minutes"], json!(1758));
 
-        // A server error keeps what was read; a token without `admin:org` falls back to the repos.
-        fake.route("GET", "/orgs/bigco/settings/billing/actions", 502, json!({ "message": "Bad Gateway" }));
-        again(&st);
-        follow(&st, now).await;
-        assert_eq!(account(&accounts_now(&st).await, "bigco")["minutes"], json!(2400));
-        fake.route("GET", "/orgs/bigco/settings/billing/actions", 403, json!({ "message": "Must have admin rights to Repository." }));
-        again(&st);
-        follow(&st, now).await;
-        let o = account(&accounts_now(&st).await, "bigco").clone();
-        assert_eq!((&o["minutes"], &o["source"]), (&json!(1), &json!("repos")));
+        // A token without `admin:org` falls back to the repos, as an estimate; so does a summary GitHub took away.
+        for status in [403, 410] {
+            fake.route("GET", usage, 200, json!({ "usageItems": [{ "product": "actions", "unitType": "Minutes", "discountAmount": 6.0 }] }));
+            fake.route("GET", &format!("{usage}{query}&repository=bigco/site"), 200, json!({ "usageItems": [] }));
+            again(&st);
+            follow(&st, now).await;
+            assert_eq!(account(&accounts_now(&st).await, "bigco")["minutes"], json!(1000));
+            fake.route("GET", usage, status, json!({ "message": "Must have admin rights to Repository." }));
+            again(&st);
+            follow(&st, now).await;
+            let o = account(&accounts_now(&st).await, "bigco").clone();
+            assert_eq!((&o["minutes"], &o["source"], &o["estimate"]), (&json!(1), &json!("repos"), &json!(true)), "after a {status}");
+        }
 
         // The billed minutes count against the Included usage too.
-        fake.route("GET", usage, 200, json!({ "usageItems": [{ "product": "actions", "unitType": "Minutes", "quantity": 2800 }] }));
+        fake.route("GET", usage, 200, json!({ "usageItems": [{ "product": "actions", "unitType": "Minutes", "discountAmount": 16.8 }] }));
         again(&st);
         follow(&st, now).await;
         quota(&st, "bigco", json!(3000)).await.unwrap();
@@ -1088,7 +1118,7 @@ mod tests {
         repo_on(&fake, "teamco/api", true, "Organization", &[(1, &[60])]);
         repo_on(&fake, "me/tool", true, "User", &[(2, &[60])]);
         repo_on(&fake, "someone/lib", true, "User", &[(3, &[60])]);
-        let usage = "/organizations/teamco/settings/billing/usage";
+        let usage = "/organizations/teamco/settings/billing/usage/summary";
         fake.route("GET", usage, 403, json!({ "message": "Must have admin rights" }));
         // `admin:org` on an org the user owns, and `read:user`: GitHub names both plans.
         fake.route("GET", "/orgs/teamco", 200, json!({ "login": "teamco", "plan": { "name": "team", "space": 976562499, "seats": 5 } }));
@@ -1142,7 +1172,7 @@ mod tests {
 
         // The plan and the minutes both read: no longer an estimate.
         fake.route("GET", "/orgs/teamco", 200, json!({ "login": "teamco", "plan": { "name": "enterprise" } }));
-        fake.route("GET", usage, 200, json!({ "usageItems": [{ "product": "actions", "unitType": "Minutes", "quantity": 40 }] }));
+        fake.route("GET", usage, 200, json!({ "usageItems": [{ "product": "actions", "sku": "actions_linux", "unitType": "Minutes", "discountAmount": 0.24 }] }));
         again(&st);
         follow(&st, now).await;
         let v = accounts_now(&st).await;
@@ -1232,7 +1262,7 @@ mod tests {
         let fake = crate::github::tests::own_fake(&st);
         project(&st, "app", Some("https://github.com/plans/app"));
         repo_on(&fake, "plans/app", true, "Organization", &[(1, &[600])]);
-        fake.route("GET", "/organizations/plans/settings/billing/usage", 403, json!({ "message": "Must have admin rights" }));
+        fake.route("GET", "/organizations/plans/settings/billing/usage/summary", 403, json!({ "message": "Must have admin rights" }));
         follow(&st, Utc::now()).await;
         let v = accounts_now(&st).await;
         let plans = account(&v, "plans");

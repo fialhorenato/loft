@@ -341,7 +341,8 @@ pub(crate) mod tests {
     }
 
     impl Fake {
-        /// Answer `method path` (path without query) with this status and body; unrouted requests get a 404.
+        /// Answer `method path` with this status and body; unrouted requests get a 404. A `path` with a query answers
+        /// only requests with that exact query, and comes before the same path without one.
         pub(crate) fn route(&self, method: &str, path: &str, status: u16, body: Value) {
             self.in_turn(method, path, vec![(status, body)]);
         }
@@ -405,7 +406,12 @@ pub(crate) mod tests {
                             if let Some(d) = delay {
                                 tokio::time::sleep(d).await;
                             }
-                            let hit = fake.routes.lock().unwrap().get_mut(&route).and_then(|q| if q.len() > 1 { q.pop_front() } else { q.front().cloned() });
+                            let exact = (method.to_string(), uri.path_and_query().map(|p| p.to_string()).unwrap_or_default());
+                            let hit = {
+                                let mut routes = fake.routes.lock().unwrap();
+                                let key = if uri.query().is_some() && routes.contains_key(&exact) { exact } else { route.clone() };
+                                routes.get_mut(&key).and_then(|q| if q.len() > 1 { q.pop_front() } else { q.front().cloned() })
+                            };
                             let (status, body) = hit.unwrap_or((404, json!({ "message": "Not Found" })));
                             let mut hs = HeaderMap::new();
                             for (k, v) in fake.headers.lock().unwrap().get(&route).into_iter().flatten() {
