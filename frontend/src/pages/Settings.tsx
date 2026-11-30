@@ -27,6 +27,8 @@ import { Keys } from "../components/Shortcuts";
 import { usePoll } from "../hooks/usePoll";
 import { useWhisper } from "../hooks/voice";
 import { sectionTitle } from "../lib/voiceSetup";
+import { useOrg, type RiskLimit } from "../lib/org";
+import { RiskSlider } from "../components/RiskSlider";
 
 const LABELS: Record<string, string> = { projects_dir: "Projects folder" };
 
@@ -44,6 +46,23 @@ export function Toggle({ on, onChange, label, hint }: { on: boolean; onChange: (
         {hint && <span className="block text-[11.5px] text-fg-3">{hint}</span>}
       </span>
     </button>
+  );
+}
+
+/**
+ * Hosted, in an org: how much a teammate's copy of a shared agent may run on this loft without asking. Each hand-off
+ * is rated low, medium or high risk by a short Sonnet call on your own Claude login; riskier ones wait in Needs you.
+ */
+function Handoffs({ value, onChange }: { value: RiskLimit; onChange: (v: RiskLimit) => void }) {
+  const org = useOrg();
+  if (!org.on) return null;
+  return (
+    <SettingsCard title="Hand-offs from teammates">
+      <p className="text-[12.5px] leading-relaxed text-fg-2">
+        A shared agent can ask its copy in your loft to do something only your login can, like deploying with your keys. Choose how far it may go without asking you.
+      </p>
+      <RiskSlider value={value} onChange={onChange} />
+    </SettingsCard>
   );
 }
 
@@ -760,6 +779,8 @@ export default function SettingsPage() {
         </SettingsCard>
 
         <Backups folder={draft.backup_dir ?? ""} onFolder={(v) => set("backup_dir", v)} folderErr={folderErr} />
+
+        <Handoffs value={draft.handoff_auto_approve ?? "low"} onChange={(v) => set("handoff_auto_approve", v)} />
 
         <Workspaces idleHours={draft.idle_timeout_hours ?? 4} onIdleHours={(v) => set("idle_timeout_hours", v)} />
 
