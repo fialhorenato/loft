@@ -14,6 +14,7 @@ import { errorText, useAction } from "../../lib/useAction";
 import { fmtClock, fmtDate, fmtDateTime, fmtDuration, fmtDayTime, nextRunText } from "../../lib/time";
 import { useNow } from "../../lib/useNow";
 import { Sticker } from "../../components/Sticker";
+import { memberLabel, useOrg } from "../../lib/org";
 import { PermissionCard } from "./PermissionCard";
 import { PullRequestCard } from "./PullRequestCard";
 import { MessagePrs, PrsContext } from "./TaggedPrs";
@@ -523,7 +524,7 @@ export function Chat({
       )}
       {/* header */}
       <div className="flex items-center gap-4 border-b border-line px-6 py-4 max-md:gap-3 max-md:px-4 max-md:py-3">
-        <Sticker avatar={agent.avatar} lead={agent.role === "lead"} size={52} className="max-md:!size-9" />
+        <Sticker avatar={agent.avatar} lead={agent.role === "lead"} shared={!!agent.shared_by} size={52} className="max-md:!size-9" />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <h2 className="min-w-[7ch] truncate text-[17px] font-medium tracking-tight">{agent.name}</h2>
@@ -637,7 +638,7 @@ export function Chat({
           {loading && items.length === 0 && <ChatLoading agent={agent} />}
           {!loading && (items.length === 0 || fresh) && (
             <div className="flex flex-col items-center py-16 text-center">
-              <Sticker avatar={agent.avatar} lead={agent.role === "lead"} size={112} className="animate-rise" />
+              <Sticker avatar={agent.avatar} lead={agent.role === "lead"} shared={!!agent.shared_by} size={112} className="animate-rise" />
               <div className="mt-5 font-serif text-[30px] leading-tight">Say hello to {agent.name}.</div>
               <p className="mt-2 max-w-md text-[13.5px] text-fg-2">
                 It works inside its own workspace, keeps long-term memory, and asks you before it uses anything it hasn't been granted.
@@ -964,7 +965,7 @@ function ChatLoading({ agent }: { agent: Agent }) {
   }, [agent.id]);
   return (
     <div className="flex flex-col items-center py-16 text-center" role="status" aria-live="polite">
-      <Sticker avatar={agent.avatar} lead={agent.role === "lead"} size={112} className="animate-rise" />
+      <Sticker avatar={agent.avatar} lead={agent.role === "lead"} shared={!!agent.shared_by} size={112} className="animate-rise" />
       <div className="mt-6 flex items-center gap-2.5 text-[14px] text-fg-2">
         <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden />
         <span key={turn} className="animate-rise">{chatLoadingLine(agent.name, start, turn)}</span>
@@ -1095,6 +1096,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
   }
   if (m.kind === "thinking") return <Thinking m={m} />;
   if (m.meta?.grill?.role === "round") return <GrillRound m={m} agentId={agent.id} session={grill} />;
+  if (m.role === "user" && m.meta?.from_member) return <HandoffBubble m={m} agent={agent} />;
   if (m.role === "user" && m.meta?.from_agent) {
     const from = findAgent(agents, m.meta.from_agent.id);
     return (
@@ -1112,7 +1114,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
           </div>
           <MessageFooter m={m} side="right" reply={<>{save}{reply}</>} status={status} />
         </div>
-        {from && <Sticker avatar={from.avatar} lead={from.role === "lead"} size={26} className="mt-5" />}
+        {from && <Sticker avatar={from.avatar} lead={from.role === "lead"} shared={!!from.shared_by} size={26} className="mt-5" />}
       </div>
     );
   }
@@ -1162,7 +1164,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
   const replier = m.meta?.mention_reply ? findAgent(agents, m.meta.from_agent?.id) : undefined;
   return (
     <div id={messageAnchor(m.id)} className="flex gap-3 pt-1" {...press}>
-      <Sticker avatar={(replier ?? agent).avatar} lead={(replier ?? agent).role === "lead"} size={26} className="mt-0.5" />
+      <Sticker avatar={(replier ?? agent).avatar} lead={(replier ?? agent).role === "lead"} shared={!!(replier ?? agent).shared_by} size={26} className="mt-0.5" />
       <div className="min-w-0 flex-1">
       <div className={cx("prose-chat min-w-0", m.meta?.subagent && "border-l border-line pl-3 text-fg-2", replier && "border-l-2 border-accent/30 pl-3")}>
         {m.meta?.mention_reply && (
@@ -1194,10 +1196,10 @@ function SentToAgent({ use, result, agent, agents }: { use: Message; result?: Me
   const state = sendState(result?.content, agents);
   return (
     <div className="flex gap-3 pt-1">
-      <Sticker avatar={agent.avatar} lead={agent.role === "lead"} size={26} className="mt-5" />
+      <Sticker avatar={agent.avatar} lead={agent.role === "lead"} shared={!!agent.shared_by} size={26} className="mt-5" />
       <div className="flex min-w-0 max-w-[80%] flex-col items-start">
         <div className={cx("mb-1 flex items-center gap-1.5 font-mono text-[10.5px] uppercase tracking-wider text-fg-3", !result && "animate-pulse-soft")}>
-          {agent.name} → {to && <Sticker avatar={to.avatar} lead={to.role === "lead"} size={16} />} {to?.name ?? use.meta?.input?.agent}
+          {agent.name} → {to && <Sticker avatar={to.avatar} lead={to.role === "lead"} shared={!!to.shared_by} size={16} />} {to?.name ?? use.meta?.input?.agent}
         </div>
         <div className="whitespace-pre-wrap [overflow-wrap:anywhere] rounded-2xl rounded-tl-md border border-line bg-white/[0.04] px-4 py-2.5 text-[14px]">{use.meta?.input?.text}</div>
         {state && (
@@ -1320,6 +1322,33 @@ function ScheduleList({ list, cancelling, onCancel }: { list: NonNullable<Agent[
 
 /** Loft commands that answer with a notice: they show or change a setting, or show usage. */
 const INFO_COMMANDS = ["/model", "/effort", "/cost", "/status", "/login"];
+
+/**
+ * Hosted, in an org: a hand-off from a colleague's copy of this shared agent, or the answer to one this copy sent
+ * (org.rs). Shown as from the colleague, with the hand-off's risk and how it was approved.
+ */
+function HandoffBubble({ m, agent }: { m: Message; agent: Agent }) {
+  const org = useOrg();
+  const h = m.meta?.handoff ?? {};
+  const who = m.meta?.from_member?.name || memberLabel(org, m.meta?.from_member?.id ?? "");
+  const label =
+    h.kind === "reply"
+      ? `${who}'s ${agent.name} → you · answer to your hand-off`
+      : `${who}'s ${agent.name} → ${agent.name} · hand-off`;
+  const how = h.kind === "reply" ? null : `${h.risk ?? "?"} risk · ${h.auto ? "approved automatically" : "approved by you"}`;
+  return (
+    <div className="flex justify-end gap-3 pt-2">
+      <div className="flex max-w-[80%] flex-col items-end">
+        <div className="mb-1 flex items-center gap-1.5 font-mono text-[10.5px] uppercase tracking-wider text-fg-3">{label}</div>
+        <div id={messageAnchor(m.id)} className="whitespace-pre-wrap [overflow-wrap:anywhere] rounded-2xl rounded-tr-md border border-line bg-white/[0.04] px-4 py-2.5 text-[14px]">
+          {m.content}
+        </div>
+        {how && <div className="mt-1 font-mono text-[10.5px] text-fg-3">{how}</div>}
+      </div>
+      <Sticker avatar={agent.avatar} shared size={26} className="mt-5" />
+    </div>
+  );
+}
 
 /** A key in the chat box's hint line. */
 function Key({ k }: { k: string }) {

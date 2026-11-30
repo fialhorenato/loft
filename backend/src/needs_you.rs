@@ -238,6 +238,35 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
     let who_name = |id: &str| name(id).map_or_else(|| "An agent".to_string(), |n| n.1);
     let tasks: Vec<Task> = state.db.list_tasks().map_err(e)?;
     let mut items = vec![];
+    // Hosted, in an org: a colleague's copy of a shared agent asks to run something here, riskier than this member
+    // lets run by itself (org.rs).
+    for h in crate::org::pending(state) {
+        let who = crate::org::member_label(&h.member);
+        let agent = who_name(&h.agent_id);
+        let risk = h.risk.clone().unwrap_or_else(|| "high".into());
+        let base = format!("/api/hosted/handoffs/{}", h.id);
+        items.push(Item {
+            id: format!("handoff:{}", h.id),
+            kind: "handoff",
+            urgency: 2,
+            title: text(&format!("{who} asks {agent} to run something on your loft"), MAX_TITLE),
+            reason: text(&format!("{}{} risk. {}", risk[..1].to_uppercase(), &risk[1..], h.reason), MAX_REASON),
+            text: text(&h.text, MAX_TEXT),
+            agent: name(&h.agent_id),
+            task_id: None,
+            created_at: h.created_at.clone(),
+            links: vec![],
+            actions: vec![
+                action("approve", "Run it", "POST", base.clone(), json!({ "decision": "approve" })),
+                action("deny", "Decline", "POST", base, json!({ "decision": "decline" })),
+                open_chat(&h.agent_id),
+            ],
+            // Fixed text: the request can hold anything, and a push leaves the machine.
+            push: (format!("{who} asks {agent} to run something"), "Approve or decline it in Needs you".into()),
+            project: agent_project(&h.agent_id),
+            pr: None,
+        });
+    }
 
     // Permission prompts: an agent is blocked until you decide.
     for p in state.db.list_permissions(None).map_err(e)?.into_iter().filter(|p| p.status == "pending") {
