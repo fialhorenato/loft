@@ -502,6 +502,12 @@ func renderWindow(store: LoftStore, nav: MacNav, focus: FocusController, to fold
         if let id = store.agents.first(where: { $0.name == name })?.id { nav.openChat(id) }
         try? await Task.sleep(for: .seconds(2))
         png("agents")
+        // Send now (#743): with a queue (`-fixture-queued`), the chat again once each queued message is sent now.
+        if let a = store.agents.first(where: { $0.name == name }), let queued = a.queuedMessages, !queued.isEmpty {
+            for id in queued { _ = try? await store.sendQueuedNow(agentId: a.id, messageId: id) }
+            try? await Task.sleep(for: .seconds(1))
+            png("agents-sent-now")
+        }
         for section in [MacSection.issues, .overview, .needsYou, .saved, .settings] {
             nav.section = section
             try? await Task.sleep(for: .seconds(2))
