@@ -43,7 +43,7 @@ pub fn remove(cmd: &mut tokio::process::Command) {
     for var in WRAPPERS {
         cmd.env_remove(var);
     }
-    cmd.env_remove("SCCACHE_DIR").env_remove("SCCACHE_CACHE_SIZE").env_remove("SCCACHE_SERVER_PORT");
+    cmd.env_remove("SCCACHE_DIR").env_remove("SCCACHE_CACHE_SIZE").env_remove("SCCACHE_SERVER_PORT").env_remove("SCCACHE_SERVER_UDS");
 }
 
 /// Every variable that puts a wrapper in front of rustc.
@@ -74,7 +74,7 @@ async fn reset_with(bin: Option<PathBuf>, data_dir: &Path) -> bool {
     let dir = cache_dir(data_dir);
     if let Some(bin) = bin {
         let mut stop = tokio::process::Command::new(bin);
-        stop.arg("--stop-server").env("SCCACHE_DIR", &dir).env("SCCACHE_SERVER_PORT", PORT);
+        stop.arg("--stop-server").env("SCCACHE_DIR", &dir).env("SCCACHE_SERVER_PORT", PORT).env_remove("SCCACHE_SERVER_UDS");
         stop.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
         // No server running is fine; one that doesn't answer isn't waited on forever.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(10), stop.status()).await;
@@ -90,7 +90,7 @@ async fn reset_with(bin: Option<PathBuf>, data_dir: &Path) -> bool {
 
 fn apply_with(cmd: &mut tokio::process::Command, bin: Option<PathBuf>, data_dir: &Path) {
     if let Some(bin) = bin {
-        cmd.env("RUSTC_WRAPPER", bin).env("SCCACHE_DIR", cache_dir(data_dir)).env("SCCACHE_CACHE_SIZE", LIMIT).env("SCCACHE_SERVER_PORT", PORT);
+        cmd.env("RUSTC_WRAPPER", bin).env("SCCACHE_DIR", cache_dir(data_dir)).env("SCCACHE_CACHE_SIZE", LIMIT).env("SCCACHE_SERVER_PORT", PORT).env_remove("SCCACHE_SERVER_UDS");
     }
 }
 
@@ -111,6 +111,7 @@ mod tests {
         assert!(e.contains(&("SCCACHE_DIR".into(), "/data/sccache".into())), "{e:?}");
         assert!(e.contains(&("SCCACHE_CACHE_SIZE".into(), "10G".into())), "{e:?}");
         assert!(e.contains(&("SCCACHE_SERVER_PORT".into(), "4227".into())), "Loft's own server: {e:?}");
+        assert!(cmd.as_std().get_envs().any(|(k, v)| k == "SCCACHE_SERVER_UDS" && v.is_none()), "never another server's socket");
     }
 
     #[test]
@@ -126,7 +127,7 @@ mod tests {
         cmd.env("RUSTC_WRAPPER", "x").env("CARGO_BUILD_RUSTC_WRAPPER", "x").env("RUSTC_WORKSPACE_WRAPPER", "x");
         remove(&mut cmd);
         let gone: Vec<String> = cmd.as_std().get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_string_lossy().into()).collect();
-        for var in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "SCCACHE_DIR"] {
+        for var in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "SCCACHE_DIR", "SCCACHE_SERVER_UDS"] {
             assert!(gone.iter().any(|g| g == var), "{var} not cleared: {gone:?}");
         }
         assert!(envs(&cmd).is_empty(), "nothing set");
@@ -142,11 +143,14 @@ mod tests {
         // A fake sccache that writes down how it was called.
         let bin = d.join("bin/sccache");
         std::fs::create_dir_all(d.join("bin")).unwrap();
-        std::fs::write(&bin, format!("#!/bin/sh\necho \"$@ $SCCACHE_DIR $SCCACHE_SERVER_PORT\" > {}/called\n", d.display())).unwrap();
+        std::fs::write(&bin, format!("#!/bin/sh\necho \"$@ $SCCACHE_DIR $SCCACHE_SERVER_PORT uds=$SCCACHE_SERVER_UDS\" > {}/called\n", d.display())).unwrap();
         std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        // SAFETY: only this test sets it.
+        unsafe { std::env::set_var("SCCACHE_SERVER_UDS", "/tmp/other.sock") };
         reset_with(Some(bin), &d).await;
+        unsafe { std::env::remove_var("SCCACHE_SERVER_UDS") };
         assert!(!cache.exists(), "cache emptied");
-        assert_eq!(std::fs::read_to_string(d.join("called")).unwrap().trim(), format!("--stop-server {} 4227", cache.display()), "only Loft's own server");
+        assert_eq!(std::fs::read_to_string(d.join("called")).unwrap().trim(), format!("--stop-server {} 4227 uds=", cache.display()), "only Loft's own server");
         // Without sccache, or with no cache yet, there's nothing to do and nothing fails.
         assert!(reset_with(None, &d).await);
         std::fs::remove_dir_all(&d).unwrap();
