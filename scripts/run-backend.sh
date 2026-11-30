@@ -10,6 +10,8 @@ set -uo pipefail
 RESTART_CODE=75
 # Tells Loft to restart by exiting with that code, rather than replacing itself (exec), which leaves this loop.
 export LOFT_RESTART_BY_EXIT=1
+# Voice (whisper.cpp) is built in when the voice setting is on and CMake and libclang are there.
+. "$(dirname "$0")/voice-feature.sh"
 cd "$(dirname "$0")/../backend"
 
 # Each step runs in the background so a signal reaches this script while it waits, rather than after the step ends.
@@ -22,7 +24,7 @@ trap 'stop 129' HUP
 trap 'stop 130' INT
 trap 'stop 143' TERM
 
-cargo build "$@" &
+cargo build "$@" $(voice_args) &
 pid=$!
 wait "$pid"
 code=$?
