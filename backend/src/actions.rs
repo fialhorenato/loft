@@ -2,7 +2,7 @@
 //! GitHub bills it. A Delivery keeps its branch's runs, so its card and its done summary say what it spent.
 //!
 //! Each Billing account (the org or account that owns a repo) has its month too: the sum of its private repos Loft
-//! knows, weighted as GitHub uses up Included usage (macOS jobs 10×, Windows 2×), or the org's own billed minutes when
+//! knows, weighted as GitHub uses up Included usage (each job by its runner's price, [`RUNNER_PRICES`]), or the org's own billed minutes when
 //! the token may read them (`admin:org`), against its Included usage in Linux minutes: the plan the user picked in
 //! Settings, else Free. It resets at 00:00 UTC on the 1st. Reaching 70% and 90% of a picked plan's is a Needs you item
 //! each, once a month.
@@ -31,7 +31,8 @@ pub struct RunMinutes {
     pub minutes: u32,
     /// The run had completed: it isn't read again until a rerun.
     pub done: bool,
-    /// `minutes` as they use up a Billing account's Included usage: each job's times its runner's [`job_weight`].
+    /// `minutes` as they use up a Billing account's Included usage, in Linux minutes: each job's times its runner's
+    /// [`job_weight`], the run's sum rounded to the minute.
     #[serde(default)]
     pub weighted: u32,
 }
@@ -46,17 +47,35 @@ pub fn weighted_total(runs: &BTreeMap<String, RunMinutes>) -> u32 {
     runs.values().map(|r| r.weighted).sum()
 }
 
-/// How many minutes of a Billing account's Included usage one minute of `job` uses up: 10 on a macOS runner, 2 on Windows, 1 on
-/// Linux, by the runner's labels.
-pub fn job_weight(job: &Value) -> u32 {
+/// What a minute of each GitHub-hosted runner costs, in dollars, by the start of a label that picks it: GitHub's
+/// prices on 30/11/2026 (docs.github.com/en/billing/reference/actions-runner-pricing). A job none of them matches
+/// runs on Linux, at [`LINUX_DOLLARS_PER_MINUTE`].
+pub const RUNNER_PRICES: [(&str, f64); 2] = [("macos", 0.062), ("windows", 0.010)];
+
+/// How many Linux minutes of a Billing account's Included usage one minute of `job` uses up: its runner's price,
+/// by its labels (see [`RUNNER_PRICES`]), over Linux's.
+pub fn job_weight(job: &Value) -> f64 {
     let labels = job["labels"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_ascii_lowercase).collect::<Vec<_>>();
-    if labels.iter().any(|l| l.starts_with("macos")) {
-        10
-    } else if labels.iter().any(|l| l.starts_with("windows")) {
-        2
-    } else {
-        1
-    }
+    let price = RUNNER_PRICES.iter().find(|(prefix, _)| labels.iter().any(|l| l.starts_with(prefix))).map_or(LINUX_DOLLARS_PER_MINUTE, |(_, p)| *p);
+    price / LINUX_DOLLARS_PER_MINUTE
+}
+
+/// The weights of [`RUNNER_PRICES`] in words: "macOS jobs count 10.3×, Windows 1.67×".
+pub fn weights_text() -> String {
+    let name = |prefix: &str| match prefix {
+        "macos" => "macOS".to_string(),
+        "windows" => "Windows".to_string(),
+        other => other.to_string(),
+    };
+    let weights = RUNNER_PRICES.iter().enumerate().map(|(i, (prefix, price))| format!("{}{} {}×", name(prefix), if i == 0 { " jobs count" } else { "" }, three_digits(price / LINUX_DOLLARS_PER_MINUTE)));
+    weights.collect::<Vec<_>>().join(", ")
+}
+
+/// `x` to three significant digits, without trailing zeros: 10.3, 1.67, 2.
+fn three_digits(x: f64) -> String {
+    let decimals = if x >= 100.0 { 0 } else if x >= 10.0 { 1 } else { 2 };
+    let s = format!("{x:.decimals$}");
+    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
 }
 
 /// The minutes GitHub bills for `job`: its time rounded up to the minute. A skipped job, one still running and one
@@ -104,18 +123,18 @@ async fn of_runs(state: &AppState, repo: &str, filter: &str, since: &str, known:
 
 /// The minutes of run `id`'s jobs, every attempt's, and weighted (see [`job_weight`]).
 async fn run_minutes(state: &AppState, repo: &str, id: i64) -> anyhow::Result<(u32, u32)> {
-    let (mut minutes, mut weighted) = (0, 0);
+    let (mut minutes, mut weighted) = (0, 0.0);
     for page in 1..=MAX_PAGES {
         let v = crate::github::get(state, &format!("/repos/{repo}/actions/runs/{id}/jobs?filter=all&per_page={PER_PAGE}&page={page}")).await?;
         let jobs = v["jobs"].as_array().cloned().unwrap_or_default();
         minutes += jobs.iter().map(job_minutes).sum::<u32>();
-        weighted += jobs.iter().map(|j| job_minutes(j).saturating_mul(job_weight(j))).sum::<u32>();
+        weighted += jobs.iter().map(|j| f64::from(job_minutes(j)) * job_weight(j)).sum::<f64>();
         let listed = v["total_count"].as_u64().map_or(usize::MAX, |n| n as usize);
         if jobs.len() < PER_PAGE || page * PER_PAGE >= listed {
             break;
         }
     }
-    Ok((minutes, weighted))
+    Ok((minutes, weighted.round() as u32))
 }
 
 // ---- Each Billing account's month, against its Included usage ----
@@ -603,8 +622,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_billing_accounts_month_weights_macos_and_windows_jobs_as_github_uses_up_included_minutes() {
-        assert_eq!([json!(["ubuntu-latest"]), json!(["macos-14"]), json!(["macOS-latest-xlarge"]), json!(["windows-2022"]), json!(null)].iter().map(|l| job_weight(&json!({ "labels": l }))).collect::<Vec<_>>(), vec![1, 10, 10, 2, 1]);
+    async fn a_billing_accounts_month_weights_macos_and_windows_jobs_by_their_runners_price() {
+        let price = |prefix: &str| RUNNER_PRICES.iter().find(|(p, _)| *p == prefix).unwrap().1;
+        let (mac, win) = (price("macos") / LINUX_DOLLARS_PER_MINUTE, price("windows") / LINUX_DOLLARS_PER_MINUTE);
+        assert_eq!([json!(["ubuntu-latest"]), json!(["macos-14"]), json!(["macOS-latest-xlarge"]), json!(["windows-2022"]), json!(null)].iter().map(|l| job_weight(&json!({ "labels": l }))).collect::<Vec<_>>(), vec![1.0, mac, mac, win, 1.0]);
+        // GitHub's prices today: macOS $0.062 a minute, Windows $0.010, against Linux's $0.006.
+        assert_eq!(weights_text(), "macOS jobs count 10.3×, Windows 1.67×");
         let st = crate::tasks::tests::state();
         let fake = crate::github::tests::own_fake(&st);
         project(&st, "app", Some("https://github.com/mobile/app.git"));
@@ -612,13 +635,18 @@ mod tests {
         fake.route("GET", &format!("/repos/{repo}"), 200, json!({ "private": true, "owner": { "type": "User" } }));
         fake.route("GET", &format!("/repos/{repo}/actions/runs"), 200, json!({ "total_count": 1, "workflow_runs": [run(1)] }));
         let job = |secs: i64, label: &str| json!({ "conclusion": "success", "started_at": "2026-11-24T10:00:00Z", "completed_at": (chrono::DateTime::parse_from_rfc3339("2026-11-24T10:00:00Z").unwrap() + chrono::Duration::seconds(secs)).to_rfc3339(), "labels": [label] });
-        // 2 min on Linux, 2 on macOS, 3 on Windows: 7 minutes of jobs, 2 + 20 + 6 of the included ones.
-        fake.route("GET", &format!("/repos/{repo}/actions/runs/1/jobs"), 200, json!({ "total_count": 3, "jobs": [job(120, "ubuntu-latest"), job(120, "macos-14"), job(180, "windows-latest")] }));
+        let mut skipped = job(600, "windows-latest");
+        skipped["conclusion"] = json!("skipped");
+        let own = json!({ "conclusion": "success", "started_at": "2026-11-24T10:00:00Z", "completed_at": "2026-11-24T10:10:00Z", "labels": ["self-hosted", "macOS"] });
+        // 2 min on Linux, 3 on macOS, 6 on Windows: 11 minutes of jobs, 2 + 31 + 10 of the included ones. A skipped job
+        // and one on a self-hosted runner cost none, whatever their labels.
+        fake.route("GET", &format!("/repos/{repo}/actions/runs/1/jobs"), 200, json!({ "total_count": 5, "jobs": [job(120, "ubuntu-latest"), job(180, "macos-14"), job(360, "windows-latest"), skipped, own] }));
         let out = of_branch(&st, repo, "spec/1-x", "2026-11-24T09:00:00Z", &BTreeMap::new()).await.unwrap();
-        assert_eq!((total(&out), weighted_total(&out)), (7, 28));
+        let weighted = (2.0 + 3.0 * mac + 6.0 * win).round() as u32;
+        assert_eq!((total(&out), weighted_total(&out), weighted), (11, weighted, 43));
         follow(&st, Utc::now()).await;
         let v = accounts_now(&st).await;
-        assert_eq!((&account(&v, "mobile")["minutes"], &account(&v, "mobile")["repos"][0]["minutes"]), (&json!(28), &json!(28)));
+        assert_eq!((&account(&v, "mobile")["minutes"], &account(&v, "mobile")["repos"][0]["minutes"]), (&json!(43), &json!(43)));
     }
 
     /// A finished job of a minute.

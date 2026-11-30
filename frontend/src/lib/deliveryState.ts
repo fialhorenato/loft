@@ -62,7 +62,7 @@ export function deliveryStateLine(
 export function actionsMinutesLine(d: Pick<IssueDelivery, "state" | "started" | "actions_minutes" | "actions_weighted"> | null): string | null {
   if (!d?.started || typeof d.actions_minutes !== "number") return null;
   const done = ["ready", "settled", "merged"].includes(d.state);
-  const weighted = typeof d.actions_weighted === "number" && d.actions_weighted > d.actions_minutes ? ` · ${d.actions_weighted} of the Included usage (macOS 10×, Windows 2×)` : "";
+  const weighted = typeof d.actions_weighted === "number" && d.actions_weighted > d.actions_minutes ? ` · ${d.actions_weighted} of the Included usage (macOS and Windows jobs count by their runner's price)` : "";
   return `GitHub Actions: ${d.actions_minutes} min of jobs${done ? "" : " so far"}${weighted}`;
 }
 

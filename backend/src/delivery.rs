@@ -4377,10 +4377,10 @@ pub(crate) fn done(state: &AppState, repo: &str, spec: i64) {
 }
 
 /// What a Delivery on GitHub spent on Actions, for its done summary: its jobs' time, and what that used up of the
-/// owner's included minutes when macOS or Windows jobs weigh more. None for a plan kept in Loft.
+/// Billing account's Included usage, in Linux minutes, when macOS or Windows jobs weigh more. None for a plan kept in Loft.
 pub(crate) fn minutes_line(d: &Delivery) -> Option<String> {
     let (n, w) = (crate::actions::total(&d.actions_runs), crate::actions::weighted_total(&d.actions_runs));
-    let weighted = if w > n { format!(" ({w} of the owner's included minutes: macOS jobs count 10×, Windows 2×)") } else { String::new() };
+    let weighted = if w > n { format!(" ({w} Linux minutes of the Billing account's Included usage: {})", crate::actions::weights_text()) } else { String::new() };
     (!d.local).then(|| format!("GitHub Actions: {n} min of jobs on its {} `{}`{weighted}.", branch_name(d), d.branch))
 }
 

@@ -150,7 +150,7 @@ export type IssueDelivery = {
   ci_since?: string | null;
   /** The GitHub Actions minutes its branch spent so far, each job rounded up as GitHub bills it; null before it started or in a plan kept in Loft. An older server doesn't send it. */
   actions_minutes?: number | null;
-  /** `actions_minutes` as they use up the Billing account's Included usage (macOS jobs count 10×, Windows 2×); null when `actions_minutes` is. An older server doesn't send it. */
+  /** `actions_minutes` as they use up the Billing account's Included usage (each job by its runner's price over Linux's: macOS about 10.3×, Windows about 1.67×); null when `actions_minutes` is. An older server doesn't send it. */
   actions_weighted?: number | null;
   spec?: boolean;
   current?: { number: number; title: string } | null;
