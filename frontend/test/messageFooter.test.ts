@@ -50,11 +50,11 @@ test("the agent's message starts its footer with Reply, then Save, and nothing f
   assert.equal(r.footer.firstElementChild!.tagName, "BUTTON");
 });
 
-test("a queued message from an agent shows the mark and Cancel before the time and Reply", () => {
+test("a queued message from an agent shows the mark, Cancel and Send now naming it, before the time and Reply", () => {
   const r = row(msg(5, "user", { from_agent: lead }));
-  assert.deepEqual(r.labels, ["Cancel this queued message from Loft Lead", "Save this message", "Reply to Loft Lead"]);
+  assert.deepEqual(r.labels, ["Cancel this queued message from Loft Lead", "Send this message from Loft Lead now", "Save this message", "Reply to Loft Lead"]);
   assert.equal(r.inFooter, true);
-  assert.match(r.footer.textContent!, /^\s*Queued until this run ends Cancel.*Reply$/);
+  assert.match(r.footer.textContent!, /^\s*Queued until this run ends Cancel Send now.*Reply$/);
 });
 
 test("a cancelled message offers Copy to box and no Reply or Save", () => {

@@ -36,6 +36,8 @@ import { useAutoGrow } from "../../lib/autoGrow";
 import { openShortcut } from "../../lib/shortcuts";
 import { EMPTY_DRAFT, loadDraft } from "../../lib/draft";
 import { openTalk } from "../../lib/talk";
+import { needsSetup } from "../../lib/voiceSetup";
+import { useWhisper } from "../../hooks/voice";
 import { useDraft } from "../../lib/useDraft";
 import { filterCommands, parseLoop, terminalNote } from "../../lib/commands";
 import { useCommands } from "../../lib/useCommands";
@@ -140,6 +142,7 @@ export function Chat({
   const commands = useCommands(agent.id, !!agent.running);
   const commandNames = useMemo(() => commands.map((c) => c.name), [commands]);
   const sending = useAction();
+  const voiceSetup = needsSetup(useWhisper().status);
   const stop = useAction();
   const wake = useAction();
   const clear = useAction();
@@ -877,8 +880,10 @@ export function Chat({
                   className={cx("relative block w-full resize-none text-ellipsis bg-transparent py-1.5 text-[14px] outline-none placeholder:truncate placeholder:text-fg-3", highlighted && "text-transparent caret-fg")}
                 />
               </div>
-              <button className="btn-ghost size-8 justify-center p-0" onClick={() => openTalk(agent.id)} aria-label="Talk" title={`Talk to ${agent.name}`}>
+              <button className="btn-ghost relative size-8 justify-center p-0" onClick={() => openTalk(agent.id)} aria-label={voiceSetup ? "Set up voice" : "Talk"} title={voiceSetup ? "Set up voice" : `Talk to ${agent.name}`}>
                 <Mic className="size-4" />
+                {/* Windows and Linux without a voice model: the mic opens "Set up voice". */}
+                {voiceSetup && <span aria-hidden className="absolute right-1 top-1 size-2 rounded-full bg-warn" />}
               </button>
               <ActionButton
                 className="size-8 justify-center p-0"
@@ -992,7 +997,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
   const cancel = useAction();
   const sendNow = useAction();
   // The footer's status on a message waiting in the queue, yours or another agent's: Cancel, or Copy to box once cancelled.
-  // Yours can also be sent now, into the run in progress; another agent's waits for the run to end.
+  // Either can also be sent now, into the run in progress (an agent's still reads as from that agent).
   const sender = m.meta?.from_agent ? (findAgent(agents, m.meta.from_agent.id)?.name ?? m.meta.from_agent.name) : null;
   const status =
     agent.queued_messages?.includes(m.id) ? (
@@ -1003,11 +1008,9 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
         <button type="button" className="msg-act text-warn hover:bg-warn/[0.12] hover:text-warn" aria-label={sender ? `Cancel this queued message from ${sender}` : "Cancel this queued message"} disabled={cancel.busy} onClick={() => void cancel.run(() => api.cancelQueued(agent.id, m.id)).then((r) => r && !r.ok && cancel.setError("The agent already took this message"))}>
           <X className="size-3.5" aria-hidden /> Cancel
         </button>
-        {!sender && (
-          <button type="button" className="msg-act text-accent hover:bg-accent/[0.12] hover:text-accent" title="Deliver it into the run in progress now, instead of when it ends" disabled={sendNow.busy || cancel.busy} onClick={() => void sendNow.run(() => api.sendNow(agent.id, m.id)).then((r) => r && !r.ok && sendNow.setError("This run takes no more messages: it waits for the next one"))}>
-            <SendHorizontal className="size-3.5" aria-hidden /> Send now
-          </button>
-        )}
+        <button type="button" className="msg-act text-accent hover:bg-accent/[0.12] hover:text-accent" aria-label={sender ? `Send this message from ${sender} now` : undefined} title="Deliver it into the run in progress now, instead of when it ends" disabled={sendNow.busy || cancel.busy} onClick={() => void sendNow.run(() => api.sendNow(agent.id, m.id)).then((r) => r && !r.ok && sendNow.setError("This run takes no more messages: it waits for the next one"))}>
+          <SendHorizontal className="size-3.5" aria-hidden /> Send now
+        </button>
         {(cancel.error || sendNow.error) && <span className="px-1 text-bad">{cancel.error || sendNow.error}</span>}
       </>
     ) : m.meta?.sent_now ? (
