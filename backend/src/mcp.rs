@@ -221,6 +221,12 @@ fn tool_error(t: impl Into<String>) -> Value {
 
 pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) -> Value {
     if let Ok(Some(me)) = state.db.get_agent(agent_id) {
+        if let Some(r) = crate::org::mcp_call(state, &me, name, &args).await {
+            return match r {
+                Ok(t) => text(t),
+                Err(e) => tool_error(e),
+            };
+        }
         if let Some(r) = match crate::setup::mcp_call(state, &me, name, &args).await {
             None => match crate::planning::mcp_call(state, &me, name, &args).await {
                 None => match crate::delivery::mcp_call(state, &me, name, &args).await {
@@ -260,7 +266,7 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
             if content.trim().is_empty() {
                 return tool_error("content is required: the memory's body");
             }
-            match state.db.add_memory(agent_id, title.trim(), content.trim(), s("tags").trim()) {
+            match crate::org::memories(state, agent_id).add_memory(agent_id, title.trim(), content.trim(), s("tags").trim()) {
                 Ok(m) => {
                     state.emit(Event::Memory { agent_id: agent_id.into() });
                     text(format!("Saved memory #{}", m.id))
@@ -271,9 +277,9 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
         "recall" => {
             let q = s("query");
             let res = if q.trim().is_empty() {
-                state.db.list_memories(agent_id)
+                crate::org::memories(state, agent_id).list_memories(agent_id)
             } else {
-                state.db.search_memories(agent_id, q.trim())
+                crate::org::memories(state, agent_id).search_memories(agent_id, q.trim())
             };
             match res {
                 Ok(ms) if ms.is_empty() => text("No matching memories."),
@@ -308,7 +314,7 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
             if content.is_some_and(str::is_empty) {
                 return tool_error("content can't be empty; omit it to keep the current one, or use forget");
             }
-            match state.db.update_memory(agent_id, id, title, content) {
+            match crate::org::memories(state, agent_id).update_memory(agent_id, id, title, content) {
                 Ok(Some(m)) => {
                     state.emit(Event::Memory { agent_id: agent_id.into() });
                     text(format!("Updated memory #{}", m.id))
@@ -319,7 +325,7 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
         }
         "forget" => {
             let id = args["id"].as_i64().or_else(|| s("id").trim_start_matches('#').parse().ok());
-            match id.map(|id| state.db.delete_memory(agent_id, id)) {
+            match id.map(|id| crate::org::memories(state, agent_id).delete_memory(agent_id, id)) {
                 Some(Ok(true)) => {
                     state.emit(Event::Memory { agent_id: agent_id.into() });
                     text("Forgotten.")
@@ -571,7 +577,14 @@ pub async fn handle(State(state): State<AppState>, Path(agent_id): Path<String>,
             "instructions": "Loft: your memory, status, avatar, and permission tools."
         }),
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools(&state) }),
+        "tools/list" => {
+            let mut all = tools(&state);
+            // A shared agent's hand-off tools (org.rs).
+            if crate::org::on() && state.db.get_agent(&agent_id).ok().flatten().is_some_and(|a| a.shared_by.is_some()) {
+                all.as_array_mut().unwrap().extend(crate::org::tools());
+            }
+            json!({ "tools": all })
+        }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));

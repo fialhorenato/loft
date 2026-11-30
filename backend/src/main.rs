@@ -20,6 +20,8 @@ mod planning;
 mod ports;
 mod guard;
 mod herdr;
+mod hosted;
+mod org;
 mod kill_guard;
 mod chat_commands;
 mod login;
@@ -56,6 +58,7 @@ mod testdir;
 mod updater;
 mod uploads;
 mod voice;
+mod whisper;
 mod workflows;
 mod usage;
 
@@ -86,6 +89,11 @@ fn main() -> anyhow::Result<()> {
 fn api_routes() -> Router<AppState> {
     Router::new()
         .route("/info", get(api::info))
+        .route("/hosted/idle", get(hosted::idle))
+        .route("/hosted/org", get(org::info))
+        .route("/hosted/handoff", post(org::receive))
+        .route("/hosted/handoffs/{id}", post(org::decide))
+        .route("/agents/{id}/share", post(org::set_shared))
         .route("/update", get(api::update_status))
         .route("/usage", get(api::usage))
         .route("/claude/login", get(login::get))
@@ -174,6 +182,9 @@ fn api_routes() -> Router<AppState> {
         .route("/voice/brief", post(voice::brief))
         .route("/voice/transcribe", post(voice::transcribe))
         .route("/voice/status", get(voice::status))
+        .route("/voice/model", put(whisper::choose).delete(whisper::remove))
+        .route("/voice/model/download", post(whisper::download))
+        .route("/voice/model/cancel", post(whisper::cancel))
         .route("/devices", get(devices::list).post(devices::register))
         .route("/devices/{token}", axum::routing::patch(devices::update).delete(devices::remove))
         .route("/devices/{token}/test", post(devices::test))
@@ -218,6 +229,8 @@ fn app(state: &AppState, dist: &std::path::Path) -> Router {
         // visits read and drive the API from their browser.
         .fallback_service(ServeDir::new(dist).fallback(ServeFile::new(dist.join("index.html"))))
         .layer(compression())
+        // Hosted, one Loft per member: only loft-gate and the member's own processes get in (org.rs).
+        .layer(axum::middleware::from_fn(org::require_instance))
         .with_state(state.clone())
 }
 
@@ -295,22 +308,31 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(prs::backfill(state.clone()));
     tokio::spawn(delivery::track_open_prs(state.clone()));
     tokio::spawn(agents::backfill_context(state.clone()));
-    tokio::spawn(updater::updater(state.clone(), root.clone()));
+    // Hosted machines get new versions from the control plane, never by pulling and building on the machine.
+    if !hosted::on() {
+        tokio::spawn(updater::updater(state.clone(), root.clone()));
+    }
     tokio::spawn(system::sampler(state.clone()));
     tokio::spawn(grill::sweeper(state.clone()));
     tokio::spawn(needs_you::watcher(state.clone()));
     tokio::spawn(agents::quiet_watcher(state.clone()));
     tokio::spawn(processes::pruner(state.cfg.storage_dir.clone()));
-    tokio::spawn(mac_access::watcher(state.clone()));
-    let port = state.cfg.port;
-    tokio::task::spawn_blocking(move || tailnet::check_https(port));
+    // macOS folder access and Tailscale's HTTPS name belong to a Mac; a hosted machine has neither.
+    if !hosted::on() {
+        tokio::spawn(mac_access::watcher(state.clone()));
+        let port = state.cfg.port;
+        tokio::task::spawn_blocking(move || tailnet::check_https(port));
+    }
     tokio::spawn(mirror::poller(state.clone()));
     tokio::spawn(delivery::ci_poller(state.clone()));
     tokio::spawn(actions::poller(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(sweep::scheduler(state.clone()));
-    tokio::spawn(simulator::tidier(state.clone()));
+    if !hosted::on() {
+        tokio::spawn(simulator::tidier(state.clone()));
+    }
     tokio::spawn(processes::idle_stopper(state.clone()));
+    tokio::spawn(org::syncer(state.clone()));
 
     // Serve the built frontend when present (production mode).
     let app = app(&state, &root.join("frontend").join("dist"));
