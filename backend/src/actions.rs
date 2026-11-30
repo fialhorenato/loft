@@ -4,8 +4,8 @@
 //! Each Billing account (the org or account that owns a repo) has its month too: the sum of its private repos Loft
 //! knows, weighted as GitHub uses up Included usage (each job by its runner's price, [`RUNNER_PRICES`]), or the org's own billed minutes when
 //! the token may read them (`admin:org`), against its Included usage in Linux minutes: the plan the user picked in
-//! Settings, else Free. It resets at 00:00 UTC on the 1st. Reaching 70% and 90% of a picked plan's is a Needs you item
-//! each, once a month.
+//! Settings, else Free. It resets at 00:00 UTC on the 1st. Reaching 70%, 90% and 100% of it is a Needs you item each, once
+//! a month, for every Billing account with a private repo, its plan picked or presumed.
 
 use crate::api::{ApiResult, bad};
 use crate::state::AppState;
@@ -150,7 +150,7 @@ const META_HOURS: i64 = 6;
 const OVERLAP_DAYS: i64 = 2;
 
 /// The warning lines, in percent of a Billing account's Included usage.
-pub const LINES: [u32; 2] = [70, 90];
+pub const LINES: [u32; 3] = [70, 90, 100];
 
 /// The most minutes of an `other` plan.
 const MAX_MINUTES: u64 = 1_000_000;
@@ -477,18 +477,16 @@ async fn billed_minutes(state: &AppState, org: &str, now: DateTime<Utc>) -> anyh
     }
 }
 
-/// Notes when each Billing account's month first reached each line of its Included usage, and forgets the lines of
-/// other months. Only a plan the user picked counts for now.
+/// Notes when each Billing account's month first reached each line of its Included usage, picked or presumed, and
+/// forgets the lines of other months.
 pub(crate) fn note_crossed(state: &AppState, now: DateTime<Utc>) {
     let month = month_of(now);
     for u in months(state, now) {
         let mut a = accounts(state).remove(&u.account).unwrap_or_default();
         let before = a.crossed.clone();
         a.crossed.retain(|k, _| k.starts_with(&format!("{month}:")));
-        if u.chosen {
-            for line in LINES.into_iter().filter(|&l| reached(u.minutes, u.plan.minutes(), l)) {
-                a.crossed.entry(format!("{month}:{line}")).or_insert_with(|| now.to_rfc3339());
-            }
+        for line in LINES.into_iter().filter(|&l| reached(u.minutes, u.plan.minutes(), l)) {
+            a.crossed.entry(format!("{month}:{line}")).or_insert_with(|| now.to_rfc3339());
         }
         if a.crossed != before {
             save_account(state, &u.account, &a);
@@ -507,20 +505,28 @@ pub struct Warning {
     pub billed: bool,
     /// When the month's minutes reached the line.
     pub at: String,
+    /// The Billing account's billing page on GitHub.
+    pub billing_url: String,
 }
 
-/// The Billing accounts over a line of the Included usage of the plan picked for them: the highest line each reached
-/// this month and is still over.
+/// The billing page on GitHub of Billing account `account` of `kind`: an org's own, or the signed-in account's.
+pub fn billing_url(account: &str, kind: &str) -> String {
+    if kind == "Organization" { format!("https://github.com/organizations/{account}/settings/billing") } else { "https://github.com/settings/billing".to_string() }
+}
+
+/// The Billing accounts with a private repo over a line of their Included usage, picked or presumed: the highest line
+/// each reached this month and is still over.
 pub fn warnings(state: &AppState, now: DateTime<Utc>) -> Vec<Warning> {
     let month = month_of(now);
     months(state, now)
         .into_iter()
-        .filter(|u| u.chosen)
+        .filter(|u| u.repos.iter().any(|(_, _, private)| *private))
         .filter_map(|u| {
             let included = u.plan.minutes();
             let line = LINES.into_iter().rev().find(|&l| reached(u.minutes, included, l) && u.crossed.contains_key(&format!("{month}:{l}")))?;
             let at = u.crossed[&format!("{month}:{line}")].clone();
-            Some(Warning { account: u.account, month: month.clone(), line, minutes: u.minutes, included, billed: u.billed, at })
+            let billing_url = billing_url(&u.account, &u.kind);
+            Some(Warning { account: u.account, month: month.clone(), line, minutes: u.minutes, included, billed: u.billed, at, billing_url })
         })
         .collect()
 }
@@ -783,7 +789,7 @@ mod tests {
         assert_eq!(listed, format!("/repos/acme/api/actions/runs?created=%3E%3D{month}-01&per_page=100&page=1"));
         assert!(fake.seen("/orgs/").is_empty(), "a 403 isn't the older billing's cue");
         assert!(fake.seen("/organizations/solo-dev").is_empty(), "an account has no org billing");
-        assert!(quota_items(&st).is_empty(), "a presumed plan doesn't warn yet");
+        assert!(quota_items(&st).is_empty(), "7 minutes are far under the presumed Free's 2000");
 
         // Within `MONTH_EVERY` nothing is read again.
         let reads = fake.seen("/repos/").len();
@@ -837,10 +843,98 @@ mod tests {
         assert_eq!(w.iter().map(|w| (w.month.clone(), w.line, w.minutes)).collect::<Vec<_>>(), vec![(month_of(next), 90, 9)]);
         assert_eq!(crossed(&st), vec![format!("{}:70", month_of(next)), format!("{}:90", month_of(next))], "last month's lines are forgotten");
 
-        // No plan picked, no warnings yet.
+        // No plan picked: Free is presumed again, and 9 of its 2000 minutes are under every line.
         quota(&st, "acme", Value::Null).await.unwrap();
         assert!(warnings(&st, next).is_empty());
         assert_eq!(months(&st, next).iter().find(|u| u.account == "acme").map(|u| (u.minutes, u.plan, u.chosen)), Some((9, Plan::Free, false)));
+    }
+
+    /// The Needs you item about Actions Included usage, as clients get it, and its push.
+    fn quota_item(st: &AppState) -> (Value, crate::needs_you::PushItem) {
+        let v = crate::needs_you::snapshot(st).unwrap();
+        let item = v["items"].as_array().unwrap().iter().find(|i| i["type"] == "actions_quota").expect("an Actions item").clone();
+        let push = crate::needs_you::to_push(&crate::needs_you::collect(st).unwrap().into_iter().find(|i| i.kind == "actions_quota").unwrap());
+        (item, push)
+    }
+
+    #[tokio::test]
+    async fn a_billing_account_with_nothing_set_warns_at_70_90_and_100_percent_once_a_month_with_its_billing_on_github() {
+        let st = crate::tasks::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        project(&st, "api", Some("https://github.com/acme/api"));
+        project(&st, "site", Some("https://github.com/acme/site"));
+        project(&st, "tool", Some("https://github.com/solo-dev/tool"));
+        fake.route("GET", "/organizations/acme/settings/billing/usage", 403, json!({ "message": "Must have admin rights" }));
+        // No plan picked: the presumed Free's 2000 minutes.
+        // acme/api's runs so far, a completed run being read once: each new one brings the month to `minutes`.
+        let runs = std::cell::RefCell::new(vec![(1i64, vec![1399 * 60])]);
+        let at = |fake: &crate::github::tests::Fake, minutes: i64| {
+            let mut r = runs.borrow_mut();
+            let so_far: i64 = r.iter().map(|(_, s)| s[0] / 60).sum();
+            if minutes > so_far {
+                let id = r.len() as i64 + 1;
+                r.push((id, vec![(minutes - so_far) * 60]));
+            }
+            let listed: Vec<(i64, &[i64])> = r.iter().map(|(id, s)| (*id, s.as_slice())).collect();
+            repo_on(fake, "acme/api", true, "Organization", &listed);
+        };
+        at(&fake, 1399);
+        repo_on(&fake, "acme/site", false, "Organization", &[]);
+        repo_on(&fake, "solo-dev/tool", true, "User", &[(5, &[60])]);
+        let now = Utc::now();
+        let month = month_of(now);
+        follow(&st, now).await;
+        assert_eq!(account(&accounts_now(&st).await, "acme")["included"]["source"], json!("presumed"));
+        assert!(quota_items(&st).is_empty(), "1399 of 2000 is under 70%");
+
+        // 70%, then 90%: each line its own item, linking the org's billing on GitHub and Settings.
+        let billing = "https://github.com/organizations/acme/settings/billing";
+        at(&fake, 1400);
+        again(&st);
+        follow(&st, now).await;
+        assert_eq!(quota_items(&st), vec![(format!("actions_quota:acme:{month}:70"), "acme used 70% of its GitHub Actions Included usage".into(), "1400 of 2000 minutes this month, past 70% of the Included usage.".into())]);
+        let (item, push) = quota_item(&st);
+        assert_eq!(item["links"], json!([{ "label": "Billing on GitHub", "url": billing }, { "label": "Settings → GitHub API", "path": "/settings#github" }]));
+        assert_eq!(item["actions"][0], json!({ "kind": "open", "label": "Open billing", "target": { "url": billing } }));
+        assert_eq!(push.target, json!({ "url": billing }), "tapping the push opens the billing");
+        at(&fake, 1800);
+        again(&st);
+        follow(&st, now).await;
+        assert_eq!(quota_items(&st).into_iter().map(|i| i.0).collect::<Vec<_>>(), vec![format!("actions_quota:acme:{month}:90")]);
+
+        // 100%: used up, the CI may stop or start charging.
+        at(&fake, 2000);
+        again(&st);
+        follow(&st, now).await;
+        let id100 = format!("actions_quota:acme:{month}:100");
+        assert_eq!(quota_items(&st), vec![(id100.clone(), "acme used up its GitHub Actions Included usage".into(), "Included usage used up: the CI may stop or start charging. 2000 of 2000 minutes this month.".into())]);
+        let (item, push) = quota_item(&st);
+        assert_eq!(item["links"][0], json!({ "label": "Billing on GitHub", "url": billing }));
+        assert_eq!(push.title, "GitHub Actions: acme used up its Included usage");
+        assert!(item["text"].as_str().unwrap().contains("GitHub stops running its jobs or starts charging"), "{}", item["text"]);
+
+        // Done: no line comes back this month, however often the month is read and however far past it goes.
+        let _ = crate::needs_you::dismiss_item(State(st.clone()), Path(id100.clone())).await.unwrap();
+        at(&fake, 2600);
+        again(&st);
+        follow(&st, now).await;
+        assert!(quota_items(&st).is_empty());
+        assert_eq!(accounts(&st)["acme"].crossed.keys().cloned().collect::<Vec<_>>(), vec![format!("{month}:100"), format!("{month}:70"), format!("{month}:90")]);
+
+        // Next month each line comes again: the month's minutes start over, here straight past 100%.
+        let next = month_start(now) + chrono::Duration::days(40);
+        again(&st);
+        follow(&st, next).await;
+        let w = warnings(&st, next);
+        assert_eq!(w.iter().map(|w| (w.account.as_str(), w.month.clone(), w.line)).collect::<Vec<_>>(), vec![("acme", month_of(next), 100)]);
+        assert_eq!(accounts(&st)["acme"].crossed.len(), 3, "this month's three lines, last month's forgotten");
+
+        // A personal account links the signed-in account's billing.
+        repo_on(&fake, "solo-dev/tool", true, "User", &[(5, &[60]), (6, &[1499 * 60])]);
+        again(&st);
+        follow(&st, next).await;
+        let w = warnings(&st, next).into_iter().find(|w| w.account == "solo-dev").expect("solo-dev at 75%");
+        assert_eq!((w.line, w.billing_url.as_str()), (70, "https://github.com/settings/billing"));
     }
 
     #[tokio::test]

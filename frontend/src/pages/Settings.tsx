@@ -148,7 +148,7 @@ function WorkflowScope({ scopes }: { scopes?: string[] | null }) {
 }
 
 /** Each Billing account's GitHub Actions minutes this month against its Included usage, with its plan to pick: Needs
- *  you warns at 70% and 90% of a picked plan's. */
+ *  you warns at 70%, 90% and 100% of it, picked or presumed. */
 function IncludedUsages() {
   const [v, setV] = useState<ActionsAccounts | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -169,7 +169,7 @@ function IncludedUsages() {
       {v?.accounts.map((a) => <AccountUsage key={a.account} a={a} onSaved={setV} />)}
       <p className="text-[11.5px] text-fg-3">
         Per Billing account (the org or account that owns the repos), in minutes of GitHub's Linux runner ($0.006 each): the sum of its private repos Loft knows, each job rounded up to the minute (public repos are free) and weighted as GitHub uses up Included usage, by each runner's price over Linux's (a macOS minute counts about 10.3, $0.062; a Windows one about 1.67, $0.010; self-hosted and skipped jobs none), or the org's own billed minutes when the token has <code className="font-mono">admin:org</code>.
-        The Included usage comes from the plan you pick, Free until you do, and resets at 00:00 UTC on the 1st. At 70% and 90% of a picked plan's, Needs you tells you, once a month.
+        The Included usage comes from the plan you pick, Free until you do, and resets at 00:00 UTC on the 1st. At 70%, 90% and 100% of it, Needs you tells you, once a month each, with a link to the Billing account's billing on GitHub.
       </p>
     </div>
   );

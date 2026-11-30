@@ -927,30 +927,45 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
         });
     }
 
-    // A Billing account's GitHub Actions minutes reached 70% or 90% of the Included usage of the plan the user picked:
-    // one item a line, a month. A higher line takes the lower one's place, and the item goes if the minutes fall under
-    // it (a bigger plan).
+    // A Billing account with a private repo reached 70%, 90% or 100% of its GitHub Actions Included usage, its plan
+    // picked or presumed: one item a line, a month. A higher line takes the lower one's place, and the item goes if the
+    // minutes fall under it (a bigger plan). Its billing page on GitHub comes first, and tapping the push opens it.
     for w in crate::actions::warnings(state, Utc::now()) {
         let id = format!("actions_quota:{}:{}:{}", w.account, w.month, w.line);
         let pct = u64::from(w.minutes) * 100 / u64::from(w.included.max(1));
-        let mut actions = vec![];
+        let mut actions = vec![json!({ "kind": "open", "label": "Open billing", "target": { "url": w.billing_url } })];
         if let Some(web) = crate::tailnet::web_url(state.cfg.port) {
             actions.push(json!({ "kind": "open", "label": "Open Settings", "target": { "url": format!("{web}/settings#github") } }));
         }
         actions.push(dismiss(&id));
         let source = if w.billed { "as GitHub bills the org" } else { "summed over its private repos Loft knows" };
+        let out = w.line >= 100;
+        let (title, reason, push) = if out {
+            (
+                format!("{} used up its GitHub Actions Included usage", w.account),
+                format!("Included usage used up: the CI may stop or start charging. {} of {} minutes this month.", w.minutes, w.included),
+                format!("GitHub Actions: {} used up its Included usage", w.account),
+            )
+        } else {
+            (
+                format!("{} used {pct}% of its GitHub Actions Included usage", w.account),
+                format!("{} of {} minutes this month, past {}% of the Included usage.", w.minutes, w.included, w.line),
+                format!("GitHub Actions: {} at {}% of its Included usage", w.account, w.line),
+            )
+        };
+        let what = if out { "It ran out: GitHub stops running its jobs or starts charging, as its billing on GitHub says." } else { "When the Included usage runs out GitHub stops running its jobs or starts charging." };
         items.push(Item {
             kind: "actions_quota",
             urgency: 1,
             agent: None,
             task_id: None,
-            title: text(&format!("{} used {pct}% of its GitHub Actions Included usage", w.account), MAX_TITLE),
-            reason: text(&format!("{} of {} minutes this month, past {}% of the Included usage.", w.minutes, w.included, w.line), MAX_REASON),
-            text: text(&format!("{} of {} minutes this month ({source}). When the Included usage runs out GitHub stops running its jobs or starts charging. Settings → GitHub API shows each repo's minutes and changes the plan; a project's CI mode `at the end` (Project settings) runs the CI only when the spec PR is ready.", w.minutes, w.included), MAX_TEXT),
+            title: text(&title, MAX_TITLE),
+            reason: text(&reason, MAX_REASON),
+            text: text(&format!("{} of {} minutes this month ({source}). {what} Settings → GitHub API shows each repo's minutes and changes the plan; a project's CI mode `at the end` (Project settings) runs the CI only when the spec PR is ready.", w.minutes, w.included), MAX_TEXT),
             created_at: w.at.clone(),
-            links: vec![json!({ "label": "Settings → GitHub API", "path": "/settings#github" })],
+            links: vec![json!({ "label": "Billing on GitHub", "url": w.billing_url }), json!({ "label": "Settings → GitHub API", "path": "/settings#github" })],
             actions,
-            push: (format!("GitHub Actions: {} at {}% of its Included usage", w.account, w.line), format!("{} of {} minutes this month", w.minutes, w.included)),
+            push: (push, format!("{} of {} minutes this month", w.minutes, w.included)),
             project: None,
             pr: None,
             id,
