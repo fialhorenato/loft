@@ -12,6 +12,9 @@ use std::process::Stdio;
 pub const LIMIT: &str = "10G";
 pub const LIMIT_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
+/// The port of Loft's own sccache server, off sccache's default (4226), so Loft only ever stops its own.
+const PORT: &str = "4227";
+
 /// Where Loft may be started with a PATH that lacks Homebrew's folders (a launch agent).
 const BREW: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 
@@ -40,46 +43,54 @@ pub fn remove(cmd: &mut tokio::process::Command) {
     for var in WRAPPERS {
         cmd.env_remove(var);
     }
-    cmd.env_remove("SCCACHE_DIR").env_remove("SCCACHE_CACHE_SIZE");
+    cmd.env_remove("SCCACHE_DIR").env_remove("SCCACHE_CACHE_SIZE").env_remove("SCCACHE_SERVER_PORT");
 }
 
 /// Every variable that puts a wrapper in front of rustc.
 const WRAPPERS: [&str; 4] = ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"];
 
-/// Stops the sccache server and empties the shared cache, so nothing built before is trusted (#757). The next build
-/// starts a new server. Tests never stop the machine's real server.
-pub async fn reset(data_dir: &Path) {
+/// Stops Loft's sccache server and empties the shared cache, so nothing built before is trusted (#757). The next
+/// build starts a new server. Whether the cache is gone. Tests never stop the machine's real server.
+pub async fn reset(data_dir: &Path) -> bool {
     reset_with(if cfg!(test) { None } else { installed() }, data_dir).await
 }
 
 /// [`reset`], the first time this version of Loft runs: the cache filled while sccache was on by default (#749).
+/// Until the cache is gone, it's tried again at the next start.
 pub async fn reset_once(data_dir: &Path) {
+    reset_once_with(if cfg!(test) { None } else { installed() }, data_dir).await
+}
+
+async fn reset_once_with(bin: Option<PathBuf>, data_dir: &Path) {
     let mark = data_dir.join("sccache-reset-757");
-    if !mark.exists() {
-        reset(data_dir).await;
+    if !mark.exists() && reset_with(bin, data_dir).await {
         if let Err(e) = tokio::fs::write(&mark, "").await {
             tracing::warn!("sccache reset mark: {e}");
         }
     }
 }
 
-async fn reset_with(bin: Option<PathBuf>, data_dir: &Path) {
+async fn reset_with(bin: Option<PathBuf>, data_dir: &Path) -> bool {
     let dir = cache_dir(data_dir);
     if let Some(bin) = bin {
         let mut stop = tokio::process::Command::new(bin);
-        stop.arg("--stop-server").env("SCCACHE_DIR", &dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+        stop.arg("--stop-server").env("SCCACHE_DIR", &dir).env("SCCACHE_SERVER_PORT", PORT);
+        stop.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
         // No server running is fine; one that doesn't answer isn't waited on forever.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(10), stop.status()).await;
     }
     match tokio::fs::remove_dir_all(&dir).await {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => tracing::warn!("emptying the sccache cache: {e}"),
-        _ => {}
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!("emptying the sccache cache: {e}");
+            false
+        }
+        _ => true,
     }
 }
 
 fn apply_with(cmd: &mut tokio::process::Command, bin: Option<PathBuf>, data_dir: &Path) {
     if let Some(bin) = bin {
-        cmd.env("RUSTC_WRAPPER", bin).env("SCCACHE_DIR", cache_dir(data_dir)).env("SCCACHE_CACHE_SIZE", LIMIT);
+        cmd.env("RUSTC_WRAPPER", bin).env("SCCACHE_DIR", cache_dir(data_dir)).env("SCCACHE_CACHE_SIZE", LIMIT).env("SCCACHE_SERVER_PORT", PORT);
     }
 }
 
@@ -99,6 +110,7 @@ mod tests {
         assert!(e.contains(&("RUSTC_WRAPPER".into(), "/bin/sccache".into())), "{e:?}");
         assert!(e.contains(&("SCCACHE_DIR".into(), "/data/sccache".into())), "{e:?}");
         assert!(e.contains(&("SCCACHE_CACHE_SIZE".into(), "10G".into())), "{e:?}");
+        assert!(e.contains(&("SCCACHE_SERVER_PORT".into(), "4227".into())), "Loft's own server: {e:?}");
     }
 
     #[test]
@@ -130,13 +142,13 @@ mod tests {
         // A fake sccache that writes down how it was called.
         let bin = d.join("bin/sccache");
         std::fs::create_dir_all(d.join("bin")).unwrap();
-        std::fs::write(&bin, format!("#!/bin/sh\necho \"$@ $SCCACHE_DIR\" > {}/called\n", d.display())).unwrap();
+        std::fs::write(&bin, format!("#!/bin/sh\necho \"$@ $SCCACHE_DIR $SCCACHE_SERVER_PORT\" > {}/called\n", d.display())).unwrap();
         std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         reset_with(Some(bin), &d).await;
         assert!(!cache.exists(), "cache emptied");
-        assert_eq!(std::fs::read_to_string(d.join("called")).unwrap().trim(), format!("--stop-server {}", cache.display()));
+        assert_eq!(std::fs::read_to_string(d.join("called")).unwrap().trim(), format!("--stop-server {} 4227", cache.display()), "only Loft's own server");
         // Without sccache, or with no cache yet, there's nothing to do and nothing fails.
-        reset_with(None, &d).await;
+        assert!(reset_with(None, &d).await);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -152,6 +164,24 @@ mod tests {
         std::fs::write(cache_dir(&d).join("entry"), "new").unwrap();
         reset_once(&d).await;
         assert!(cache_dir(&d).join("entry").exists(), "not emptied again");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_update_reset_is_tried_again_until_the_cache_is_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("sccache-retry-{}", std::process::id()));
+        let cache = cache_dir(&d);
+        std::fs::create_dir_all(cache.join("locked")).unwrap();
+        std::fs::write(cache.join("locked/entry"), "x").unwrap();
+        // A folder whose entries can't be deleted: the delete fails, so no mark.
+        std::fs::set_permissions(cache.join("locked"), std::fs::Permissions::from_mode(0o555)).unwrap();
+        reset_once_with(None, &d).await;
+        assert!(!d.join("sccache-reset-757").exists(), "no mark while the cache is there");
+        std::fs::set_permissions(cache.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        reset_once_with(None, &d).await;
+        assert!(!cache.exists() && d.join("sccache-reset-757").exists(), "emptied and marked at the next start");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

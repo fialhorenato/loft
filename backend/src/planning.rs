@@ -8756,6 +8756,14 @@ pub(crate) mod tests {
         assert!(cache.join("entry").exists());
         let _ = user("off").await.unwrap();
         assert!(cache.join("entry").exists());
+
+        // While another project builds through it, turning one more on leaves it: it's already shared.
+        planner_on(&st, "sc-other", None);
+        let _ = put(State(st.clone()), Json(serde_json::from_value(json!({ "project": "sc-other", "key": "sccache", "value": "on" })).unwrap())).await.unwrap();
+        assert!(!cache.exists(), "the first project on empties it");
+        fill();
+        let _ = user("on").await.unwrap();
+        assert!(cache.join("entry").exists(), "not emptied under sc-other's builds");
     }
 
     // ---- Merge method per project (#468) ----
