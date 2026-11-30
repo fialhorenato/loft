@@ -421,6 +421,7 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
         read_at: None,
         builtin: false,
         created_by,
+        shared_by: None,
     };
     apply_patch(state, &mut a, p)?;
     // The project's team defaults, for what the patch leaves out.
@@ -452,7 +453,16 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
 
 pub async fn update_agent(State(state): State<AppState>, Path(id): Path<String>, Json(p): Json<Value>) -> ApiResult<Value> {
     let mut a = state.db.get_agent(&id)?.ok_or_else(not_found)?;
+    let before = (!crate::org::can_edit(&a)).then(|| a.clone());
     apply_patch(&state, &mut a, &p)?;
+    // A shared agent's setup is its sharer's and the owners' (org.rs); anyone keeps their own copy's schedule.
+    if let Some(b) = before {
+        if crate::org::shared_part_changed(&b, &a) {
+            return Err(bad("This agent is shared with your org: only whoever shared it, or an owner, can change its setup."));
+        }
+    } else if a.shared_by.is_some() {
+        crate::org::publish(&a);
+    }
     state.db.save_agent(&a)?;
     emit_agent(&state, &a);
     let moved = take_lead(&state, &a)?;
@@ -484,8 +494,16 @@ pub struct DeleteOpts {
 }
 
 pub async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<DeleteOpts>) -> ApiResult<Value> {
-    if state.db.get_agent(&id)?.ok_or_else(not_found)?.builtin {
+    let a = state.db.get_agent(&id)?.ok_or_else(not_found)?;
+    if a.builtin {
         return Err(ApiError(StatusCode::FORBIDDEN, "Loft's own agent can't be deleted.".into()));
+    }
+    // A shared agent goes for everyone (org.rs): only whoever shared it, or an owner, can delete it.
+    if a.shared_by.is_some() {
+        if !crate::org::can_edit(&a) {
+            return Err(ApiError(StatusCode::FORBIDDEN, "This agent is shared with your org: only whoever shared it, or an owner, can delete it.".into()));
+        }
+        crate::org::unshare(&state, &id).map_err(|e| bad(e.to_string()))?;
     }
     agents::stop(&state, &id);
     // With the processes it left running (detached servers), so nothing of it keeps running.
@@ -801,7 +819,7 @@ pub async fn redraw_avatar(State(state): State<AppState>, Path(id): Path<String>
 // ---- memories ---------------------------------------------------------
 
 pub async fn list_memories(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
-    Ok(Json(json!(state.db.list_memories(&id)?)))
+    Ok(Json(json!(crate::org::memories(&state, &id).list_memories(&id)?)))
 }
 
 #[derive(Deserialize)]
@@ -821,13 +839,13 @@ pub async fn add_memory(State(state): State<AppState>, Path(id): Path<String>, J
     }
     // A memory added with only a title keeps the title as its body too.
     let content = if m.content.trim().is_empty() { title } else { m.content.trim() };
-    let mem = state.db.add_memory(&id, title, content, m.tags.trim())?;
+    let mem = crate::org::memories(&state, &id).add_memory(&id, title, content, m.tags.trim())?;
     state.emit(Event::Memory { agent_id: id });
     Ok(Json(json!(mem)))
 }
 
 pub async fn delete_memory(State(state): State<AppState>, Path((id, mid)): Path<(String, i64)>) -> ApiResult<Value> {
-    state.db.delete_memory(&id, mid)?;
+    crate::org::memories(&state, &id).delete_memory(&id, mid)?;
     state.emit(Event::Memory { agent_id: id });
     Ok(Json(json!({ "ok": true })))
 }

@@ -1,0 +1,70 @@
+# Builds Loft for hosted machines (Linux): the backend binary and the built web app in one tarball, the layout
+# `LOFT_ROOT` expects (frontend/dist next to the binary's .loft/ data). Machines install it from a release instead
+# of building on first boot. Tag `hosted-v<version>` to publish; run by hand to only build.
+name: Hosted release
+
+on:
+  push:
+    tags: ["hosted-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the backend
+        run: cargo build --release --locked
+        working-directory: backend
+      - name: Build the web app
+        run: |
+          . scripts/frontend-pm.sh
+          cd frontend && fe_install && fe run build
+      - name: Pack
+        run: |
+          mkdir -p out/loft/bin out/loft/frontend
+          cp backend/target/release/loft out/loft/bin/loft
+          cp -R frontend/dist out/loft/frontend/dist
+          echo "${GITHUB_SHA}" > out/loft/VERSION
+          tar -C out -czf loft-hosted-${{ matrix.arch }}.tar.gz loft
+          sha256sum loft-hosted-${{ matrix.arch }}.tar.gz > loft-hosted-${{ matrix.arch }}.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loft-hosted-${{ matrix.arch }}
+          path: loft-hosted-${{ matrix.arch }}.tar.gz*
+
+  # Loft grew up on macOS: this shows what still assumes a Mac. It doesn't hold back a release.
+  test-linux:
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+        working-directory: backend
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/hosted-v')
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: loft-hosted-*

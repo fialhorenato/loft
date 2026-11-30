@@ -56,6 +56,8 @@ export type Agent = {
   created_at: string;
   /** Loft's own agent: always there, and it can't be deleted. */
   builtin?: boolean;
+  /** Hosted, in an org: the member who shared it with the org. Its memories and files are the org's. */
+  shared_by?: string | null;
   /** The agent that created this one, if an agent did. */
   created_by?: string | null;
   running?: boolean;
@@ -566,6 +568,8 @@ export type Settings = {
   backup_dir: string;
   /** Hours with no run before an agent counts as idle and Loft shuts its Simulator device down. At least 1. */
   idle_timeout_hours: number;
+  /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
+  handoff_auto_approve?: "none" | "low" | "medium" | "high";
 };
 
 /** The backups folder, its newest backup and the last attempt's error (a good backup clears it). */
@@ -782,6 +786,9 @@ export const api = {
   agentDevices: () => req<{ devices: AgentDevice[] }>("GET", "/simulator/devices"),
   simulatorInput: (udid: string, input: SimulatorInput) => req<{ ok: boolean }>("POST", "/simulator/input", { udid, ...input }),
   info: () => req<Info>("GET", "/info"),
+  /** Hosted, in an org (org.rs): `on` is false everywhere else. */
+  org: () => req<import("./org").Org>("GET", "/hosted/org"),
+  shareAgent: (id: string, shared: boolean) => req<Agent>("POST", `/agents/${encodeURIComponent(id)}/share`, { shared }),
   update: () => req<UpdateStatus>("GET", "/update"),
   usage: () => req<Usage>("GET", "/usage"),
   system: () => req<SystemReading>("GET", "/system"),

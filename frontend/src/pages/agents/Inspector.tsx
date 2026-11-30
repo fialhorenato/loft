@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { canEditShared, memberLabel, refreshOrg, useOrg } from "../../lib/org";
 import {
   Brain, ChevronRight, Code2, Copy, File, Folder, FolderGit2, Paintbrush, Plus, Save, Server, Shield, SlidersHorizontal, Terminal, Trash2, X,
 } from "lucide-react";
@@ -169,7 +170,7 @@ function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; group
   return (
     <div className="space-y-6 p-5">
       <div className="flex items-center gap-4">
-        <Sticker avatar={agent.avatar} lead={agent.role === "lead"} size={88} />
+        <Sticker avatar={agent.avatar} lead={agent.role === "lead"} shared={!!agent.shared_by} size={88} />
         <div className="space-y-2">
           <ActionButton
             variant="secondary"
@@ -192,6 +193,8 @@ function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; group
           <p className="text-[11.5px] leading-snug text-fg-3">{agent.name} draws a new sticker from its role, instructions and main project. Its chat and context stay as they are.</p>
         </div>
       </div>
+
+      <ShareCard agent={agent} />
 
       <Field label="Name">
         <input className="input" value={draft.name} onChange={(e) => set("name", e.target.value)} />
@@ -533,6 +536,45 @@ function AccessTab({ agent, perms }: { agent: Agent; perms: PermissionRequest[] 
   );
 }
 
+/**
+ * Hosted, in an org: share the agent with everyone in it. Each member gets a copy with their own chat; the memories
+ * and files become the org's. Hidden everywhere else.
+ */
+function ShareCard({ agent }: { agent: Agent }) {
+  const org = useOrg();
+  const act = useAction();
+  if (!org.on || agent.builtin) return null;
+  const shared = !!agent.shared_by;
+  const mayChange = canEditShared(org, agent.shared_by);
+  const by = shared ? (agent.shared_by === org.me ? "you" : memberLabel(org, agent.shared_by!)) : null;
+  return (
+    <div className="space-y-2 rounded-xl border border-line p-4">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <div className="text-[13.5px] font-medium text-fg">{shared ? "Shared with your org" : "Share with your org"}</div>
+          <p className="mt-0.5 text-[11.5px] leading-snug text-fg-3">
+            {shared
+              ? `Shared by ${by}. Everyone in your org has ${agent.name}, each with their own chat; its memories and the files in team/ are the same for all of you. ${mayChange ? "" : "Only " + by + " or an owner can change its setup."}`
+              : `Everyone in your org gets ${agent.name}, each with their own chat. Its memories and a team/ folder become shared, so you can work on things together. Keys and passwords should stay out of both.`}
+          </p>
+        </div>
+        {mayChange && (
+          <ActionButton
+            variant={shared ? "secondary" : "primary"}
+            pending={act.busy}
+            pendingLabel={shared ? "Stopping…" : "Sharing…"}
+            onClick={() => act.run(async () => { await api.shareAgent(agent.id, !shared); refreshOrg(); })}
+          >
+            {shared ? "Stop sharing" : "Share"}
+          </ActionButton>
+        )}
+      </div>
+      {shared && mayChange && <p className="text-[11.5px] text-fg-3">Stopping takes it away from everyone else; you keep it, with its memories.</p>}
+      <ErrorLine error={act.error} />
+    </div>
+  );
+}
+
 export function MemoryTab({ agent }: { agent: Agent }) {
   const [mems, setMems] = useState<Memory[] | null>(null);
   const [title, setTitle] = useState("");
@@ -550,7 +592,7 @@ export function MemoryTab({ agent }: { agent: Agent }) {
   return (
     <div className="space-y-4 p-5">
       <p className="text-[12.5px] leading-relaxed text-fg-2">
-        Long-term memory is private to {agent.name}. It survives new sessions and is loaded when a session starts, so what you add or delete here reaches the agent's prompt from its next session. The agent writes here with its <code className="font-mono text-[11.5px]">remember</code> tool.
+        {agent.shared_by ? <>Long-term memory is shared: everyone in your org who uses {agent.name} reads and writes these. Never save a key or password here. </> : <>Long-term memory is private to {agent.name}. </>}It survives new sessions and is loaded when a session starts, so what you add or delete here reaches the agent's prompt from its next session. The agent writes here with its <code className="font-mono text-[11.5px]">remember</code> tool.
       </p>
       <form className="space-y-2" onSubmit={(e) => { e.preventDefault(); if (title.trim()) add.run(async () => { await api.addMemory(agent.id, title, body); setTitle(""); setBody(""); }); }}>
         <div className="flex gap-2">
