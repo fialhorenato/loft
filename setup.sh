@@ -122,6 +122,16 @@ else
   tip "then open a new terminal so cargo is on your PATH."
 fi
 
+# Windows and Linux transcribe voice with whisper.cpp, which the backend compiles (docs/voice.md): it needs CMake,
+# a C++ compiler and libclang. A Mac uses Apple's model and needs none of them.
+if [ "$MACOS" = 0 ]; then
+  if command -v cmake >/dev/null; then ok "CMake"; else fail "CMake is missing (it builds the voice engine)"; tip "Run: $(pkg cmake)"; fi
+  if command -v c++ >/dev/null || command -v g++ >/dev/null || command -v clang++ >/dev/null; then ok "C++ compiler"
+  else fail "A C++ compiler is missing (it builds the voice engine)"; tip "Run: $(pkg build-essential)   (g++ and make)"; fi
+  if command -v llvm-config >/dev/null || ls /usr/lib/llvm-*/lib/libclang*.so* /usr/lib*/libclang*.so* >/dev/null 2>&1; then ok "libclang"
+  else warn "libclang wasn't found (the voice engine's bindings need it)"; tip "Run: $(pkg libclang-dev)   (Fedora: clang-devel)"; fi
+fi
+
 node_major=$(node -v 2>/dev/null | sed 's/^v\([0-9]*\).*/\1/')
 if [ -n "$node_major" ] && [ "$node_major" -ge 22 ] && command -v node >/dev/null; then ok "Node $(node -v)"
 else
@@ -362,5 +372,6 @@ else
   ok "loft is ready ${D}($ROOT)${N}"
   tip "Start it with: ${HERE}start.sh   then open http://localhost:$PORT"
 fi
+[ "$MACOS" = 0 ] && tip "Voice: press Talk in Loft to set it up (it downloads nothing until you do)."
 tip "Notifications, auto-update and the rest are under Settings (gear icon, top right)."
 printf '\n'
