@@ -1,6 +1,7 @@
 //! Clean's Check: whether a clone or worktree in an agent's workspace is safe to delete, asked only when the
 //! user clicks Check (`POST /api/workspaces/clean/check`). The sweep also asks, before it deletes a build folder
-//! in a clone, whether git tracks any file in it ([`tracks`]), the same way.
+//! in a clone, whether git tracks any file in it ([`tracks`]), the same way. A `scratch/` entry gets the same
+//! check on every repo in it, at any depth ([`scratch`]), from Clean's listing and the daily sweep.
 //!
 //! The agent owns the repo and its config, and git runs as Loft, so Loft finds the git folders itself and reads
 //! their config files first, and runs nothing when they hold any key outside a short allowlist (filter drivers,
@@ -23,6 +24,10 @@ use crate::state::AppState;
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// Past this many branches, or this much output from one git call, Check answers "unknown".
 const MAX_BRANCHES: usize = 200;
+/// Past this many git repos in a `scratch/` entry, its check answers "unknown".
+const MAX_REPOS: usize = 20;
+/// Why a repo whose git folders lead out of where it may be read isn't checked.
+const OUTSIDE: &str = "git folder outside the workspace";
 const MAX_OUTPUT: u64 = 4 << 20;
 /// Git writes these files small; a bigger one isn't read whole, and the check answers "unknown".
 const MAX_FILE: u64 = 1 << 20;
@@ -79,14 +84,68 @@ pub async fn run(storage: &Path, agent: &str, rel: &str, projects: &[String]) ->
         Ok(p) => p,
         Err(why) => return unknown(why),
     };
-    let dirs = match plain_config(&ws, &repo) {
+    let mut c = check_repo(&ws, &repo).await;
+    if c.state == "safe" && crate::sweep::main_clones(&ws, projects).contains_key(rel) {
+        c.lines.push("the agent clones it again on its next ticket".into());
+    }
+    c
+}
+
+/// The check of the `scratch/<name>` entry of `agent`'s workspace: each git repo in it, at any depth, checked like a
+/// clone, its git folders inside the entry. Safe when every one is (a repo with no commit and no file is); otherwise
+/// each line names its repo, like "projects/demo: 1 commit not pushed (main)".
+pub async fn scratch(storage: &Path, agent: &str, name: &str) -> GitCheck {
+    let entry = match scratch_place(storage, agent, name) {
+        Ok(e) => e,
+        Err(why) => return unknown(why),
+    };
+    let Some(repos) = repos_in(&entry) else { return unknown("too many git repos in it") };
+    let (mut state, mut lines) = ("safe", vec![]);
+    for repo in &repos {
+        let c = check_repo(&entry, repo).await;
+        if c.state == "safe" {
+            continue;
+        }
+        if c.state == "unknown" || state == "safe" {
+            state = c.state;
+        }
+        let at = repo.strip_prefix(&entry).ok().filter(|r| !r.as_os_str().is_empty()).map_or_else(|| name.to_string(), |r| r.to_string_lossy().into_owned());
+        let outside = format!("Can't check: {OUTSIDE}");
+        lines.extend(c.lines.into_iter().map(|l| if l == outside { format!("{at}: Can't check: git folder outside scratch/{name}") } else { format!("{at}: {l}") }));
+    }
+    if state == "safe" {
+        let n = repos.len();
+        lines = vec![format!("{n} git repo{} in it with nothing uncommitted, unpushed or stashed: safe to delete", if n == 1 { "" } else { "s" })];
+    }
+    GitCheck { state, lines }
+}
+
+/// The repos in `dir`, itself included: each folder in it, at any depth, with a `.git` of any kind (a `.git` folder
+/// of its own included). Symlinks aren't followed. None past [`MAX_REPOS`].
+fn repos_in(dir: &Path) -> Option<Vec<PathBuf>> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> bool {
+        if dir.join(".git").symlink_metadata().is_ok() {
+            out.push(dir.to_path_buf());
+            if out.len() > MAX_REPOS {
+                return false;
+            }
+        }
+        std::fs::read_dir(dir).into_iter().flatten().flatten().all(|e| !e.file_type().is_ok_and(|t| t.is_dir()) || walk(&e.path(), out))
+    }
+    let mut out = vec![];
+    walk(dir, &mut out).then_some(out)
+}
+
+/// The repo's check, its git folders all inside `within` (the workspace, or a `scratch/` entry).
+async fn check_repo(within: &Path, repo: &Path) -> GitCheck {
+    let dirs = match plain_config(within, repo) {
         Ok(d) => d,
         Err(why) => return unknown(why),
     };
     let Ok(packed) = read_small(&dirs.common.join("packed-refs")) else { return unknown("can't read its refs") };
     let packed = packed.unwrap_or_default();
     let Some(branches) = branches(&dirs.common, &packed) else { return unknown("too many branches") };
-    let Some(status) = git(&repo, &dirs, &["status", "--porcelain", "--ignore-submodules=all"]).await else { return unknown("git failed") };
+    let Some(status) = git(repo, &dirs, &["status", "--porcelain", "--ignore-submodules=all"]).await else { return unknown("git failed") };
     let mut refs: Vec<(String, String)> = branches.into_iter().map(|b| (format!("refs/heads/{b}"), b)).collect();
     // A detached HEAD's commits are on no branch.
     let Ok(Some(head)) = read_small(&dirs.dir.join("HEAD")) else { return unknown("can't read its HEAD") };
@@ -95,7 +154,7 @@ pub async fn run(storage: &Path, agent: &str, rel: &str, projects: &[String]) ->
     }
     let mut lines = vec![];
     for (r, name) in refs {
-        let Some(n) = git(&repo, &dirs, &["rev-list", "--count", &r, "--not", "--remotes"]).await else { return unknown("git failed") };
+        let Some(n) = git(repo, &dirs, &["rev-list", "--count", &r, "--not", "--remotes"]).await else { return unknown("git failed") };
         match n.trim().parse::<usize>() {
             Ok(0) => {}
             Ok(n) => lines.push(format!("{n} commit{} not pushed ({name})", if n == 1 { "" } else { "s" })),
@@ -118,16 +177,11 @@ pub async fn run(storage: &Path, agent: &str, rel: &str, projects: &[String]) ->
     if !lines.is_empty() {
         return GitCheck { state: "unsafe", lines };
     }
-    let mut lines = vec!["Clean, all pushed: safe to delete".to_string()];
-    if crate::sweep::main_clones(&ws, projects).contains_key(rel) {
-        lines.push("the agent clones it again on its next ticket".into());
-    }
-    GitCheck { state: "safe", lines }
+    GitCheck { state: "safe", lines: vec!["Clean, all pushed: safe to delete".into()] }
 }
 
 /// The agent's workspace and the repo: a real folder at the top of it, spelled as on disk, not a symlink.
 fn place(storage: &Path, agent: &str, rel: &str) -> Result<(PathBuf, PathBuf), &'static str> {
-    let plain = |s: &str| !s.is_empty() && s != "." && s != ".." && !s.contains('/') && !s.contains(char::is_control);
     if !plain(agent) || agent.starts_with('.') || !plain(rel) {
         return Err("not in a workspace");
     }
@@ -147,13 +201,42 @@ fn place(storage: &Path, agent: &str, rel: &str) -> Result<(PathBuf, PathBuf), &
     Ok((ws, repo))
 }
 
-/// The repo's git folders, when its own config files (the clone's, or a worktree's and its base clone's) hold only
-/// plain keys. Read as files, before any git runs. The user's global and system config are theirs, and stay out of
-/// it.
-fn plain_config(ws: &Path, repo: &Path) -> Result<GitDirs, &'static str> {
+/// One plain name: no path, no control character.
+fn plain(s: &str) -> bool {
+    !s.is_empty() && s != "." && s != ".." && !s.contains('/') && !s.contains(char::is_control)
+}
+
+/// The `scratch/<name>` entry of the agent's workspace: in a real `scratch/` folder, spelled as on disk, not a
+/// symlink. A `.git` folder there is the history of `scratch/` itself, never checked.
+fn scratch_place(storage: &Path, agent: &str, name: &str) -> Result<PathBuf, &'static str> {
+    let (_, scratch) = place(storage, agent, "scratch")?;
+    if !plain(name) {
+        return Err("not in a workspace");
+    }
+    // APFS finds `.GIT` for `.git`.
+    if name.eq_ignore_ascii_case(".git") {
+        return Err("a git folder: move it or delete it by hand");
+    }
+    let entry = scratch.join(name);
+    let m = entry.symlink_metadata().map_err(|_| "no longer there")?;
+    if m.is_symlink() {
+        return Err("symlink");
+    }
+    if entry.canonicalize().ok().as_deref() != Some(entry.as_path()) {
+        return Err("not the name on disk");
+    }
+    Ok(entry)
+}
+
+/// The repo's git folders, inside `within`, when its own config files (the clone's, or a worktree's and its base
+/// clone's) hold only plain keys. Read as files, before any git runs. The user's global and system config are theirs,
+/// and stay out of it.
+fn plain_config(within: &Path, repo: &Path) -> Result<GitDirs, &'static str> {
     let dot_git = repo.join(".git");
     let m = dot_git.symlink_metadata().map_err(|_| "not a git repo")?;
-    let (dir, common) = if m.is_dir() {
+    let (dir, common) = if m.is_symlink() {
+        return Err("its .git is a symlink");
+    } else if m.is_dir() {
         // Git honours a `commondir` file in any git folder; a clone's own has none.
         if dot_git.join("commondir").symlink_metadata().is_ok() {
             return Err("unusual git folder");
@@ -173,8 +256,8 @@ fn plain_config(ws: &Path, repo: &Path) -> Result<GitDirs, &'static str> {
     let mut real = vec![];
     for d in [&dir, &common] {
         match d.canonicalize() {
-            Ok(c) if c.starts_with(ws) => real.push(c),
-            _ => return Err("git folder outside the workspace"),
+            Ok(c) if c.starts_with(within) => real.push(c),
+            _ => return Err(OUTSIDE),
         }
     }
     let (dir, common) = (real.remove(0), real.remove(0));
@@ -549,6 +632,21 @@ mod tests {
         ] {
             assert_eq!(run(&storage, agent, rel, &[]).await, unknown(why), "{agent}/{rel}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_scratch_entry_with_too_many_repos_or_named_git_is_not_checked() {
+        let (storage, _) = setup();
+        let many = storage.join("a/scratch/many");
+        for i in 0..=MAX_REPOS {
+            sh(&storage.join("a"), &["init", "-q", many.join(format!("r{i}")).to_str().unwrap()]);
+        }
+        assert_eq!(scratch(&storage, "a", "many").await, unknown("too many git repos in it"));
+        fs::remove_dir_all(many.join("r0")).unwrap();
+        assert_eq!(scratch(&storage, "a", "many").await.state, "safe");
+        sh(&storage.join("a"), &["init", "-q", storage.join("a/scratch").to_str().unwrap()]);
+        assert_eq!(scratch(&storage, "a", ".git").await, unknown("a git folder: move it or delete it by hand"));
+        assert_eq!(scratch(&storage, "a", "../loft").await, unknown("not in a workspace"));
     }
 
     #[test]
