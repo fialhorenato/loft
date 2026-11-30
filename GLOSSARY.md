@@ -197,7 +197,7 @@ The GitHub org or personal account that pays for a repo's GitHub Actions: every 
 _Avoid_: Owner (that's who an issue is assigned to), org, account
 
 **Included usage**:
-The GitHub Actions usage a Billing account's plan covers each month (Free 2,000 Linux minutes, Team or Pro 3,000), resetting at 00:00 UTC on the 1st. Loft reads the plan when the token may, and otherwise uses the plan the user picked.
+The GitHub Actions usage a Billing account's plan covers each month, a dollar amount Loft shows as Linux minutes (Free US$12 = 2,000 minutes, Team or Pro US$18 = 3,000), resetting at 00:00 UTC on the 1st. Loft reads the plan when the token may, otherwise uses the plan the user picked, and until then presumes Free.
 _Avoid_: Quota, free minutes, limit
 
 ## Push
