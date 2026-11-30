@@ -45,6 +45,8 @@ pub struct UpdateStatus {
     pub error: Option<String>,
     /// Why a restart hasn't happened, e.g. "2 agents are running", or why the checkout can't update.
     pub why: Option<String>,
+    /// A voice rebuild: when the build, then the restart, began (RFC 3339), so a dialog opened later shows the true time.
+    pub since: Option<String>,
 }
 
 /// The commit this binary was built from (empty when it was built outside a git checkout).
@@ -78,6 +80,80 @@ fn set(state: &AppState, f: impl FnOnce(&mut UpdateStatus)) {
         s.clone()
     };
     state.emit(Event::Update { status: serde_json::to_value(snapshot).unwrap_or_default() });
+}
+
+/// The `why` of a status that a voice rebuild owns (Updating, Restart, Error): the loop below leaves it alone.
+const VOICE_WHY: &str = "Rebuilding with the new voice setting";
+
+/// Takes the build, in one lock: Updating, unless one is on already (then `None`). `voice` is a voice rebuild, whose
+/// status the loop then keeps; else it is the loop's own update. Returns the status before, for `release`.
+pub fn claim(state: &AppState, voice: bool) -> Option<UpdateStatus> {
+    let (before, now) = {
+        let mut s = state.update.lock().unwrap();
+        // Restart: a build is done and waits for agents, then the process execs it. Another build would replace it.
+        if matches!(s.phase, Phase::Updating | Phase::Restart) {
+            return None;
+        }
+        let before = s.clone();
+        if voice {
+            *s = UpdateStatus { phase: Phase::Updating, current: short(BUILT_FROM), why: Some(VOICE_WHY.into()), since: Some(now_rfc3339()), ..Default::default() };
+        } else {
+            // Not a failed voice build's error or reason any more.
+            s.phase = Phase::Updating;
+            s.error = None;
+            s.why = None;
+        }
+        (before, s.clone())
+    };
+    state.emit(Event::Update { status: serde_json::to_value(now).unwrap_or_default() });
+    Some(before)
+}
+
+fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+/// Gives a claimed build back: the status as it was.
+pub fn release(state: &AppState, before: UpdateStatus) {
+    set(state, |s| *s = before);
+}
+
+/// A claimed build that is given back when this is dropped, also when a request is dropped half-way (the client
+/// went away), unless `keep`: the build goes on.
+pub struct Claimed {
+    state: AppState,
+    before: Option<UpdateStatus>,
+}
+
+impl Claimed {
+    pub fn keep(mut self) {
+        self.before = None;
+    }
+}
+
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        if let Some(before) = self.before.take() {
+            release(&self.state, before);
+        }
+    }
+}
+
+/// `claim` for a voice rebuild, given back unless kept.
+pub fn claim_voice(state: &AppState) -> Option<Claimed> {
+    claim(state, true).map(|before| Claimed { state: state.clone(), before: Some(before) })
+}
+
+/// A voice rebuild is building or waits to restart: nothing else touches the status or the build.
+fn voice_busy(state: &AppState) -> bool {
+    voice_owns(state) && state.update.lock().unwrap().phase != Phase::Error
+}
+
+/// A voice rebuild owns the status. While it builds or waits to restart, the loop does nothing; a failed one's
+/// error also survives the loop's resets.
+fn voice_owns(state: &AppState) -> bool {
+    let s = state.update.lock().unwrap();
+    s.why.as_deref() == Some(VOICE_WHY) && matches!(s.phase, Phase::Updating | Phase::Restart | Phase::Error)
 }
 
 fn running_agents(state: &AppState) -> usize {
@@ -171,33 +247,45 @@ fn stale_modules(has_modules_yaml: bool) -> bool {
 
 /// `cargo build` of the backend, with voice (whisper.cpp) when the voice setting is on and CMake and libclang are there
 /// (scripts/voice-feature.sh prints the feature flag, or nothing): an update never fails for lack of them.
-async fn build_backend(root: &Path) -> Result<()> {
+/// `strict` (a voice rebuild): when the script can't run (no bash, say), the build fails with why, instead of
+/// quietly building without the voice the user asked for.
+async fn build_backend(root: &Path, strict: bool) -> Result<()> {
     let mut cargo = vec!["build"];
     if !cfg!(debug_assertions) {
         cargo.push("--release");
     }
-    let voice = run(root, "bash", &["scripts/voice-feature.sh"]).await.unwrap_or_default();
+    let voice = voice_flags(root, strict).await?;
     cargo.extend(voice.split_whitespace());
     run(&root.join("backend"), "cargo", &cargo).await.map(drop)
 }
 
+async fn voice_flags(root: &Path, strict: bool) -> Result<String> {
+    match run(root, "bash", &["scripts/voice-feature.sh"]).await {
+        Ok(flags) => Ok(flags),
+        Err(e) if strict => Err(e),
+        Err(_) => Ok(String::new()),
+    }
+}
+
 /// Rebuild the backend as it is now (no pull) and restart into it: the voice setting changed, which changes what the
-/// build includes. It goes through the update status, so Settings shows it like an update. `undo` runs if the build
-/// fails, to put the setting back to what the running build has.
+/// build includes. It goes through the update status, so Settings shows it like an update: the caller has `claim`ed
+/// it, so the answer to the request already says a build is on. `undo` runs if the build fails, to put the setting
+/// back to what the running build has.
 pub fn rebuild(state: AppState, root: PathBuf, undo: impl FnOnce(&AppState) + Send + 'static) {
-    // Updating before this returns, so the answer to the request already says a build is on.
     let head = short(BUILT_FROM);
-    set(&state, |s| *s = UpdateStatus { phase: Phase::Updating, current: head.clone(), why: Some("Rebuilding with the new voice setting".into()), ..Default::default() });
     tokio::spawn(async move {
-        match build_backend(&root).await {
+        match build_backend(&root, true).await {
             Ok(()) => {
+                // Built: the restart waits for running agents, and the status says so.
+                let n = running_agents(&state);
+                set(&state, |s| *s = UpdateStatus { phase: Phase::Restart, running_agents: n, why: Some(VOICE_WHY.into()), since: Some(now_rfc3339()), ..restart_status(&head, n, None) });
                 before_restart(&state).await;
                 restart(&state);
             }
             Err(e) => {
                 tracing::error!("voice rebuild failed: {e:#}");
                 undo(&state);
-                set(&state, |s| *s = UpdateStatus { phase: Phase::Error, current: head, error: Some(e.to_string()), ..Default::default() });
+                set(&state, |s| *s = UpdateStatus { phase: Phase::Error, current: head, error: Some(e.to_string()), why: Some(VOICE_WHY.into()), ..Default::default() });
             }
         }
     });
@@ -206,7 +294,7 @@ pub fn rebuild(state: AppState, root: PathBuf, undo: impl FnOnce(&AppState) + Se
 async fn install(root: &Path) -> Result<()> {
     run(root, "git", &["pull", "--ff-only", "--quiet"]).await?;
     // Backend first: if it fails, the live frontend bundle stays in step with the running binary.
-    build_backend(root).await?;
+    build_backend(root, false).await?;
     let frontend = root.join("frontend");
     let (pm, pre) = pnpm(&frontend).await?;
     let pre: Vec<&str> = pre.iter().map(String::as_str).collect();
@@ -271,8 +359,16 @@ pub async fn updater(state: AppState, root: PathBuf) {
     let mut retry_at: Option<std::time::Instant> = None;
     let mut backoff = RESTART_BACKOFF;
     loop {
+        // A voice rebuild builds, waits for agents and restarts on its own: not the loop's to touch.
+        let owned = voice_owns(&state);
+        if voice_busy(&state) {
+            tokio::time::sleep(IDLE_POLL).await;
+            continue;
+        }
         if !state.settings.get().auto_update {
-            set(&state, |s| *s = UpdateStatus::default());
+            if !owned {
+                set(&state, |s| *s = UpdateStatus::default());
+            }
             tokio::time::sleep(OFF_POLL).await;
             continue;
         }
@@ -301,11 +397,20 @@ pub async fn updater(state: AppState, root: PathBuf) {
             tokio::time::sleep(IDLE_POLL).await;
             continue;
         }
-        if let Some(up) = checked(&state, &head, check(&root, &head).await, failed.as_ref()) {
+        let result = check(&root, &head).await;
+        // A failed voice build's error stays until a check actually starts an update (which replaces it).
+        if voice_owns(&state) && !would_update(&result, failed.as_ref()) {
+            tokio::time::sleep(CHECK_EVERY).await;
+            continue;
+        }
+        if let Some(up) = checked(&state, &head, result, failed.as_ref()) {
             if !wait_for_idle(&state).await {
                 continue;
             }
-            set(&state, |s| s.phase = Phase::Updating);
+            // Not while a voice rebuild took the build meanwhile.
+            if claim(&state, false).is_none() {
+                continue;
+            }
             tracing::info!("updating {} -> {}", short(&head), short(&up));
             match install(&root).await {
                 Ok(()) => {
@@ -326,9 +431,18 @@ pub async fn updater(state: AppState, root: PathBuf) {
     }
 }
 
+/// Whether this check's result starts an update: a commit ahead that hasn't failed to build already.
+fn would_update(result: &Result<Option<String>, String>, failed: Option<&(String, String)>) -> bool {
+    matches!(result, Ok(Some(up)) if failed.is_none_or(|(f, _)| f != up))
+}
+
 /// Sets the status for one check's result, and returns the commit to install. A commit whose build failed isn't
 /// installed again: its error shows again, also after the checkout was blocked meanwhile.
 fn checked(state: &AppState, head: &str, result: Result<Option<String>, String>, failed: Option<&(String, String)>) -> Option<String> {
+    // A voice rebuild claimed the build while the check ran (a fetch takes a while): its status stays.
+    if voice_busy(state) {
+        return None;
+    }
     match result {
         Err(why) => blocked(state, head, why),
         Ok(None) => set(state, |s| *s = UpdateStatus { phase: Phase::UpToDate, current: short(head), ..Default::default() }),
@@ -386,6 +500,8 @@ fn restart_failed(state: &AppState, err: std::io::Error) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     #[test]
     fn the_running_commit_is_the_one_built_in() {
         if super::BUILT_FROM.is_empty() {
@@ -407,6 +523,113 @@ mod tests {
         assert!(phase(super::Phase::Restart, Some("1 agent is running; restarts when they finish")));
         assert!(!phase(super::Phase::Restart, Some("restart failed: boom")));
         assert!(!phase(super::Phase::UpToDate, None));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_one_build_is_claimed_and_a_release_gives_the_status_back() {
+        let st = crate::tasks::tests::state();
+        st.update.lock().unwrap().phase = super::Phase::UpToDate;
+        let before = super::claim(&st, true).expect("the first claim gets the build");
+        assert!(super::claim(&st, true).is_none(), "a second voice request");
+        assert!(super::claim(&st, false).is_none(), "the update loop");
+        assert_eq!(st.update.lock().unwrap().phase, super::Phase::Updating);
+        assert!(st.update.lock().unwrap().since.is_some(), "the build's start is stamped");
+        super::release(&st, before);
+        assert_eq!(st.update.lock().unwrap().phase, super::Phase::UpToDate);
+        assert!(super::claim(&st, false).is_some(), "free again");
+        // A build is done and waits for agents to finish: nothing builds over it.
+        st.update.lock().unwrap().phase = super::Phase::Restart;
+        assert!(super::claim(&st, true).is_none(), "a voice request during the restart wait");
+        assert!(super::claim(&st, false).is_none());
+        // An update after a failed voice build doesn't wear its error.
+        *st.update.lock().unwrap() = super::UpdateStatus { phase: super::Phase::Error, error: Some("boom".into()), why: Some(super::VOICE_WHY.into()), ..Default::default() };
+        assert!(super::claim(&st, false).is_some());
+        let s = st.update.lock().unwrap().clone();
+        assert_eq!((s.error, s.why), (None, None));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_request_gives_its_claim_back_unless_the_build_goes_on() {
+        let st = crate::tasks::tests::state();
+        st.update.lock().unwrap().phase = super::Phase::UpToDate;
+        drop(super::claim_voice(&st).unwrap());
+        assert_eq!(st.update.lock().unwrap().phase, super::Phase::UpToDate, "dropped: released");
+        super::claim_voice(&st).unwrap().keep();
+        assert_eq!(st.update.lock().unwrap().phase, super::Phase::Updating, "kept: the build goes on");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_check_that_ran_while_a_voice_build_was_claimed_leaves_its_status() {
+        let st = crate::tasks::tests::state();
+        let _claim = super::claim(&st, true).unwrap();
+        // A commit is ahead, and the check finishes after the claim.
+        assert_eq!(super::checked(&st, "abc1234", Ok(Some("def5678".into())), None), None);
+        let s = st.update.lock().unwrap().clone();
+        assert_eq!((s.phase, s.why.as_deref()), (super::Phase::Updating, Some(super::VOICE_WHY)));
+    }
+
+    #[test]
+    fn only_a_commit_to_build_replaces_a_failed_voice_builds_error() {
+        let failed = ("bbb".to_string(), "boom".to_string());
+        assert!(super::would_update(&Ok(Some("aaa".into())), Some(&failed)));
+        assert!(super::would_update(&Ok(Some("bbb".into())), None));
+        assert!(!super::would_update(&Ok(Some("bbb".into())), Some(&failed)), "that commit failed already");
+        assert!(!super::would_update(&Ok(None), None), "up to date");
+        assert!(!super::would_update(&Err("no upstream".into()), None), "blocked");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_loop_leaves_a_voice_rebuilds_status_alone() {
+        let st = crate::tasks::tests::state();
+        assert!(!super::voice_owns(&st));
+        let _ = super::claim(&st, true).unwrap();
+        assert!(super::voice_owns(&st), "building");
+        st.update.lock().unwrap().phase = super::Phase::Error;
+        assert!(super::voice_owns(&st), "failed: the error stays");
+        // An update's own error isn't a voice rebuild's.
+        *st.update.lock().unwrap() = super::UpdateStatus { phase: super::Phase::Error, ..Default::default() };
+        assert!(!super::voice_owns(&st));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_voice_rebuild_fails_when_the_script_cant_run_but_an_update_builds_on() {
+        let root = crate::testdir::TempDir::new("voice-flags");
+        // No scripts/voice-feature.sh here: bash exits with an error.
+        let err = super::voice_flags(&root, true).await.unwrap_err().to_string();
+        assert!(err.contains("voice-feature.sh"), "{err}");
+        assert_eq!(super::voice_flags(&root, false).await.unwrap(), "");
+    }
+
+    /// The script reads the voice setting from `.loft/settings.json` under the checkout; the backend writes it where
+    /// its Store says. They must be the same file, or turning voice on in Settings builds nothing.
+    #[cfg(unix)]
+    #[test]
+    fn the_script_reads_the_setting_where_the_backend_writes_it() {
+        let root = crate::testdir::TempDir::new("voice-path");
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::create_dir_all(root.join("fakebin")).unwrap();
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/voice-feature.sh"), root.join("scripts/voice-feature.sh")).unwrap();
+        // The script never builds voice on a Mac; pretend this is Linux.
+        std::fs::write(root.join("fakebin/uname"), "#!/bin/sh\necho Linux\n").unwrap();
+        std::fs::set_permissions(root.join("fakebin/uname"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        // main.rs: the data folder is `<root>/.loft`.
+        let data = root.join(".loft");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(root.join("projects")).unwrap();
+        std::fs::write(data.join("settings.json"), serde_json::json!({ "projects_dir": root.join("projects") }).to_string()).unwrap();
+        let store = crate::settings::Store::load(&data).unwrap();
+        let mut s = store.get();
+        s.voice = true;
+        store.save(s).unwrap();
+        let out = std::process::Command::new("bash")
+            .arg("scripts/voice-feature.sh")
+            .current_dir(&*root)
+            .env("PATH", format!("{}:/usr/bin:/bin", root.join("fakebin").display()))
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        // On: either the flag (tools here) or the line that says the tools aren't. Off would print nothing.
+        assert!(text.contains("--features whisper") || text.contains("Voice is on"), "the script didn't see the setting: {text:?}");
     }
 
     #[test]

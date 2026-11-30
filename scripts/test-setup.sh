@@ -48,6 +48,9 @@ if [ "$(uname -s)" != Darwin ]; then
   check "voice: on with the tools builds with it" "$(vf)" "--features whisper"
   check "voice: the tools are reported" "$(vf tools | tr '\n' ' ')" "cmake=1 libclang=1 "
   rm "$T/fakebin/cmake"
+  # The script also looks in Windows' install folders, which a runner with CMake and LLVM has: nothing to hide from PATH.
+  if [ -f "/c/Program Files/CMake/bin/cmake.exe" ] || [ -f "/c/Program Files/LLVM/bin/libclang.dll" ]; then echo "skip voice: on without the tools (this machine has them in Windows' install folders)"; else
   case "$(vf)" in *"needs CMake and LLVM"*) echo "ok   voice: on without the tools says so" ;; *) echo "FAIL voice: on without the tools: $(vf)"; fails=1 ;; esac
+  fi
 fi
 exit $fails
