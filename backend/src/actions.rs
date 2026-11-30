@@ -253,6 +253,12 @@ pub struct Account {
     /// The org's Actions budget on GitHub, read when the token may (an org admin or billing manager).
     #[serde(default)]
     pub budget: Option<Budget>,
+    /// The org's public repos on GitHub, as lowercase `org/name`: kept `META_HOURS`, as a repo's own facts are.
+    #[serde(default)]
+    pub public: BTreeSet<String>,
+    /// When `public` was read (RFC 3339), empty before the first read.
+    #[serde(default)]
+    pub public_at: String,
     /// `YYYY-MM:<line>` -> when the month's minutes first reached that line of the Included usage (RFC 3339).
     #[serde(default)]
     pub crossed: BTreeMap<String, String>,
@@ -570,20 +576,19 @@ async fn read_billed(state: &AppState, org: &str, now: DateTime<Utc>) {
     save_account(state, org, &a);
 }
 
-/// What `org`'s Actions minutes took off its Included usage this month, in minutes of the Linux runner, from GitHub's
-/// usage summary: its discount, less that of all its public repos (Loft's projects or not), whose standard runners are
-/// free and don't draw from the Included usage. None when the token may not read the org's billing.
+/// What `org`'s Actions minutes took off its Included usage this month, in minutes of the Linux runner: the discount
+/// of all but its public repos (Loft's projects or not), whose standard runners are free and don't draw from the
+/// Included usage. GitHub's usage summary gives it when the org has no public repo, else its usage report, which
+/// names each item's repo. None when the token may not read the org's billing.
 async fn billed_minutes(state: &AppState, org: &str, now: DateTime<Utc>) -> anyhow::Result<Option<u32>> {
     let month = format!("year={}&month={}", now.year(), now.month());
     let discount = async {
-        let mut dollars = discount(&crate::github::get(state, &format!("/organizations/{org}/settings/billing/usage/summary?{month}&product=actions")).await?);
-        let public = public_repos(state, org).await?;
-        if !public.is_empty() {
-            // The usage report names each item's repo, so one read gives every public repo's share.
-            let report = crate::github::get(state, &format!("/organizations/{org}/settings/billing/usage?{month}")).await?;
-            dollars -= discount_of(&report, |i| i["repositoryName"].as_str().is_some_and(|r| public.contains(&full_name(org, r))));
+        let public = public_repos(state, org, now).await?;
+        if public.is_empty() {
+            return anyhow::Ok(discount(&crate::github::get(state, &format!("/organizations/{org}/settings/billing/usage/summary?{month}&product=actions")).await?));
         }
-        anyhow::Ok(dollars)
+        let report = crate::github::get(state, &format!("/organizations/{org}/settings/billing/usage?{month}")).await?;
+        anyhow::Ok(discount_of(&report, |i| !i["repositoryName"].as_str().is_some_and(|r| public.contains(&full_name(org, r)))))
     };
     match discount.await {
         Ok(dollars) => Ok(Some(u32::try_from((dollars.max(0.0) / LINUX_DOLLARS_PER_MINUTE).round() as u64).unwrap_or(u32::MAX))),
@@ -592,8 +597,12 @@ async fn billed_minutes(state: &AppState, org: &str, now: DateTime<Utc>) -> anyh
     }
 }
 
-/// `org`'s public repos on GitHub, as lowercase `org/name`.
-async fn public_repos(state: &AppState, org: &str) -> anyhow::Result<BTreeSet<String>> {
+/// `org`'s public repos on GitHub, as lowercase `org/name`: listed again only once those kept are `META_HOURS` old.
+async fn public_repos(state: &AppState, org: &str, now: DateTime<Utc>) -> anyhow::Result<BTreeSet<String>> {
+    let mut a = accounts(state).remove(org).unwrap_or_default();
+    if at(&a.public_at).is_some_and(|t| now - t < chrono::Duration::hours(META_HOURS)) {
+        return Ok(a.public);
+    }
     let mut public = BTreeSet::new();
     for page in 1..=100 {
         let v = crate::github::get(state, &format!("/orgs/{org}/repos?type=public&per_page=100&page={page}")).await?;
@@ -603,6 +612,8 @@ async fn public_repos(state: &AppState, org: &str) -> anyhow::Result<BTreeSet<St
             break;
         }
     }
+    (a.public, a.public_at) = (public.clone(), now.to_rfc3339());
+    save_account(state, org, &a);
     Ok(public)
 }
 
@@ -694,6 +705,8 @@ pub struct Warning {
     /// The Included usage, in Linux minutes.
     pub included: u32,
     pub billed: bool,
+    /// Its minutes or its plan weren't read from GitHub.
+    pub estimate: bool,
     /// The org's Actions budget: what happens once the Included usage is used up.
     pub budget: Option<Budget>,
     /// When the month's minutes reached the line.
@@ -705,8 +718,6 @@ pub struct Warning {
 /// The billing page on GitHub of Billing account `account` of `kind`: an org's own, or the signed-in account's.
 pub fn billing_url(account: &str, kind: &str) -> String {
     if kind == "Organization" { format!("https://github.com/organizations/{account}/settings/billing") } else { "https://github.com/settings/billing".to_string() }
-    /// Its minutes or its plan weren't read from GitHub.
-    pub estimate: bool,
 }
 
 /// The Billing accounts with a private repo over a line of their Included usage, picked or presumed: the highest line
@@ -840,6 +851,10 @@ mod tests {
         // GitHub's prices today: macOS $0.062 a minute, Windows $0.010, against Linux's $0.006.
         assert_eq!(weights_text(), "macOS jobs count 10.3×, Windows 1.67×");
         let st = crate::tasks::tests::state();
+        // Settings shows the prices, weights and plans as the API gives them, not copies of its own.
+        let v = accounts_now(&st).await;
+        assert_eq!((&v["linux_dollars_per_minute"], &v["weights"]), (&json!(0.006), &json!("macOS jobs count 10.3×, Windows 1.67×")));
+        assert_eq!(v["plans"], json!([{ "plan": "free", "minutes": 2000, "dollars": 12.0 }, { "plan": "team", "minutes": 3000, "dollars": 18.0 }, { "plan": "enterprise", "minutes": 50000, "dollars": 300.0 }]));
         let fake = crate::github::tests::own_fake(&st);
         project(&st, "app", Some("https://github.com/mobile/app.git"));
         let repo = "mobile/app";
@@ -851,10 +866,6 @@ mod tests {
         let own = json!({ "conclusion": "success", "started_at": "2026-11-24T10:00:00Z", "completed_at": "2026-11-24T10:10:00Z", "labels": ["self-hosted", "macOS"] });
         // 2 min on Linux, 3 on macOS, 6 on Windows: 11 minutes of jobs, 2 + 31 + 10 of the included ones. A skipped job
         // and one on a self-hosted runner cost none, whatever their labels.
-        // Settings shows the prices, weights and plans as the API gives them, not copies of its own.
-        let v = accounts_now(&st).await;
-        assert_eq!((&v["linux_dollars_per_minute"], &v["weights"]), (&json!(0.006), &json!("macOS jobs count 10.3×, Windows 1.67×")));
-        assert_eq!(v["plans"], json!([{ "plan": "free", "minutes": 2000, "dollars": 12.0 }, { "plan": "team", "minutes": 3000, "dollars": 18.0 }, { "plan": "enterprise", "minutes": 50000, "dollars": 300.0 }]));
         fake.route("GET", &format!("/repos/{repo}/actions/runs/1/jobs"), 200, json!({ "total_count": 5, "jobs": [job(120, "ubuntu-latest"), job(180, "macos-14"), job(360, "windows-latest"), skipped, own] }));
         let out = of_branch(&st, repo, "spec/1-x", "2026-11-24T09:00:00Z", &BTreeMap::new()).await.unwrap();
         let weighted = (2.0 + 3.0 * mac + 6.0 * win).round() as u32;
@@ -1124,6 +1135,7 @@ mod tests {
         assert_eq!(item["links"][0], json!({ "label": "Billing on GitHub", "url": billing }));
         assert_eq!(push.title, "GitHub Actions: acme used up its Included usage");
         assert!(item["text"].as_str().unwrap().contains("GitHub stops running its jobs or starts charging"), "{}", item["text"]);
+        assert!(item["text"].as_str().unwrap().ends_with("An estimate: to let Loft read the real minutes and plan, run `gh auth refresh -s admin:org,read:user`."), "{}", item["text"]);
 
         // Done: no line comes back this month, however often the month is read and however far past it goes.
         let _ = crate::needs_you::dismiss_item(State(st.clone()), Path(id100.clone())).await.unwrap();
@@ -1144,7 +1156,6 @@ mod tests {
         // A personal account links the signed-in account's billing.
         repo_on(&fake, "solo-dev/tool", true, "User", &[(5, &[60]), (6, &[1499 * 60])]);
         again(&st);
-        assert!(item["text"].as_str().unwrap().ends_with("An estimate: to let Loft read the real minutes and plan, run `gh auth refresh -s admin:org,read:user`."), "{}", item["text"]);
         follow(&st, next).await;
         let w = warnings(&st, next).into_iter().find(|w| w.account == "solo-dev").expect("solo-dev at 75%");
         assert_eq!((w.line, w.billing_url.as_str()), (70, "https://github.com/settings/billing"));
@@ -1165,49 +1176,56 @@ mod tests {
         let month = format!("year={}&month={}", now.year(), now.month());
         // Its public repos on GitHub: the site Loft knows, and docs, which isn't a Loft project.
         fake.route("GET", repos, 200, json!([{ "name": "site", "private": false }, { "name": "Docs", "private": false }]));
-        // The org's summary: what its Linux and macOS minutes took off the Included usage, its public repos' free
-        // minutes among them; storage and Packages don't count, nor the minutes billed past it.
-        fake.route("GET", usage, 200, json!({ "timePeriod": { "year": now.year(), "month": now.month() }, "organization": "bigco", "usageItems": [
-            { "product": "Actions", "sku": "actions_linux", "unitType": "Minutes", "pricePerUnit": 0.006, "grossQuantity": 2400.0, "grossAmount": 14.4, "discountQuantity": 2400.0, "discountAmount": 14.4, "netQuantity": 0.0, "netAmount": 0.0 },
-            { "product": "actions", "sku": "actions_macos", "unitType": "minutes", "pricePerUnit": 0.062, "grossQuantity": 50.0, "grossAmount": 3.1, "discountQuantity": 25.0, "discountAmount": 1.55, "netQuantity": 25.0, "netAmount": 1.55 },
-            { "product": "actions", "sku": "actions_storage", "unitType": "GigabyteHours", "pricePerUnit": 0.0003, "grossQuantity": 1000.0, "grossAmount": 0.3, "discountQuantity": 1000.0, "discountAmount": 0.3, "netQuantity": 0.0, "netAmount": 0.0 },
-            { "product": "packages", "sku": "packages_storage", "unitType": "Minutes", "pricePerUnit": 0.0, "grossQuantity": 9.0, "grossAmount": 9.0, "discountQuantity": 9.0, "discountAmount": 9.0, "netQuantity": 0.0, "netAmount": 0.0 },
-        ] }));
-        // The month's usage report, item by repo: the site's 600 Linux minutes and docs' 300 are free, so they aren't
-        // the Included usage's; their storage isn't minutes.
-        let item = |repo: &str, sku: &str, unit: &str, dollars: f64| json!({ "date": "2026-11-02T00:00:00Z", "product": "actions", "sku": sku, "unitType": unit, "discountAmount": dollars, "organizationName": "bigco", "repositoryName": repo });
+        // The month's usage report, item by repo: what big's Linux and macOS minutes took off the Included usage. The
+        // site's 600 Linux minutes and docs' 300 are free, so they aren't the Included usage's; storage and Packages
+        // don't count, nor the minutes billed past it.
+        let item = |repo: &str, product: &str, sku: &str, unit: &str, dollars: f64| json!({ "date": "2026-11-02T00:00:00Z", "product": product, "sku": sku, "unitType": unit, "discountAmount": dollars, "organizationName": "bigco", "repositoryName": repo });
         fake.route("GET", report, 200, json!({ "usageItems": [
-            item("bigco/big", "actions_linux", "Minutes", 9.0),
-            item("bigco/big", "actions_macos", "Minutes", 1.55),
-            item("bigco/site", "actions_linux", "Minutes", 3.6),
-            item("bigco/Docs", "actions_linux", "Minutes", 1.8),
-            item("bigco/site", "actions_storage", "GigabyteHours", 0.3),
+            item("bigco/big", "Actions", "actions_linux", "Minutes", 9.0),
+            item("bigco/big", "actions", "actions_macos", "minutes", 1.55),
+            item("bigco/site", "actions", "actions_linux", "Minutes", 3.6),
+            item("bigco/Docs", "actions", "actions_linux", "Minutes", 1.8),
+            item("bigco/big", "actions", "actions_storage", "GigabyteHours", 0.3),
+            item("bigco/big", "packages", "packages_storage", "Minutes", 9.0),
         ] }));
         follow(&st, now).await;
         let o = account(&accounts_now(&st).await, "bigco").clone();
-        // ($14.40 + $1.55 − $3.60 − $1.80) / $0.006 a Linux minute.
+        // ($9.00 + $1.55) / $0.006 a Linux minute.
         assert_eq!((&o["minutes"], &o["dollars"], &o["source"]), (&json!(1758), &json!(10.55), &json!("billing")));
         assert_eq!(o["repos"][0]["minutes"], json!(1), "its repos are still listed");
-        let asked: Vec<String> = [usage, repos].into_iter().flat_map(|p| fake.seen(p)).map(|s| s.path).collect();
-        assert_eq!(asked, [format!("{usage}?{month}&product=actions"), format!("{repos}?type=public&per_page=100&page=1")]);
-        assert_eq!(fake.seen(&format!("{report}?{month}")).len(), 1, "one report for all the public repos");
-        assert!(fake.seen(usage).iter().all(|s| !s.path.contains("repository=")), "no summary per repo");
+        assert_eq!(fake.seen(repos).iter().map(|s| s.path.clone()).collect::<Vec<_>>(), [format!("{repos}?type=public&per_page=100&page=1")]);
+        assert_eq!(fake.seen(&format!("{report}?")).iter().map(|s| s.path.clone()).collect::<Vec<_>>(), [format!("{report}?{month}")], "one report for all its repos");
+        assert!(fake.seen(usage).is_empty(), "with public repos the report alone gives the minutes");
         assert!(fake.seen("/orgs/bigco/settings").is_empty(), "GitHub removed the older billing");
 
-        // A server error keeps what was read, on the summary, the public repos or the report.
-        for path in [usage, repos, report] {
+        // The public repos are kept six hours, as a repo's facts are; the report is read each time.
+        again(&st);
+        follow(&st, now).await;
+        assert_eq!((fake.seen(repos).len(), fake.seen(&format!("{report}?")).len()), (1, 2));
+        age_public(&st, "bigco", now);
+        again(&st);
+        follow(&st, now).await;
+        assert_eq!((fake.seen(repos).len(), fake.seen(&format!("{report}?")).len()), (2, 3), "listed again after six hours");
+
+        // A server error keeps what was read, on the public repos or the report.
+        for path in [repos, report] {
             fake.route("GET", path, 502, json!({ "message": "Bad Gateway" }));
+            age_public(&st, "bigco", now);
             again(&st);
             follow(&st, now).await;
             assert_eq!(account(&accounts_now(&st).await, "bigco")["minutes"], json!(1758), "after a 502 on {path}");
             fake.route("GET", path, 200, if path == repos { json!([{ "name": "site" }]) } else { json!({ "usageItems": [] }) });
         }
-        assert_eq!(fake.seen(&format!("{report}?")).len(), 2, "the report's 502 was asked");
+        assert_eq!(fake.seen(&format!("{report}?")).len(), 4, "the report's 502 was asked");
 
-        // A token without `admin:org` falls back to the repos, as an estimate; so does a summary GitHub took away.
-        for (path, status) in [(usage, 403), (usage, 410), (report, 403)] {
-            fake.route("GET", usage, 200, json!({ "usageItems": [{ "product": "actions", "unitType": "Minutes", "discountAmount": 6.0 }] }));
-            fake.route("GET", report, 200, json!({ "usageItems": [] }));
+        // A token without `admin:org` falls back to the repos, as an estimate: refused the report when the org has
+        // public repos, the summary when it has none. So does a summary GitHub took away.
+        let spent = json!({ "usageItems": [{ "product": "actions", "unitType": "Minutes", "discountAmount": 6.0, "repositoryName": "bigco/big" }] });
+        for (public, path, status) in [(json!([{ "name": "site" }]), report, 403), (json!([]), usage, 403), (json!([]), usage, 410)] {
+            fake.route("GET", repos, 200, public);
+            fake.route("GET", usage, 200, spent.clone());
+            fake.route("GET", report, 200, spent.clone());
+            age_public(&st, "bigco", now);
             again(&st);
             follow(&st, now).await;
             assert_eq!(account(&accounts_now(&st).await, "bigco")["minutes"], json!(1000));
@@ -1218,17 +1236,25 @@ mod tests {
             assert_eq!((&o["minutes"], &o["source"], &o["estimate"]), (&json!(1), &json!("repos"), &json!(true)), "after a {status} on {path}");
         }
 
-        // The billed minutes count against the Included usage too. Without public repos, no report is read.
+        // The billed minutes count against the Included usage too. Without public repos, the summary alone gives them.
         fake.route("GET", usage, 200, json!({ "usageItems": [{ "product": "actions", "unitType": "Minutes", "discountAmount": 16.8 }] }));
-        fake.route("GET", repos, 200, json!([]));
         let reports = fake.seen(&format!("{report}?")).len();
         again(&st);
         follow(&st, now).await;
         assert_eq!(fake.seen(&format!("{report}?")).len(), reports);
+        assert_eq!(fake.seen(&format!("{usage}?")).last().unwrap().path, format!("{usage}?{month}&product=actions"));
+        assert!(fake.seen(usage).iter().all(|s| !s.path.contains("repository=")), "no summary per repo");
         quota(&st, "bigco", json!(3000)).await.unwrap();
         let items = quota_items(&st);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].2, "2800 of 3000 minutes this month, past 90% of the Included usage.");
+    }
+
+    /// Makes the public repos kept of org `org` older than six hours at `now`.
+    fn age_public(st: &AppState, org: &str, now: DateTime<Utc>) {
+        let mut a = accounts(st).remove(org).unwrap_or_default();
+        a.public_at = (now - chrono::Duration::hours(META_HOURS)).to_rfc3339();
+        save_account(st, org, &a);
     }
 
     #[tokio::test]
@@ -1239,7 +1265,6 @@ mod tests {
         repo_on(&fake, "bigco/big", true, "Organization", &[(1, &[60])]);
         let now = Utc::now();
         // 1158 minutes off its private big, 600 off its public site, which isn't a Loft project.
-        fake.route("GET", "/organizations/bigco/settings/billing/usage/summary", 200, json!({ "usageItems": [{ "product": "actions", "unitType": "Minutes", "discountAmount": 10.548 }] }));
         fake.route("GET", "/orgs/bigco/repos", 200, json!([{ "name": "site" }]));
         fake.route("GET", "/organizations/bigco/settings/billing/usage", 200, json!({ "usageItems": [
             { "product": "actions", "unitType": "Minutes", "discountAmount": 6.948, "repositoryName": "bigco/big" },
@@ -1259,8 +1284,8 @@ mod tests {
         let first: Vec<Value> = (0..100).map(|n| json!({ "name": format!("lib{n}") })).collect();
         fake.route("GET", "/orgs/bigco/repos?type=public&per_page=100&page=1", 200, json!(first));
         fake.route("GET", "/orgs/bigco/repos?type=public&per_page=100&page=2", 200, json!([{ "name": "site" }]));
-        fake.route("GET", "/organizations/bigco/settings/billing/usage/summary", 200, json!({ "usageItems": [{ "product": "actions", "unitType": "Minutes", "discountAmount": 9.0 }] }));
         fake.route("GET", "/organizations/bigco/settings/billing/usage", 200, json!({ "usageItems": [
+            { "product": "actions", "unitType": "Minutes", "discountAmount": 5.4, "repositoryName": "bigco/big" },
             { "product": "actions", "unitType": "Minutes", "discountAmount": 3.0, "repositoryName": "bigco/site" },
             { "product": "actions", "unitType": "Minutes", "discountAmount": 0.6, "repositoryName": "bigco/lib7" },
         ] }));
@@ -1419,6 +1444,16 @@ mod tests {
         let v = accounts_now(&st).await;
         assert_eq!((&account(&v, "teamco")["source"], &included(&v, "teamco")["source"], estimate(&v, "teamco")), (&json!("billing"), &json!("github"), json!(false)));
         assert_eq!(estimate(&v, "me"), json!(true));
+
+        // Its Needs you item then has no command to read the real numbers.
+        fake.route("GET", "/orgs/teamco", 200, json!({ "login": "teamco", "plan": { "name": "free" } }));
+        fake.route("GET", usage, 200, json!({ "usageItems": [{ "product": "actions", "sku": "actions_linux", "unitType": "Minutes", "discountAmount": 9.0 }] }));
+        again(&st);
+        follow(&st, now).await;
+        let w = warnings(&st, now).into_iter().find(|w| w.account == "teamco").expect("teamco at 75%");
+        assert!(!w.estimate);
+        let text = quota_item(&st).0["text"].as_str().unwrap().to_string();
+        assert!(!text.contains("gh auth refresh"), "{text}");
     }
 
     #[tokio::test]
@@ -1453,16 +1488,6 @@ mod tests {
         repo_on(&fake, "facts/app", true, "User", &[(1, &[60])]);
         let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
         let minutes = |st: &AppState, now| months(st, now).iter().find(|u| u.account == "facts").map(|u| u.minutes);
-
-        // Its Needs you item then has no command to read the real numbers.
-        fake.route("GET", "/orgs/teamco", 200, json!({ "login": "teamco", "plan": { "name": "free" } }));
-        fake.route("GET", usage, 200, json!({ "usageItems": [{ "product": "actions", "sku": "actions_linux", "unitType": "Minutes", "discountAmount": 9.0 }] }));
-        again(&st);
-        follow(&st, now).await;
-        let w = warnings(&st, now).into_iter().find(|w| w.account == "teamco").expect("teamco at 75%");
-        assert!(!w.estimate);
-        let text = quota_item(&st).0["text"].as_str().unwrap().to_string();
-        assert!(!text.contains("gh auth refresh"), "{text}");
         let listed = |fake: &crate::github::tests::Fake| fake.seen("/repos/facts/app/actions/runs?").last().unwrap().path.clone();
 
         // The 1st of the month lists from the 1st; the next read, from two days before the last one.
