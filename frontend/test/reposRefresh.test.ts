@@ -8,7 +8,7 @@ import { act, createElement as h } from "react";
 const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/repos", pretendToBeVisual: true });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
 for (const k of ["HTMLElement", "Node", "Event"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
-Object.assign(globalThis, { EventSource: class { close() {} } });
+Object.assign(globalThis, { EventSource: class { addEventListener() {} removeEventListener() {} close() {} } });
 
 let vite: ViteDevServer;
 before(async () => {
