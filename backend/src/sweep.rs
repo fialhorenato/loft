@@ -285,8 +285,8 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
 /// How many git checks run at once.
 const CHECKS_AT_ONCE: usize = 4;
 
-/// `items` with the git check run on each clone and worktree of an agent that isn't working: a safe one can be
-/// ticked, any other is locked with what the check found. This is the user's Check space click, so git runs.
+/// `items` with the git check run on each clone and worktree of an agent that isn't working, and on each `scratch/`
+/// entry that holds git repos: a safe one can be ticked, any other is locked with what the check found. This is the user's Check space click, so git runs.
 async fn git_checked(state: &AppState, items: Vec<Item>) -> Vec<Item> {
     let projects = projects(state);
     let storage = state.cfg.storage_dir.clone();
@@ -459,7 +459,6 @@ pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str
             repo.map_or(Ticket::Unknown, |r| rt.block_on(ticket(&st, &r, n)))
         };
         plan_scratch(storage, only.as_deref(), &busy, SystemTime::now(), &tickets, &git, &mut p);
-        let p = rechecked(p, &git);
         let what = what.unwrap_or_default();
         let mut log = Log { at: Some(Local::now()), what: what.into(), title: format!("{what}…"), running: true, skipped: p.skipped, ..Default::default() };
         let show = |log: &Log| {
@@ -469,10 +468,7 @@ pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str
         };
         show(&log);
         let root = storage.canonicalize().unwrap_or_default();
-        apply(&root, p.folders, &busy, &mut |l| {
-            log.push(l);
-            show(&log);
-        });
+        apply(&root, p.folders, &busy, &git, &mut log, &show);
         log.running = false;
         log.title = what.into();
         show(&log);
@@ -964,19 +960,6 @@ fn untracked(rt: &tokio::runtime::Handle, mut p: Plan) -> Plan {
     p
 }
 
-/// The plan with each `scratch/` entry that holds git repos checked again by `git` just before it goes: one that
-/// gained something to lose since it was planned is skipped.
-fn rechecked(mut p: Plan, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck) -> Plan {
-    let folders = std::mem::take(&mut p.folders);
-    for f in folders {
-        match scratch_kept(&f.agent, &f.path, git) {
-            Some(why) => p.skipped.push(skip(&f.agent, &f.rel, &why)),
-            None => p.folders.push(f),
-        }
-    }
-    p
-}
-
 /// Why the sweep keeps `path` when it is a `scratch/` entry with git repos in it that `git` doesn't find safe; None
 /// for anything else.
 fn scratch_kept(id: &str, path: &Path, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck) -> Option<String> {
@@ -1134,21 +1117,27 @@ fn quoted(path: &Path) -> String {
     }
 }
 
-/// Removes the folders (or only their planned files), reporting each as it goes; an agent that started working
-/// keeps its.
-fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, line: &mut dyn FnMut(Line)) {
+/// Removes the folders (or only their planned files) into `log`, showing it after each; an agent that started
+/// working keeps its, and a `scratch/` entry with git repos in it goes only when `git` (agent, entry), asked just
+/// before, still finds nothing to lose.
+fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, log: &mut Log, show: &dyn Fn(&Log)) {
     for f in folders {
         let (error, bytes, done) = if !f.files.is_empty() {
             let (e, b) = trim(root, &f, busy);
             (e, b, "Trimmed old build files in".into())
         } else if busy(&f.agent) {
             (Some("agent started working".into()), 0, String::new())
+        } else if let Some(why) = scratch_kept(&f.agent, &f.path, git) {
+            log.skipped.push(skip(&f.agent, &f.rel, &why));
+            show(log);
+            continue;
         } else {
             let e = remove(root, &f.path).err();
             let b = if e.is_none() { f.bytes } else { 0 };
             (e, b, String::new())
         };
-        line(Line { agent: f.agent, path: f.path, rel: f.rel, bytes, error, command: f.command, done });
+        log.push(Line { agent: f.agent, path: f.path, rel: f.rel, bytes, error, command: f.command, done });
+        show(log);
     }
 }
 
@@ -1479,8 +1468,13 @@ mod tests {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let p = untracked(rt.handle(), plan(storage, only, busy, now, idle));
         let mut log = Log { skipped: p.skipped, ..Default::default() };
-        apply(&storage.canonicalize().unwrap(), p.folders, busy, &mut |l| log.push(l));
+        apply(&storage.canonicalize().unwrap(), p.folders, busy, &no_git, &mut log, &|_| {});
         log
+    }
+
+    /// The git check for a sweep with no `scratch/` entry holding repos.
+    fn no_git(id: &str, entry: &str) -> crate::git_check::GitCheck {
+        unreachable!("no git check for {id}/scratch/{entry}")
     }
 
     impl Log {
@@ -2159,7 +2153,7 @@ mod tests {
         let p = deps_plan(&storage);
         fs::remove_file(deps.join("a.o")).unwrap();
         let mut log = Log::default();
-        apply(&storage.canonicalize().unwrap(), p.folders.clone(), &|_| false, &mut |l| log.push(l));
+        apply(&storage.canonicalize().unwrap(), p.folders.clone(), &|_| false, &no_git, &mut log, &|_| {});
         assert_eq!((log.removed, log.failed, log.lines[0].bytes > 0), (1, 0, true), "{:?}", log.lines);
 
         let deps = deps_by_age(&storage.join("a"));
@@ -2171,7 +2165,7 @@ mod tests {
             asked.get() > 1
         };
         let mut log = Log::default();
-        apply(&storage.canonicalize().unwrap(), p.folders, &busy, &mut |l| log.push(l));
+        apply(&storage.canonicalize().unwrap(), p.folders, &busy, &no_git, &mut log, &|_| {});
         assert!(!deps.join("a.o").exists() && deps.join("b.o").exists());
         assert_eq!(log.lines[0].error.as_deref(), Some("agent started working"));
         assert_eq!(log.freed_bytes, fs::metadata(deps.join("b.o")).unwrap().blocks() * 512, "the first file's freed bytes count");
@@ -2373,14 +2367,19 @@ mod tests {
         file(&s.join("412/out.log"));
         git(&s.join("no-remote"), &["init", "-q"]);
         git(&s.join("deep/a/b/c/d/repo"), &["init", "-q"]);
-        // Everything committed and pushed.
-        git(&s.join("pushed"), &["init", "-q", "--bare", "-b", "main", "origin.git"]);
-        git(&s.join("pushed"), &["clone", "-q", "origin.git", "repo"]);
-        let pushed = s.join("pushed/repo");
-        config(&pushed);
-        git(&pushed, &["switch", "-q", "-c", "main"]);
-        commit_in(&pushed, "a.txt");
-        git(&pushed, &["push", "-q", "-u", "origin", "main"]);
+        // Everything committed and pushed, to a remote outside the folder; and to one inside it, which goes too.
+        let pushed_to = |entry: &str, remote: &Path| {
+            git(remote, &["init", "-q", "--bare", "-b", "main"]);
+            git(&s.join(entry), &["clone", "-q", remote.to_str().unwrap(), "repo"]);
+            let repo = s.join(entry).join("repo");
+            config(&repo);
+            git(&repo, &["switch", "-q", "-c", "main"]);
+            commit_in(&repo, "a.txt");
+            git(&repo, &["push", "-q", "-u", "origin", "main"]);
+            repo
+        };
+        pushed_to("pushed", &ws.join("remote.git"));
+        pushed_to("inside", &s.join("inside/origin.git"));
         file(&s.join("plain/out.log"));
 
         git(&s.join("dirty/projects/demo"), &["init", "-q", "-b", "main"]);
@@ -2388,7 +2387,7 @@ mod tests {
         git(&s.join("local/repo"), &["init", "-q", "-b", "main"]);
         config(&s.join("local/repo"));
         commit_in(&s.join("local/repo"), "a.txt");
-        git(&s.join("stashed"), &["clone", "-q", pushed.to_str().unwrap(), "repo"]);
+        git(&s.join("stashed"), &["clone", "-q", ws.join("remote.git").to_str().unwrap(), "repo"]);
         let stashed = s.join("stashed/repo");
         config(&stashed);
         fs::write(stashed.join("a.txt"), "changed").unwrap();
@@ -2408,6 +2407,7 @@ mod tests {
         std::os::unix::fs::symlink(s.join("linked/real/.git"), s.join("linked/repo/.git")).unwrap();
         let kept = vec![
             ("dirty", "projects/demo: Uncommitted changes (1 file)".to_string()),
+            ("inside", "repo: 1 commit not pushed (main) · repo: Remote origin is inside the folder: it would go too".into()),
             ("local", "repo: 1 commit not pushed (main)".into()),
             ("stashed", "repo: Stashed changes".into()),
             ("self", "self: 1 commit not pushed (main)".into()),
@@ -2486,10 +2486,9 @@ mod tests {
             git(&demo, &["config", kv[0], kv[1]]);
         }
         commit_in(&demo, "a.txt");
-        let p = rechecked(p, &git_check);
-        assert!(p.skipped.contains(&skip(&a.id, "scratch/412", "kept: projects/demo: 1 commit not pushed (main)")), "{:?}", p.skipped);
         let mut log = Log::default();
-        apply(&st.cfg.storage_dir.canonicalize().unwrap(), p.folders, &|_| false, &mut |l| log.push(l));
+        apply(&st.cfg.storage_dir.canonicalize().unwrap(), p.folders, &|_| false, &git_check, &mut log, &|_| {});
+        assert_eq!(log.skipped, [skip(&a.id, "scratch/412", "kept: projects/demo: 1 commit not pushed (main)")]);
         assert_eq!(removed_rels(&log), ["scratch/deep", "scratch/no-remote", "scratch/plain", "scratch/pushed"]);
         assert!(demo.join("a.txt").exists());
         for (n, _) in &kept {

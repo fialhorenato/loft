@@ -8,8 +8,9 @@
 //! promisor remotes, fsmonitor, includes…, and a ref storage other than files). Git is then told those exact
 //! folders (`GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`) and discovers nothing, so it reads no config Loft didn't.
 //! Only read-only commands run, each with a timeout and capped output: `git status --porcelain`,
-//! `git rev-list --count <ref> --not --remotes` for each branch its refs files name and for a detached HEAD, and
-//! the sweep's `git ls-files`. With
+//! `git rev-list --count <ref> --not --remotes=<remote>…` for each branch its refs files name and for a detached HEAD,
+//! and the sweep's `git ls-files`. A commit counts as pushed only to a remote its config names that lives elsewhere
+//! than the folder being deleted: one whose url is a local path in that folder (or one that's gone) goes with it. With
 //! hooks and fsmonitor off, no lazy fetch and no optional locks (status doesn't refresh the index). The config
 //! files are read again after git: changed meanwhile, the answer is "unknown". Not while the agent runs.
 
@@ -84,7 +85,7 @@ pub async fn run(storage: &Path, agent: &str, rel: &str, projects: &[String]) ->
         Ok(p) => p,
         Err(why) => return unknown(why),
     };
-    let mut c = check_repo(&ws, &repo).await;
+    let mut c = check_repo(&ws, &repo, &repo).await;
     if c.state == "safe" && crate::sweep::main_clones(&ws, projects).contains_key(rel) {
         c.lines.push("the agent clones it again on its next ticket".into());
     }
@@ -102,7 +103,7 @@ pub async fn scratch(storage: &Path, agent: &str, name: &str) -> GitCheck {
     let Some(repos) = repos_in(&entry) else { return unknown("too many git repos in it") };
     let (mut state, mut lines) = ("safe", vec![]);
     for repo in &repos {
-        let c = check_repo(&entry, repo).await;
+        let c = check_repo(&entry, &entry, repo).await;
         if c.state == "safe" {
             continue;
         }
@@ -121,7 +122,8 @@ pub async fn scratch(storage: &Path, agent: &str, name: &str) -> GitCheck {
 }
 
 /// The repos in `dir`, itself included: each folder in it, at any depth, with a `.git` of any kind (a `.git` folder
-/// of its own included). Symlinks aren't followed. None past [`MAX_REPOS`].
+/// of its own included). Symlinks aren't followed, nor `.git` folders, which hold no repo of their own. None past
+/// [`MAX_REPOS`].
 fn repos_in(dir: &Path) -> Option<Vec<PathBuf>> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> bool {
         if dir.join(".git").symlink_metadata().is_ok() {
@@ -130,18 +132,28 @@ fn repos_in(dir: &Path) -> Option<Vec<PathBuf>> {
                 return false;
             }
         }
-        std::fs::read_dir(dir).into_iter().flatten().flatten().all(|e| !e.file_type().is_ok_and(|t| t.is_dir()) || walk(&e.path(), out))
+        std::fs::read_dir(dir).into_iter().flatten().flatten().all(|e| e.file_name() == ".git" || !e.file_type().is_ok_and(|t| t.is_dir()) || walk(&e.path(), out))
     }
     let mut out = vec![];
     walk(dir, &mut out).then_some(out)
 }
 
-/// The repo's check, its git folders all inside `within` (the workspace, or a `scratch/` entry).
-async fn check_repo(within: &Path, repo: &Path) -> GitCheck {
+/// The repo's check, its git folders all inside `within` (the workspace, or a `scratch/` entry), when `goes` (the
+/// repo itself, or the `scratch/` entry) is what would be deleted.
+async fn check_repo(within: &Path, goes: &Path, repo: &Path) -> GitCheck {
     let dirs = match plain_config(within, repo) {
         Ok(d) => d,
         Err(why) => return unknown(why),
     };
+    let Some(remotes) = remotes(repo, &dirs, goes) else { return unknown("unusual remote name") };
+    // Only the refs of remotes that stay count: `--remotes=a` would take nested `a/b`'s too, so those that go are
+    // excluded from each (relative to `refs/remotes/`, as `--exclude` takes them before `--remotes`).
+    let gone: Vec<&str> = remotes.iter().filter(|r| r.1 != Remote::Elsewhere).map(|r| r.0.as_str()).collect();
+    let mut not = vec!["--not".to_string()];
+    for (name, _) in remotes.iter().filter(|r| r.1 == Remote::Elsewhere) {
+        not.extend(gone.iter().map(|g| format!("--exclude={g}/*")));
+        not.push(format!("--remotes={name}"));
+    }
     let Ok(packed) = read_small(&dirs.common.join("packed-refs")) else { return unknown("can't read its refs") };
     let packed = packed.unwrap_or_default();
     let Some(branches) = branches(&dirs.common, &packed) else { return unknown("too many branches") };
@@ -154,11 +166,21 @@ async fn check_repo(within: &Path, repo: &Path) -> GitCheck {
     }
     let mut lines = vec![];
     for (r, name) in refs {
-        let Some(n) = git(repo, &dirs, &["rev-list", "--count", &r, "--not", "--remotes"]).await else { return unknown("git failed") };
+        let args: Vec<&str> = ["rev-list", "--count", &r].into_iter().chain(not.iter().map(String::as_str)).collect();
+        let Some(n) = git(repo, &dirs, &args).await else { return unknown("git failed") };
         match n.trim().parse::<usize>() {
             Ok(0) => {}
             Ok(n) => lines.push(format!("{n} commit{} not pushed ({name})", if n == 1 { "" } else { "s" })),
             Err(_) => return unknown("git failed"),
+        }
+    }
+    if !lines.is_empty() {
+        for (name, at) in &remotes {
+            match at {
+                Remote::Inside => lines.push(format!("Remote {name} is inside the folder: it would go too")),
+                Remote::Missing => lines.push(format!("Remote {name} is gone")),
+                Remote::Elsewhere => {}
+            }
         }
     }
     if dirs.configs.iter().any(|(f, before)| read_small(f).ok().as_ref() != Some(before)) {
@@ -274,6 +296,103 @@ fn plain_config(within: &Path, repo: &Path) -> Result<GitDirs, &'static str> {
         configs.push((f, text));
     }
     Ok(GitDirs { dir, common, configs })
+}
+
+/// Where a remote lives, for whether commits pushed to it outlast the deletion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Remote {
+    /// On another machine, or a local path outside what would be deleted.
+    Elsewhere,
+    /// A local path inside what would be deleted.
+    Inside,
+    /// A local path that isn't there.
+    Missing,
+}
+
+/// The remotes the repo's config files name, sorted, each with where it lives as seen from `repo` when `goes` is
+/// deleted; a remote with several urls goes when any of them does. None for a name git wouldn't write, which a `--remotes`
+/// glob would read as a pattern.
+fn remotes(repo: &Path, dirs: &GitDirs, goes: &Path) -> Option<Vec<(String, Remote)>> {
+    let mut out: Vec<(String, Remote)> = vec![];
+    for (name, url) in dirs.configs.iter().filter_map(|(_, t)| t.as_deref()).flat_map(remote_urls) {
+        if name.is_empty() || name.starts_with('-') || name.contains(|c: char| c.is_control() || c.is_whitespace() || "*?[\\".contains(c)) || name.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+            return None;
+        }
+        let at = remote_at(repo, &url, goes);
+        match out.iter_mut().find(|r| r.0 == name) {
+            Some(r) if r.1 == Remote::Elsewhere => r.1 = at,
+            Some(_) => {}
+            None => out.push((name, at)),
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(out)
+}
+
+/// Where the remote at `url` lives: a local path (plain, relative to `repo`, or `file://`) is inside `goes` or
+/// missing; anything else (`https://`, `ssh://`, `host:path`) is elsewhere.
+fn remote_at(repo: &Path, url: &str, goes: &Path) -> Remote {
+    let path = if let Some(p) = url.strip_prefix("file://") {
+        p
+    } else if url.contains("://") {
+        return Remote::Elsewhere;
+    } else if url.find(':').is_some_and(|c| !url[..c].contains('/') && !(cfg!(windows) && c == 1)) {
+        // scp-like `host:path`, as git reads it (a Windows drive letter is a path).
+        return Remote::Elsewhere;
+    } else {
+        url
+    };
+    match repo.join(path).canonicalize() {
+        Ok(p) if p.starts_with(goes) => Remote::Inside,
+        Ok(_) => Remote::Elsewhere,
+        Err(_) => Remote::Missing,
+    }
+}
+
+/// Each `remote.<name>.url` a git config file sets, as (name, url), in either section form (`[remote "a"]` or the
+/// old `[remote.a]`). Read after [`keys`] found only plain keys.
+fn remote_urls(text: &str) -> Vec<(String, String)> {
+    let mut remote = None;
+    let mut out = vec![];
+    for line in text.lines() {
+        let mut l = line.trim();
+        if let Some(rest) = l.strip_prefix('[') {
+            let Some((head, after)) = rest.split_once(']') else { continue };
+            remote = match head.split_once(char::is_whitespace) {
+                Some((s, sub)) if s.eq_ignore_ascii_case("remote") => sub.trim().strip_prefix('"').and_then(|s| s.strip_suffix('"')).map(str::to_string),
+                Some(_) => None,
+                None => head.get(..7).filter(|s| s.eq_ignore_ascii_case("remote.")).map(|_| head[7..].to_ascii_lowercase()),
+            };
+            l = after.trim();
+        }
+        let (Some(name), Some((k, v))) = (&remote, l.split_once('=')) else { continue };
+        if k.trim().eq_ignore_ascii_case("url") {
+            out.push((name.clone(), config_value(v)));
+        }
+    }
+    out
+}
+
+/// A config value as git reads it: quotes dropped, escapes taken, a `#` or `;` comment cut, ends trimmed.
+fn config_value(v: &str) -> String {
+    let (mut out, mut quoted, mut chars) = (String::new(), false, v.trim().chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('b') => {
+                    out.pop();
+                }
+                Some(c) => out.push(c),
+                None => {}
+            },
+            '#' | ';' if !quoted => break,
+            c => out.push(c),
+        }
+    }
+    out.trim().to_string()
 }
 
 /// A git file's text; None when it isn't there, an error past [`MAX_FILE`] or when it isn't a regular file
@@ -647,6 +766,61 @@ mod tests {
         sh(&storage.join("a"), &["init", "-q", storage.join("a/scratch").to_str().unwrap()]);
         assert_eq!(scratch(&storage, "a", ".git").await, unknown("a git folder: move it or delete it by hand"));
         assert_eq!(scratch(&storage, "a", "../loft").await, unknown("not in a workspace"));
+    }
+
+    #[tokio::test]
+    async fn only_commits_on_a_remote_that_outlasts_the_deletion_count_as_pushed() {
+        let (storage, loft) = setup();
+        let ws = storage.join("a");
+        // Pushed to a remote that lives inside the clone: it goes with it.
+        sh(&loft, &["init", "-q", "--bare", "-b", "main", "inner.git"]);
+        sh(&loft, &["remote", "set-url", "origin", "inner.git"]);
+        sh(&loft, &["push", "-q", "origin", "main"]);
+        fs::write(loft.join(".git/info/exclude"), "inner.git\n").unwrap();
+        assert_eq!(run(&storage, "a", "loft", &[]).await.lines, ["1 commit not pushed (main)", "Remote origin is inside the folder: it would go too"]);
+        // `file://` the same.
+        sh(&loft, &["remote", "set-url", "origin", &format!("file://{}", loft.join("inner.git").display())]);
+        assert_eq!(run(&storage, "a", "loft", &[]).await.lines, ["1 commit not pushed (main)", "Remote origin is inside the folder: it would go too"]);
+        // A remote that isn't there any more holds nothing.
+        sh(&loft, &["remote", "set-url", "origin", ws.join("gone.git").to_str().unwrap()]);
+        assert_eq!(run(&storage, "a", "loft", &[]).await.lines, ["1 commit not pushed (main)", "Remote origin is gone"]);
+        // Nor does a remote-tracking branch of a remote the config no longer names.
+        sh(&loft, &["config", "--unset", "remote.origin.url"]);
+        assert_eq!(run(&storage, "a", "loft", &[]).await.lines, ["1 commit not pushed (main)"]);
+        // A nested remote's refs aren't read as its parent's: `a` stays, `a/b` goes. (`git remote add` refuses the
+        // pair; the config file doesn't.)
+        for (name, url) in [("a", ws.join("origin.git").to_str().unwrap()), ("a/b", "inner.git")] {
+            sh(&loft, &["config", &format!("remote.{name}.url"), url]);
+            sh(&loft, &["config", &format!("remote.{name}.fetch"), &format!("+refs/heads/*:refs/remotes/{name}/*")]);
+        }
+        sh(&loft, &["push", "-q", "a/b", "main"]);
+        assert_eq!(run(&storage, "a", "loft", &[]).await.lines, ["1 commit not pushed (main)", "Remote a/b is inside the folder: it would go too"]);
+        sh(&loft, &["fetch", "-q", "a"]);
+        assert_eq!(run(&storage, "a", "loft", &[]).await.state, "safe");
+        // Elsewhere: a remote beside the clone, or on another machine.
+        sh(&loft, &["config", "remote.a/b.url", "git@github.com:octo/loft.git"]);
+        assert_eq!(run(&storage, "a", "loft", &[]).await.state, "safe");
+        // A name a `--remotes` glob would read as a pattern.
+        sh(&loft, &["config", "remote.a*.url", "inner.git"]);
+        assert_eq!(run(&storage, "a", "loft", &[]).await, unknown("unusual remote name"));
+    }
+
+    #[test]
+    fn remote_urls_are_read_as_git_writes_them() {
+        let text = "[core]\n\turl = no\n[remote \"origin\"]\n\turl = git@github.com:a/b.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[remote.Old]\n\tURL = \"/x/y z\" # a comment\n[branch \"main\"]\n\tremote = origin\n";
+        assert_eq!(remote_urls(text), [("origin".to_string(), "git@github.com:a/b.git".to_string()), ("old".into(), "/x/y z".into())]);
+        let goes = Path::new("/nowhere/at/all");
+        assert_eq!(remote_at(goes, "https://github.com/a/b", goes), Remote::Elsewhere);
+        assert_eq!(remote_at(goes, "host:a/b", goes), Remote::Elsewhere);
+        assert_eq!(remote_at(goes, "./a:b", goes), Remote::Missing, "a path, colon and all");
+    }
+
+    #[test]
+    fn a_repo_s_git_folder_isn_t_searched_for_repos() {
+        let dir = crate::testdir::for_this_test("gitcheck-walk");
+        fs::create_dir_all(dir.join("r/.git/modules/x/.git")).unwrap();
+        fs::create_dir_all(dir.join("r/sub/.git")).unwrap();
+        assert_eq!(repos_in(&dir).unwrap(), [dir.join("r"), dir.join("r/sub")]);
     }
 
     #[test]
