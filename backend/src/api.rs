@@ -65,7 +65,7 @@ pub async fn info(State(state): State<AppState>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "host": crate::tailnet::host(),
         // Lets clients (the iOS app) tell what this server supports.
-        "features": ["tasks", "activity", "idempotent_messages", "voice_clean", "system", "grill", "run_watchdog", "task_comments", "push", "needs_you", "plans", "mentions", "voice_brief", "backups", "workspaces", "clean_picker", "agent_devices", "left_processes", "reply"],
+        "features": ["tasks", "activity", "idempotent_messages", "voice_clean", "system", "grill", "run_watchdog", "task_comments", "push", "needs_you", "plans", "mentions", "voice_brief", "backups", "workspaces", "clean_picker", "agent_devices", "left_processes", "reply", "saved"],
     }))
 }
 
@@ -112,10 +112,9 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     let mut s: crate::settings::Settings = serde_json::from_value(merged).map_err(|e| bad(e.to_string()))?;
     // Where relay keys and push text go is only changed through `PUT /api/push`, with its checks.
     s.push.relay_url = state.settings.get().push.relay_url;
-    // Older clients don't know the global auto-publish switch: they keep it.
-    if s.auto_publish_all.is_none() {
-        s.auto_publish_all = state.settings.get().auto_publish_all;
-    }
+    // Older clients still send the GitHub publishing Settings had: it's each project's own now (#467), so it's dropped.
+    let now = state.settings.get();
+    (s.auto_publish_all, s.auto_publish, s.comment_approval, s.comment_approval_default) = (now.auto_publish_all, now.auto_publish, now.comment_approval, now.comment_approval_default);
     // Backups hold every chat and the GitHub token: never where agents or a repo can reach them. Only a
     // new folder is checked, so one that went bad since (a backup reports that) never blocks the rest.
     if s.backup_dir != state.settings.get().backup_dir
@@ -224,6 +223,15 @@ fn check_new_projects(state: &AppState, a: &Agent, ps: &[String]) -> Result<(), 
     Ok(())
 }
 
+/// A group name as typed, trimmed: at most 100 characters, with no control characters. "" is no group.
+pub fn group_name(v: &str) -> Result<String, String> {
+    let g = v.trim();
+    if g.chars().count() > 100 || g.chars().any(char::is_control) {
+        return Err("group must be at most 100 characters, with no control characters".into());
+    }
+    Ok(g.into())
+}
+
 /// Apply editable fields from a JSON patch onto an agent.
 fn apply_patch(state: &AppState, a: &mut Agent, p: &Value) -> Result<(), ApiError> {
     let str_field = |k: &str| p.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -234,11 +242,7 @@ fn apply_patch(state: &AppState, a: &mut Agent, p: &Value) -> Result<(), ApiErro
         a.name = v.trim().into();
     }
     if let Some(v) = str_field("group") {
-        let g = v.trim();
-        if g.chars().count() > 100 || g.chars().any(char::is_control) {
-            return Err(bad("group must be at most 100 characters, with no control characters"));
-        }
-        a.group = g.into();
+        a.group = group_name(&v).map_err(bad)?;
     }
     if let Some(v) = p.get("projects") {
         let raw: Vec<String> = serde_json::from_value(v.clone()).map_err(|_| bad("projects must be a list of strings"))?;
@@ -341,7 +345,7 @@ fn apply_patch(state: &AppState, a: &mut Agent, p: &Value) -> Result<(), ApiErro
 
 /// Makes `a` its group's only Lead (its team: `Agent::team`): any other Lead in the group becomes Custom.
 /// Returns the agent the role moved from.
-fn take_lead(state: &AppState, a: &Agent) -> Result<Option<Agent>, ApiError> {
+pub fn take_lead(state: &AppState, a: &Agent) -> Result<Option<Agent>, ApiError> {
     if a.role != "lead" {
         return Ok(None);
     }
@@ -420,6 +424,16 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
         shared_by: None,
     };
     apply_patch(state, &mut a, p)?;
+    // The project's team defaults, for what the patch leaves out.
+    for (field, v) in crate::project_settings::team_defaults(state, &a.project) {
+        if p.get(field).is_none() {
+            match field {
+                "model" => a.model = v,
+                "effort" => a.effort = v,
+                _ => a.subagent_model = v,
+            }
+        }
+    }
     std::fs::create_dir_all(workspace(state, &id)).map_err(anyhow::Error::from)?;
     std::fs::write(
         workspace(state, &id).join("README.md"),
@@ -557,7 +571,9 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
         meta["reply_to"] = r;
     }
     let grill = m.meta.as_ref().and_then(|v| v.get("grill")).filter(|g| g.is_object());
-    let meta = match crate::grill::on_user_message(&state, &agent, m.text.trim(), grill, meta)? {
+    // A grill on a private repo asks its CI mode: GitHub says which repos are, before the grill starts.
+    let private = if crate::grill::starts_grill(m.text.trim(), grill) { crate::grill::private_projects(&state, &agent).await } else { vec![] };
+    let meta = match crate::grill::on_user_message_with(&state, &agent, m.text.trim(), grill, meta, &private)? {
         crate::grill::Routed::Normal(meta) => meta,
         crate::grill::Routed::Handled { message, wake } => {
             if let Some(p) = wake {
@@ -586,7 +602,8 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
     if !refs.is_empty() {
         meta["task_refs"] = json!(refs);
     }
-    let tags = crate::tags::resolve(&state, &agent, &text);
+    let mut tags = crate::tags::resolve(&state, &agent, &text);
+    tags.extend(crate::tags::resolve_saved(&state, &text));
     if !tags.is_empty() {
         meta["tags"] = json!(tags);
     }
@@ -977,15 +994,16 @@ pub async fn refresh_pull_request(State(state): State<AppState>, Path(id): Path<
 
 #[derive(Deserialize)]
 pub struct MergeBody {
+    /// None: the project's merge method (#468).
     method: Option<String>,
 }
 
 pub async fn merge_pull_request(State(state): State<AppState>, Path(id): Path<String>, Json(b): Json<MergeBody>) -> ApiResult<Value> {
-    let method = b.method.unwrap_or_else(|| "squash".into());
-    if !["squash", "merge", "rebase"].contains(&method.as_str()) {
+    let method = b.method.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    if method.as_deref().is_some_and(|m| !["squash", "merge", "rebase"].contains(&m)) {
         return Err(bad("method must be squash | merge | rebase"));
     }
-    let pr = crate::prs::merge(&state, &id, &method).await.map_err(|e| bad(e.to_string()))?;
+    let pr = crate::prs::merge(&state, &id, method.as_deref()).await.map_err(|e| bad(e.to_string()))?;
     Ok(Json(json!(pr)))
 }
 
@@ -1343,6 +1361,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_agent_from_the_new_agent_dialog_starts_with_fresh_context_always() {
+        // The dialog sends no fresh_context (#495): every role, Lead included, starts Always.
+        let st = crate::tasks::tests::state();
+        for role in ["lead", "dev", "code_reviewer", "qa", "security", "custom"] {
+            let body = serde_json::json!({ "name": role, "group": "Acme", "projects": [], "role": role, "personality": "", "prompt": "Do it.", "model": "sonnet", "interval_minutes": 0 });
+            let (a, _) = super::new_agent(&st, uuid::Uuid::new_v4().to_string(), &body, None).unwrap();
+            assert_eq!((a.role.as_str(), a.fresh_context.as_str()), (role, "always"));
+        }
+    }
+
+    #[test]
     fn every_fresh_context_option_stays_settable_on_a_new_agent() {
         let st = crate::tasks::tests::state();
         let (mut a, _) = super::new_agent(&st, uuid::Uuid::new_v4().to_string(), &serde_json::json!({ "name": "Dev", "role": "dev" }), None).unwrap();
@@ -1371,6 +1400,17 @@ pub(crate) mod tests {
     async fn patch(st: &crate::state::AppState, id: &str, p: serde_json::Value) -> Result<serde_json::Value, super::ApiError> {
         use axum::extract::{Path, State};
         super::update_agent(State(st.clone()), Path(id.into()), axum::Json(p)).await.map(|j| j.0)
+    }
+
+    #[tokio::test]
+    async fn a_never_wakes_window_survives_a_save() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Dev");
+        let never = serde_json::json!([{ "days": [], "start": "00:00", "end": "00:00" }]);
+        patch(&st, &a.id, serde_json::json!({ "quiet_hours": never })).await.unwrap();
+        // The Inspector sends it back unchanged with every save.
+        patch(&st, &a.id, serde_json::json!({ "quiet_hours": never, "name": "Dev 2" })).await.unwrap();
+        assert_eq!(serde_json::to_value(&st.db.get_agent(&a.id).unwrap().unwrap().quiet_hours).unwrap(), never);
     }
 
     #[tokio::test]
