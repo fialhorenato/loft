@@ -601,8 +601,8 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
             dirs.shadowed.extend(named.map(|n| base(n).to_string()));
         }
         // `disable -r time` turns off only `time`; a pattern (`disable -m 'c*'`) or a name the guard can't read
-        // (`disable $x`, `disable {cd,x}`, `disable $(echo cd)`) may be any.
-        if let Some(d) = all.iter().position(|w| w == "disable" || (w == "enable" && all.iter().any(|a| a == "-n"))) {
+        // (`disable $x`, `disable {cd,x}`, `disable $(echo cd)`, `autoload $x`) may be any.
+        if let Some(d) = all.iter().position(|w| w == "disable" || w == "autoload" || (w == "enable" && all.iter().any(|a| a == "-n"))) {
             let plain = |a: &str| !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'));
             for a in &all[d + 1..] {
                 if a == "-m" || !plain(a) {
@@ -773,6 +773,10 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
                 dirs.unreadable = true;
                 dirs.moved = true;
             }
+            // A handler that runs early may redefine or disable `cd` (`trap 'disable cd' USR1`): a later one may not be the builtin.
+            if !trap_defers(text, words, true) && handler.is_some() {
+                dirs.shadowed.push("*".into());
+            }
             for h in args.iter().find(|a| !a.starts_with('-') && !a.is_empty()) {
                 if !dirs.traps.contains(h) {
                     dirs.traps.push(h.clone());
@@ -849,7 +853,12 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
                         dirs.alts.clear();
                         dirs.cd(dirs::home_dir());
                     }
-                    Some((d, _)) if (d != "-" && two_words) || dirs.cd_search || dirs.shadows(name) => dirs.lose(),
+                    Some((d, _)) if (d != "-" && two_words) || dirs.cd_search => {
+                        // Wherever else it lands, the folder named is one place the shell may be.
+                        let named = dirs.at_text(d).filter(|_| !folder_expands(d));
+                        dirs.lose();
+                        dirs.alts.extend(named);
+                    }
                     Some(("-", _)) => {
                         // After a failed `cd` or a `popd` the folder `cd -` goes to may be any the command left.
                         let keep = !dirs.alts.is_empty() || dirs.popped;
@@ -926,7 +935,7 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
                 let left = dirs.left.clone();
                 dirs.popped = true;
                 match dirs.stack.pop() {
-                    _ if !plain || dirs.cd_search || dirs.shadows(name) => dirs.lose(),
+                    _ if !plain || dirs.cd_search => dirs.lose(),
                     // The folder pushed was one the guard lost.
                     Some(None) => dirs.lose(),
                     Some(to) => {
@@ -4025,7 +4034,17 @@ mod tests {
             format!("BASH -c 'cd {u}; pnpm install'"),
             format!("Zsh -c 'cd {u}; pnpm install'"),
             format!("SH -c 'cd {u}; pnpm install'"),
+            // A `cd` that may be a function may also be the builtin: the shell may be in the user's checkout.
+            format!("K=cd; function $K {{ : }}; cd {u}; pnpm install"),
             format!("/bin/Bash -c 'cd {u}; pnpm install'"),
+            // A name built from an expansion may set `CDPATH`, but a `cd` to the folder itself may still land there.
+            format!("K=cd; strftime -s CD$K %s; cd {u}; pnpm install"),
+            format!("K=cd; zformat -f CD$K x; cd {u}; pnpm install"),
+            format!("K=cd; private CD$K=; cd {u}; pnpm install"),
+            format!("K=cd; strftime -sCD$K %s; cd {u}; pnpm install"),
+            format!("K=cd; strftime -qs CD$K %s; cd {u}; pnpm install"),
+            format!("K=cd; zformat -F CD$K x; cd {u}; pnpm install"),
+            format!("K=cd; zformat -a cd$K x; cd {u}; pnpm install"),
         ] {
             assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
         }
@@ -4037,17 +4056,9 @@ mod tests {
             "zsh /dev/stdin; pnpm install".to_string(),
             format!("tcsh -c 'cd {u}; pnpm install'"),
             format!("fish -c 'cd {u}; pnpm install'"),
-            format!("K=cd; function $K {{ : }}; cd {u}; pnpm install"),
-            format!("K=cd; strftime -s CD$K %s; cd {u}; pnpm install"),
-            format!("K=cd; zformat -f CD$K x; cd {u}; pnpm install"),
-            format!("K=cd; private CD$K=; cd {u}; pnpm install"),
             format!("echo 'cd {u}' > f; source ./f; pnpm install"),
             format!("echo 'cd {u}' | tee f; . ./f; pnpm install"),
             "source /dev/null; pnpm install".to_string(),
-            format!("K=cd; strftime -sCD$K %s; cd {u}; pnpm install"),
-            format!("K=cd; strftime -qs CD$K %s; cd {u}; pnpm install"),
-            format!("K=cd; zformat -F CD$K x; cd {u}; pnpm install"),
-            format!("K=cd; zformat -a cd$K x; cd {u}; pnpm install"),
             format!("=tcsh -c 'cd {u}; pnpm install'"),
             format!("tcsh <<< 'cd {u}; pnpm install'"),
             format!("echo 'cd {u}; pnpm install' | tcsh"),
@@ -4429,6 +4440,42 @@ mod tests {
             let cmd = format!("cd {u}; {}; eval 'cd {w}'; git reset --hard", before.replace("NAME", "eval"));
             assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
         }
+    }
+
+    #[test]
+    fn a_cd_that_may_not_be_the_builtin_keeps_both_folders() {
+        let (u, w) = (USER, CLONE);
+        // Each may have made `cd` something else (`/usr/bin/cd`, a function): the shell may stay, or move.
+        let forms = [
+            "functions[foo]=:",
+            "functions+=(foo :)",
+            "functions=(foo :)",
+            "typeset -g 'functions[foo]=:'",
+            "disable -m foo",
+            "x=foo; function $x { : }",
+            "emulate zsh -c 'disable foo'",
+            ": ${functions[foo]::=:}",
+            "x=(foo); disable \"${x[@]}\"",
+            "x=cd; disable $x",
+            "x=cd; autoload $x",
+            "trap 'disable cd' USR1; kill -USR1 $$",
+            "x=cd; trap 'disable $x' USR1; kill -USR1 $$",
+            "trap 'cd() { : }' USR1; kill -USR1 $$",
+            "trap 'autoload cd' USR1; kill -USR1 $$",
+        ];
+        for form in forms {
+            // It may have moved into the user's checkout.
+            let cmd = format!("{form}; cd {u}; git reset --hard");
+            assert!(!asks_all(&cmd, w).is_empty(), "should ask: {cmd}");
+            // Or stayed in it.
+            let cmd = format!("{form}; cd {w}; git reset --hard");
+            assert!(!asks_all(&cmd, u).is_empty(), "should ask: {cmd}");
+            let cmd = format!("cd {u}; {form}; cd {w}; git reset --hard");
+            assert!(!asks_all(&cmd, w).is_empty(), "should ask: {cmd}");
+        }
+        // A plain `cd` is followed, as before.
+        assert!(asks_all(&format!("cd {w}; git reset --hard"), u).is_empty());
+        assert!(!asks_all(&format!("cd {u}; git reset --hard"), w).is_empty());
     }
 
     #[test]
