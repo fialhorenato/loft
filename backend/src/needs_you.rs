@@ -929,7 +929,8 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
 
     // A Billing account with a private repo reached 70%, 90% or 100% of its GitHub Actions Included usage, its plan
     // picked or presumed: one item a line, a month. A higher line takes the lower one's place, and the item goes if the
-    // minutes fall under it (a bigger plan). Its billing page on GitHub comes first, and tapping the push opens it.
+    // minutes fall under it (a bigger plan). Its billing page on GitHub comes first, and tapping the push opens it. When
+    // its minutes or plan are an estimate, the command that lets Loft read the real ones ends its text.
     for w in crate::actions::warnings(state, Utc::now()) {
         let id = format!("actions_quota:{}:{}:{}", w.account, w.month, w.line);
         let pct = u64::from(w.minutes) * 100 / u64::from(w.included.max(1));
@@ -939,6 +940,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
         }
         actions.push(dismiss(&id));
         let source = if w.billed { "as GitHub bills the org" } else { "summed over its private repos Loft knows" };
+        let estimate = if w.estimate { format!(" An estimate: to let Loft read the real minutes and plan, run `{}`.", crate::actions::ESTIMATE_COMMAND) } else { String::new() };
         let out = w.line >= 100;
         // What its Actions budget on GitHub says happens past the Included usage, when Loft could read one.
         let limit = match w.budget {
@@ -974,7 +976,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             task_id: None,
             title: text(&title, MAX_TITLE),
             reason: text(&reason, MAX_REASON),
-            text: text(&format!("{} of {} minutes this month ({source}). {what} Settings → GitHub API shows each repo's minutes and changes the plan; a project's CI mode `at the end` (Project settings) runs the CI only when the spec PR is ready.", w.minutes, w.included), MAX_TEXT),
+            text: text(&format!("{} of {} minutes this month ({source}). {what} Settings → GitHub API shows each repo's minutes and changes the plan; a project's CI mode `at the end` (Project settings) runs the CI only when the spec PR is ready.{estimate}", w.minutes, w.included), MAX_TEXT),
             created_at: w.at.clone(),
             links: vec![json!({ "label": "Billing on GitHub", "url": w.billing_url }), json!({ "label": "Settings → GitHub API", "path": "/settings#github" })],
             actions,

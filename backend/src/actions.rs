@@ -156,6 +156,10 @@ pub const LINES: [u32; 3] = [70, 90, 100];
 /// The most minutes of an `other` plan.
 const MAX_MINUTES: u64 = 1_000_000;
 
+/// What lets Loft's token read a Billing account's plan and minutes: `admin:org` (on an org the user owns) and
+/// `read:user`.
+pub const ESTIMATE_COMMAND: &str = "gh auth refresh -s admin:org,read:user";
+
 /// What a minute of GitHub's standard Linux runner costs, in dollars: Loft shows Included usage, a dollar amount on
 /// GitHub, as these minutes.
 pub const LINUX_DOLLARS_PER_MINUTE: f64 = 0.006;
@@ -701,6 +705,8 @@ pub struct Warning {
 /// The billing page on GitHub of Billing account `account` of `kind`: an org's own, or the signed-in account's.
 pub fn billing_url(account: &str, kind: &str) -> String {
     if kind == "Organization" { format!("https://github.com/organizations/{account}/settings/billing") } else { "https://github.com/settings/billing".to_string() }
+    /// Its minutes or its plan weren't read from GitHub.
+    pub estimate: bool,
 }
 
 /// The Billing accounts with a private repo over a line of their Included usage, picked or presumed: the highest line
@@ -715,7 +721,8 @@ pub fn warnings(state: &AppState, now: DateTime<Utc>) -> Vec<Warning> {
             let line = LINES.into_iter().rev().find(|&l| reached(u.minutes, included, l) && u.crossed.contains_key(&format!("{month}:{l}")))?;
             let at = u.crossed[&format!("{month}:{line}")].clone();
             let billing_url = billing_url(&u.account, &u.kind);
-            Some(Warning { account: u.account, month: month.clone(), line, minutes: u.minutes, included, billed: u.billed, budget: u.budget, at, billing_url })
+            let estimate = u.estimate();
+            Some(Warning { account: u.account, month: month.clone(), line, minutes: u.minutes, included, billed: u.billed, estimate, budget: u.budget, at, billing_url })
         })
         .collect()
 }
@@ -1128,6 +1135,7 @@ mod tests {
         // A personal account links the signed-in account's billing.
         repo_on(&fake, "solo-dev/tool", true, "User", &[(5, &[60]), (6, &[1499 * 60])]);
         again(&st);
+        assert!(item["text"].as_str().unwrap().ends_with("An estimate: to let Loft read the real minutes and plan, run `gh auth refresh -s admin:org,read:user`."), "{}", item["text"]);
         follow(&st, next).await;
         let w = warnings(&st, next).into_iter().find(|w| w.account == "solo-dev").expect("solo-dev at 75%");
         assert_eq!((w.line, w.billing_url.as_str()), (70, "https://github.com/settings/billing"));
@@ -1436,6 +1444,16 @@ mod tests {
         repo_on(&fake, "facts/app", true, "User", &[(1, &[60])]);
         let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
         let minutes = |st: &AppState, now| months(st, now).iter().find(|u| u.account == "facts").map(|u| u.minutes);
+
+        // Its Needs you item then has no command to read the real numbers.
+        fake.route("GET", "/orgs/teamco", 200, json!({ "login": "teamco", "plan": { "name": "free" } }));
+        fake.route("GET", usage, 200, json!({ "usageItems": [{ "product": "actions", "sku": "actions_linux", "unitType": "Minutes", "discountAmount": 9.0 }] }));
+        again(&st);
+        follow(&st, now).await;
+        let w = warnings(&st, now).into_iter().find(|w| w.account == "teamco").expect("teamco at 75%");
+        assert!(!w.estimate);
+        let text = quota_item(&st).0["text"].as_str().unwrap().to_string();
+        assert!(!text.contains("gh auth refresh"), "{text}");
         let listed = |fake: &crate::github::tests::Fake| fake.seen("/repos/facts/app/actions/runs?").last().unwrap().path.clone();
 
         // The 1st of the month lists from the 1st; the next read, from two days before the last one.
