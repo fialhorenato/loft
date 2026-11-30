@@ -156,18 +156,43 @@ fn stale_modules(has_modules_yaml: bool) -> bool {
     !has_modules_yaml
 }
 
-async fn install(root: &Path) -> Result<()> {
-    run(root, "git", &["pull", "--ff-only", "--quiet"]).await?;
-    // Backend first: if it fails, the live frontend bundle stays in step with the running binary.
+/// `cargo build` of the backend, with voice (whisper.cpp) when the voice setting is on and CMake and libclang are there
+/// (scripts/voice-feature.sh prints the feature flag, or nothing): an update never fails for lack of them.
+async fn build_backend(root: &Path) -> Result<()> {
     let mut cargo = vec!["build"];
     if !cfg!(debug_assertions) {
         cargo.push("--release");
     }
-    // Voice (whisper.cpp) needs CMake and libclang to build: only where they are, so an update never fails for lack of them.
-    // The script prints the feature flag, or nothing (a Mac, or a machine without the tools).
     let voice = run(root, "bash", &["scripts/voice-feature.sh"]).await.unwrap_or_default();
     cargo.extend(voice.split_whitespace());
-    run(&root.join("backend"), "cargo", &cargo).await?;
+    run(&root.join("backend"), "cargo", &cargo).await.map(drop)
+}
+
+/// Rebuild the backend as it is now (no pull) and restart into it: the voice setting changed, which changes what the
+/// build includes. It goes through the update status, so Settings shows it like an update. `undo` runs if the build
+/// fails, to put the setting back to what the running build has.
+pub fn rebuild(state: AppState, root: PathBuf, undo: impl FnOnce(&AppState) + Send + 'static) {
+    tokio::spawn(async move {
+        let head = short(BUILT_FROM);
+        set(&state, |s| *s = UpdateStatus { phase: Phase::Updating, current: head.clone(), why: Some("Rebuilding with the new voice setting".into()), ..Default::default() });
+        match build_backend(&root).await {
+            Ok(()) => {
+                before_restart(&state).await;
+                restart(&state);
+            }
+            Err(e) => {
+                tracing::error!("voice rebuild failed: {e:#}");
+                undo(&state);
+                set(&state, |s| *s = UpdateStatus { phase: Phase::Error, current: head, error: Some(e.to_string()), ..Default::default() });
+            }
+        }
+    });
+}
+
+async fn install(root: &Path) -> Result<()> {
+    run(root, "git", &["pull", "--ff-only", "--quiet"]).await?;
+    // Backend first: if it fails, the live frontend bundle stays in step with the running binary.
+    build_backend(root).await?;
     let frontend = root.join("frontend");
     let (pm, pre) = pnpm(&frontend).await?;
     let pre: Vec<&str> = pre.iter().map(String::as_str).collect();

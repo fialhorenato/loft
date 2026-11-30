@@ -221,8 +221,8 @@ fn settle(dir: &Path, m: &'static Model, r: Result<(), String>) {
 
 // ---- status ---------------------------------------------------------------------------------------------------
 
-/// Why there is no voice here: the build has no whisper.cpp (it needs CMake and libclang), so the build scripts left it out.
-pub const UNAVAILABLE: &str = "this build has no voice engine. Voice needs CMake and LLVM to build: run ./setup.sh to add them, then update Loft";
+/// Why there is no voice here: the build has no whisper.cpp, which the user chooses (and which needs CMake and libclang).
+pub const UNAVAILABLE: &str = "voice isn't installed in this build. It needs CMake and LLVM: answer yes to Install voice in ./setup.sh, or turn voice on in Settings";
 
 /// Whether this machine would transcribe with whisper.cpp but this build has none (a Mac never does).
 const ENGINE_OFF: bool = cfg!(not(any(target_os = "macos", whisper_engine)));
@@ -635,6 +635,81 @@ pub async fn choose(State(state): State<AppState>, Json(p): Json<Pick>) -> Resul
     save_choice(&dir, m)?;
     with_voice(&dir, |v| v.failed = None);
     Ok(Json(status(&dir)))
+}
+
+// ---- the engine's build: the user's choice ----------------------------------------------------------------------
+
+/// The command that installs what voice needs (CMake, a C++ compiler, libclang) here. Loft never runs it: it is shown to
+/// the user to copy (and `setup.sh` runs it, asking first). `has` says whether a program is on this machine.
+pub fn install_command(windows: bool, has: impl Fn(&str) -> bool) -> String {
+    if windows {
+        return "winget install -e --id Kitware.CMake; winget install -e --id LLVM.LLVM".into();
+    }
+    if has("apt-get") {
+        "sudo apt-get install -y cmake build-essential libclang-dev".into()
+    } else if has("dnf") {
+        "sudo dnf install -y cmake gcc-c++ clang-devel".into()
+    } else if has("pacman") {
+        "sudo pacman -S cmake base-devel clang".into()
+    } else {
+        "install CMake, a C++ compiler and libclang with your package manager".into()
+    }
+}
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file() || d.join(format!("{program}.exe")).is_file()))
+}
+
+/// What scripts/voice-feature.sh says about the tools (`cmake=1`, `libclang=0`): the one place that knows how to look.
+async fn tools(root: &Path) -> (bool, bool) {
+    let out = tokio::process::Command::new("bash").args(["scripts/voice-feature.sh", "tools"]).current_dir(root).output().await;
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    (text.contains("cmake=1"), text.contains("libclang=1"))
+}
+
+/// `GET /api/voice/engine`: `{ on, built, cmake, libclang, command }`: the voice setting, whether the running build has
+/// the engine, which of the tools are here, and the command that installs them.
+pub async fn engine_status(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    if cfg!(target_os = "macos") {
+        return Err(unsupported().unwrap());
+    }
+    let (cmake, libclang) = tools(&state.cfg.root).await;
+    Ok(Json(json!({ "on": state.settings.get().voice, "built": !ENGINE_OFF, "cmake": cmake, "libclang": libclang, "command": install_command(cfg!(windows), on_path) })))
+}
+
+#[derive(Deserialize)]
+pub struct EngineSet {
+    on: bool,
+}
+
+/// `PUT /api/voice/engine { on }`: turns voice on or off, then rebuilds and restarts Loft (as an update does) when the
+/// running build doesn't match. On needs the tools; it never installs them.
+pub async fn engine_set(State(state): State<AppState>, Json(p): Json<EngineSet>) -> Result<Json<Value>, ApiError> {
+    if cfg!(target_os = "macos") {
+        return Err(unsupported().unwrap());
+    }
+    if matches!(state.update.lock().unwrap().phase, crate::updater::Phase::Updating) {
+        return Err(ApiError(StatusCode::CONFLICT, "Loft is already rebuilding.".into()));
+    }
+    if p.on {
+        let (cmake, libclang) = tools(&state.cfg.root).await;
+        if !(cmake && libclang) {
+            return Err(ApiError(StatusCode::CONFLICT, "Voice needs CMake and LLVM first: install them, then try again.".into()));
+        }
+    }
+    let was = state.settings.get().voice;
+    let mut s = state.settings.get();
+    s.voice = p.on;
+    state.settings.save(s).map_err(|e| bad(e.to_string()))?;
+    // The running build has the engine already (or lacks it already, for off): the setting is all there is to change.
+    if p.on != !ENGINE_OFF {
+        crate::updater::rebuild(state.clone(), state.cfg.root.clone(), move |st: &AppState| {
+            let mut s = st.settings.get();
+            s.voice = was;
+            let _ = st.settings.save(s);
+        });
+    }
+    engine_status(State(state)).await
 }
 
 #[cfg(test)]
@@ -1103,5 +1178,14 @@ mod tests {
             eprintln!("{file} in chunks: {text}");
             assert!(words.iter().filter(|w| text.to_lowercase().contains(**w)).count() >= 2, "{file} in chunks: {text}");
         }
+    }
+
+    #[test]
+    fn the_install_command_is_the_one_for_this_machine() {
+        assert!(install_command(true, |_| false).contains("winget install -e --id Kitware.CMake") && install_command(true, |_| false).contains("LLVM.LLVM"));
+        assert_eq!(install_command(false, |p| p == "apt-get"), "sudo apt-get install -y cmake build-essential libclang-dev");
+        assert!(install_command(false, |p| p == "dnf").starts_with("sudo dnf install"));
+        assert!(install_command(false, |p| p == "pacman").starts_with("sudo pacman"));
+        assert!(install_command(false, |_| false).starts_with("install CMake"));
     }
 }

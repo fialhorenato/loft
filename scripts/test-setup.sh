@@ -35,4 +35,19 @@ check "excluded folders aren't searched" "$(found projects)" "a/b/projects proje
 mkdir -p "$T/home/disk/loft/2026-11-08_031500" "$T/home/old/loft/notes"; sqlite3 "$T/home/disk/loft/2026-11-08_031500/loft.db" "CREATE TABLE t(v);"
 check "backups: only folders with a backup" "$(found loft has_backups)" "disk/loft "
 check "a missing root finds nothing" "$(find_folders projects has_repos "$T/none")" ""
+
+# Voice (scripts/voice-feature.sh): the build includes it only when the setting is on, and the tools are there. A Mac never.
+if [ "$(uname -s)" != Darwin ]; then
+  mkdir -p "$T/v/scripts" "$T/v/.loft" "$T/fakebin"; cp voice-feature.sh "$T/v/scripts/"
+  vf() { PATH="$T/fakebin:/usr/bin:/bin" bash "$T/v/scripts/voice-feature.sh" "$@" 2>&1; }
+  check "voice: never asked is off" "$(vf)" ""
+  echo '{ "voice": false }' > "$T/v/.loft/settings.json"
+  printf '#!/bin/sh\n' > "$T/fakebin/cmake"; printf '#!/bin/sh\n' > "$T/fakebin/llvm-config"; chmod +x "$T/fakebin/cmake" "$T/fakebin/llvm-config"
+  check "voice: off builds without it even with the tools" "$(vf)" ""
+  echo '{ "voice": true }' > "$T/v/.loft/settings.json"
+  check "voice: on with the tools builds with it" "$(vf)" "--features whisper"
+  check "voice: the tools are reported" "$(vf tools | tr '\n' ' ')" "cmake=1 libclang=1 "
+  rm "$T/fakebin/cmake"
+  case "$(vf)" in *"needs CMake and LLVM"*) echo "ok   voice: on without the tools says so" ;; *) echo "FAIL voice: on without the tools: $(vf)"; fails=1 ;; esac
+fi
 exit $fails

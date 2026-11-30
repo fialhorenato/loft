@@ -570,6 +570,8 @@ export type Settings = {
   idle_timeout_hours: number;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
   handoff_auto_approve?: "none" | "low" | "medium" | "high";
+  /** Windows and Linux: build with voice (CMake and LLVM needed). Off until the user turns it on. */
+  voice: boolean;
 };
 
 /** The backups folder, its newest backup and the last attempt's error (a good backup clears it). */

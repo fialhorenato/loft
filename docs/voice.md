@@ -42,14 +42,18 @@ Voice is the `whisper` Cargo feature, because `whisper-rs` compiles whisper.cpp,
 - libclang for the bindings (`libclang-dev` on Debian and Ubuntu, `clang-devel` on Fedora, LLVM on Windows, with
   `LIBCLANG_PATH` set).
 
-`scripts/voice-feature.sh` checks for them and prints `--features whisper` or nothing. `setup.sh`, `dev.sh` and the
-updater use it, so Loft always builds: where the tools are missing it builds without voice and says "Voice is off: it
-needs CMake and LLVM. Run ./setup.sh to add them." A later build with the tools turns voice on, with no other change. By
-hand: `cargo build --release --features whisper`. A Mac never builds it (the feature adds nothing there).
+Voice is the user's choice, the `voice` setting (off until `setup.sh` asks "Install voice?" and they say yes, or Settings →
+Voice on this machine turns it on). `scripts/voice-feature.sh` reads it and checks for the tools: it prints
+`--features whisper` only when the setting is on and the tools are there, so Loft always builds (a missing tool only
+leaves voice off, with a line saying so). `setup.sh`, `dev.sh` and the updater use it. `setup.sh` installs CMake and LLVM
+on a yes (winget on Windows, the distro's packages on Linux). Loft itself never runs sudo: `PUT /api/voice/engine { on }`
+needs the tools already there (`GET /api/voice/engine` says which are, and the command that installs them), saves the
+setting and rebuilds and restarts Loft through the update path; `{ on: false }` rebuilds without voice. By hand:
+`cargo build --release --features whisper`. A Mac never builds it.
 
 Without the feature, `GET /api/voice/status` has `whisper: { state: "unavailable", reason, model, models }`, the
-download, choose, cancel and remove endpoints answer 503 with the reason, and Talk's transcribe does too. Set up voice and
-Settings show the reason instead of a download. CI tests both ways on Linux.
+download, choose, cancel and remove endpoints answer 503 with the reason, and Talk's transcribe does too. CI tests both
+ways on Linux.
 
 A debug build compiles whisper.cpp optimized (`Cargo.toml`): unoptimized it is far slower than real time.
 

@@ -77,5 +77,5 @@ export function failedTitle(reason: string | undefined): string {
 
 /** Why this build has no voice: the server's reason as a sentence ("This build has no voice engine. … run ./setup.sh …."). */
 export function unavailableText(reason: string | undefined): string {
-  return sentence(reason) || "This build has no voice engine.";
+  return sentence(reason) || "Voice isn't installed in this build.";
 }

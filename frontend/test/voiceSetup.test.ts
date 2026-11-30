@@ -82,7 +82,7 @@ test("a model that won't load is not called a download", () => {
 });
 
 test("a build without the voice engine says why, as a sentence", () => {
-  assert.equal(unavailableText("this build has no voice engine. Run ./setup.sh to add CMake and LLVM"), "This build has no voice engine. Run ./setup.sh to add CMake and LLVM.");
-  assert.equal(unavailableText(undefined), "This build has no voice engine.");
+  assert.equal(unavailableText("voice isn't installed in this build. Run ./setup.sh"), "Voice isn't installed in this build. Run ./setup.sh.");
+  assert.equal(unavailableText(undefined), "Voice isn't installed in this build.");
   assert.equal(needsSetup({ whisper: { state: "unavailable", model: "small", models: [] } } as unknown as VoiceStatus), true);
 });
