@@ -48,7 +48,7 @@ function TicketCard({ t, dense, agentById, open }: { t: BoardTicket; dense: bool
         <div className="mt-1 flex flex-wrap items-center gap-1">
           <span className={cx("min-w-0 font-mono text-[10px] [overflow-wrap:anywhere]", TONE_TEXT[l.tone])} title={t.waiting ?? undefined}>{l.text}</span>
           <Verdicts v={t.verdicts} />
-          {a && <span className="ml-auto inline-flex items-center gap-1 text-[10.5px] text-fg-2"><Sticker avatar={a.avatar} lead={a.role === "lead"} size={14} />{a.name}</span>}
+          {a && <span className="ml-auto inline-flex items-center gap-1 text-[10.5px] text-fg-2"><Sticker avatar={a.avatar} lead={a.role === "lead"} shared={!!a.shared_by} size={14} />{a.name}</span>}
         </div>
       )}
     </>
@@ -75,7 +75,7 @@ function IssueCard({ t, dense, agentById, open }: { t: Task; dense: boolean; age
         {(t.owner || (!dense && a)) && (
           <span className="ml-auto inline-flex min-w-0 items-center gap-2 text-[10.5px] text-fg-2">
             {t.owner && <GithubUser login={t.owner} bare />}
-            {!dense && a && <span className="inline-flex items-center gap-1"><Sticker avatar={a.avatar} lead={a.role === "lead"} size={14} />{a.name}</span>}
+            {!dense && a && <span className="inline-flex items-center gap-1"><Sticker avatar={a.avatar} lead={a.role === "lead"} shared={!!a.shared_by} size={14} />{a.name}</span>}
           </span>
         )}
       </div>

@@ -527,7 +527,7 @@ pub fn decide(state: &AppState, id: &str, decision: &str, rule: Option<String>, 
 /// The agent's current memories as they go in the system prompt. Runs use the copy frozen when the
 /// Session started (`Agent::memory_index`), so this is only built again for a new Session.
 fn memory_block(state: &AppState, agent_id: &str) -> String {
-    memory_index(&state.db.list_memories(agent_id).unwrap_or_default())
+    memory_index(&crate::org::memories(state, agent_id).list_memories(agent_id).unwrap_or_default())
 }
 
 /// About 3,000 tokens of titles, at roughly 4 characters a token.
@@ -598,7 +598,7 @@ pub fn system_prompt(state: &AppState, a: &Agent) -> String {
             s
         }
     };
-    format!(
+    let base = format!(
         r#"# Identity
 You are **{name}** ({role}), an autonomous agent living inside Loft — the user's local developer command center. You talk with the user through the Loft chat UI, which shows your replies, reasoning, and every tool call.
 
@@ -684,7 +684,8 @@ Be concise in chat. Lead with the answer or the result. When you finish a task, 
             ),
             None => "You have none yet: call `mcp__loft__simulator_device` the first time you need one. It creates your device and gives you its UDID.".into(),
         },
-    )
+    );
+    base + &crate::org::prompt_block(a)
 }
 
 /// The Workspace lines naming its group and projects, main first; none when it has neither.
@@ -964,6 +965,16 @@ pub fn message_on_ticket(state: &AppState, from: &Agent, to: &Agent, text: &str,
         emit_run(state, &to.id);
     }
     queued
+}
+
+/// A message from a colleague's copy of a shared agent (a hand-off, or its answer; org.rs): it shows in the chat
+/// as from them, and wakes the agent with `prompt`.
+pub fn message_from_member(state: &AppState, to: &Agent, text: &str, meta: Value, prompt: String) {
+    let msg = add_msg(state, &to.id, None, "user", "text", text, meta).map(|m| m.id);
+    start_with(state, &to.id, Some(prompt), "agent", false, false, None, msg, false);
+    if msg.is_some_and(|id| state.rt.lock().unwrap().queued_messages.get(&to.id).is_some_and(|q| q.iter().any(|(i, _)| *i == id))) {
+        emit_run(state, &to.id);
+    }
 }
 
 /// Deliver an FYI from one agent to another: it shows in the recipient's chat at once, marked as FYI,
@@ -1447,6 +1458,8 @@ fn tool_summary(name: &str, input: &Value) -> String {
             "list_agents" => "Looking up the other agents".into(),
             "read_agent_chat" => format!("Reading {}'s chat", s("agent")),
             "message_agent" => format!("Messaging {}", s("agent")),
+            "hand_off" => format!("Handing off to {}", s("member")),
+            "hand_off_reply" => "Answering a hand-off".to_string(),
             "list_projects" => "Looking through the projects".into(),
             "list_agent_templates" => "Reading the agent templates".into(),
             "create_agent" => format!("Creating {}", if s("name").is_empty() { s("template") } else { s("name") }),
@@ -1571,10 +1584,13 @@ fn build_command(state: &AppState, a: &Agent, resume: bool) -> Result<Command> {
             servers.insert(k.clone(), v.clone());
         }
     }
-    servers.insert(
-        "loft".into(),
-        json!({ "type": "http", "url": format!("http://127.0.0.1:{}/mcp/{}", state.cfg.port, a.id) }),
-    );
+    let mut loft = json!({ "type": "http", "url": format!("http://127.0.0.1:{}/mcp/{}", state.cfg.port, a.id) });
+    // In an org, this Loft answers only requests that carry its instance token (org.rs).
+    if let Some(t) = crate::org::instance_token() {
+        loft["headers"] = json!({ crate::org::INSTANCE_HEADER: t });
+    }
+    servers.insert("loft".into(), loft);
+    crate::org::link_files(state, a);
     let mcp_config = json!({ "mcpServers": servers }).to_string();
 
     // `Kill(<path>)` rules are Loft's own (see processes.rs), not claude tools.

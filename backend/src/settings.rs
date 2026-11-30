@@ -42,6 +42,9 @@ pub struct Settings {
     pub backup_dir: String,
     /// Hours with no run after which an agent counts as idle: Loft then shuts its Simulator device down.
     pub idle_timeout_hours: u32,
+    /// Hosted, in an org: the highest risk of a colleague's hand-off that runs without asking ("none", "low",
+    /// "medium" or "high"; org.rs). Riskier ones wait in Needs you.
+    pub handoff_auto_approve: String,
 }
 
 impl Settings {
@@ -92,6 +95,7 @@ impl Default for Settings {
             push: Push::default(),
             backup_dir: String::new(),
             idle_timeout_hours: 4,
+            handoff_auto_approve: "low".into(),
         }
     }
 }

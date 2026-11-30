@@ -74,7 +74,7 @@ export function PlanCard({ taskId, agents }: { taskId: string; agents: Agent[] }
                     <GitPullRequest className="size-3" />#{pr.number}
                   </a>
                 ))}
-                {a && <Sticker avatar={a.avatar} lead={a.role === "lead"} size={20} />}
+                {a && <Sticker avatar={a.avatar} lead={a.role === "lead"} shared={!!a.shared_by} size={20} />}
               </Link>
             </li>
           );

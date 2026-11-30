@@ -19,6 +19,7 @@ mod ports;
 mod guard;
 mod herdr;
 mod hosted;
+mod org;
 mod kill_guard;
 mod chat_commands;
 mod login;
@@ -83,6 +84,10 @@ fn api_routes() -> Router<AppState> {
     Router::new()
         .route("/info", get(api::info))
         .route("/hosted/idle", get(hosted::idle))
+        .route("/hosted/org", get(org::info))
+        .route("/hosted/handoff", post(org::receive))
+        .route("/hosted/handoffs/{id}", post(org::decide))
+        .route("/agents/{id}/share", post(org::set_shared))
         .route("/update", get(api::update_status))
         .route("/usage", get(api::usage))
         .route("/claude/login", get(login::get))
@@ -201,6 +206,8 @@ fn app(state: &AppState, dist: &std::path::Path) -> Router {
         // visits read and drive the API from their browser.
         .fallback_service(ServeDir::new(dist).fallback(ServeFile::new(dist.join("index.html"))))
         .layer(compression())
+        // Hosted, one Loft per member: only loft-gate and the member's own processes get in (org.rs).
+        .layer(axum::middleware::from_fn(org::require_instance))
         .with_state(state.clone())
 }
 
@@ -300,6 +307,7 @@ async fn serve() -> anyhow::Result<()> {
         tokio::spawn(simulator::tidier(state.clone()));
     }
     tokio::spawn(processes::idle_stopper(state.clone()));
+    tokio::spawn(org::syncer(state.clone()));
 
     // Serve the built frontend when present (production mode).
     let app = app(&state, &root.join("frontend").join("dist"));
