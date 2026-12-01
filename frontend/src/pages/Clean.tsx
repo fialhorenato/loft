@@ -30,7 +30,9 @@ export default function CleanPage() {
       const [{ items }, l, sizes] = await Promise.all([api.cleanPreview(), api.leftRunning(), api.workspaces()]);
       setLeft(l);
       setS(sizes);
-      setTable({ items, ticked: initialTicks(items) });
+      // The API locks a clone until it is checked, for clients that don't check; this page does, row by row.
+      const open = items.map((i) => (i.to_check ? { ...i, blocked: "" } : i));
+      setTable({ items: open, ticked: initialTicks(open) });
     } catch (e) {
       setErr(errorText(e));
     } finally {

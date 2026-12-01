@@ -150,6 +150,9 @@ pub struct Item {
     pub blocked: String,
     /// It opens up to its own folders (`GET /api/workspaces/clean/folders`).
     pub opens: bool,
+    /// Locked until the client asks `POST /api/workspaces/clean/check` and it says safe. A client that doesn't
+    /// leaves it locked.
+    pub to_check: bool,
     /// A `scratch/` entry with git repos in it: locked until the git check clears it.
     #[serde(skip)]
     scratch_git: bool,
@@ -551,9 +554,9 @@ pub fn listing(storage: &Path, only: Option<&str>, projects: &dyn Fn(&str) -> Ve
                 if working {
                     (i.blocked, i.ticked) = ("Working".into(), false);
                 }
-                // A clone or worktree is ticked only once its git check finds it safe.
-                if matches!(i.kind, "clone" | "worktree") {
-                    i.ticked = false;
+                // A clone or worktree stays locked until its git check finds it safe.
+                if matches!(i.kind, "clone" | "worktree") && i.blocked.is_empty() {
+                    (i.blocked, i.ticked, i.to_check) = ("Checking git…".into(), false, true);
                 }
                 i
             })
@@ -845,6 +848,7 @@ fn item(agent: &str, rel: String, path: PathBuf) -> Item {
         ticked: !link,
         blocked: if link { "symlink".into() } else { String::new() },
         opens: false,
+        to_check: false,
         scratch_git: false,
     }
 }
@@ -1840,7 +1844,7 @@ mod tests {
         let kinds: Vec<_> = ["loft", "loft-old", "wt", "notes", "dev.log"].iter().map(|n| by(n).kind).collect();
         assert_eq!(kinds, ["clone", "clone", "worktree", "folder", "file"]);
         let main = by("loft");
-        assert_eq!((main.label.as_str(), main.ticked, main.opens, main.blocked.as_str()), ("main clone of loft", false, true, ""));
+        assert_eq!((main.label.as_str(), main.ticked, main.opens, main.blocked.as_str()), ("main clone of loft", false, true, "Checking git…"));
         assert!(main.warning.is_empty() && main.note.is_empty());
         assert_eq!((by("notes").label.as_str(), by("notes").ticked), ("reports and notes", false));
         assert_eq!((by("uploads").label.as_str(), by("uploads").ticked), ("chat attachments", false));
@@ -1850,8 +1854,8 @@ mod tests {
         }
         // `scratch/` is listed by its entries.
         assert_eq!(by("scratch/out.json").label, "debug output");
-        assert_eq!((by("loft-old").ticked, by("loft-old").blocked.as_str()), (false, ""));
-        assert_eq!((by("wt").ticked, by("wt").blocked.as_str()), (false, ""));
+        assert_eq!((by("loft-old").ticked, by("loft-old").blocked.as_str()), (false, "Checking git…"));
+        assert_eq!((by("wt").ticked, by("wt").blocked.as_str()), (false, "Checking git…"));
         // The check the client asks for next finds what the listing doesn't.
         assert_eq!(checked(&st, &a.id, "loft-old").await.lines, ["Uncommitted changes (6 files)"]);
         assert_eq!(checked(&st, &a.id, "wt").await.lines, ["Can't check: not a git repo"]);
@@ -2934,7 +2938,7 @@ mod tests {
         assert_eq!(kind("a", "node_modules"), Some("build"));
         assert_eq!(kind("a", "notes.md"), Some("file"));
         assert!(items.iter().filter(|i| i.agent == "b").all(|i| i.blocked == "Working"), "a Working agent's rows are locked");
-        assert!(items.iter().filter(|i| i.agent == "a").all(|i| i.blocked.is_empty() || i.blocked == "symlink"));
+        assert!(items.iter().filter(|i| i.agent == "a").all(|i| i.blocked.is_empty() || i.blocked == "symlink" || i.blocked == "Checking git…"));
     }
 
     #[cfg(unix)]
@@ -3043,7 +3047,7 @@ mod tests {
         let by = |n: &str| items.iter().find(|i| i.rel == n).unwrap_or_else(|| panic!("no {n}")).clone();
         assert_eq!(checked(&st, &a.id, "loft").await.lines, ["Has worktrees: delete them first"]);
         assert_eq!(checked(&st, &a.id, "wt").await.lines, ["1 commit not pushed (detached HEAD)"]);
-        assert!(by("loft").blocked.is_empty() && by("wt").blocked.is_empty(), "the listing runs no git on them");
+        assert!(by("loft").to_check && by("wt").to_check, "the listing runs no git on them: the client checks");
         let l = clean_paths(&st, Some(&a.id), vec![ws.join("loft")]).await;
         assert_eq!(l.removed, 0);
         assert!(ws.join("loft/.git").exists());
@@ -3075,7 +3079,11 @@ mod tests {
         let by = |n: &str| items.iter().find(|i| i.name == n).unwrap();
         let main = by("loft");
         assert_eq!((main.label.as_str(), main.opens), ("main clone of loft", true), "{main:?}");
-        assert!(items.iter().all(|i| i.blocked.is_empty() && i.note.is_empty() && i.name != ".git"), "no git ran: {items:?}");
+        assert!(items.iter().all(|i| i.note.is_empty() && i.name != ".git"), "no git ran: {items:?}");
+        // Before its check a clone or worktree is locked, never ticked, for any client; the check unlocks it.
+        let clones: Vec<_> = items.iter().filter(|i| matches!(i.kind, "clone" | "worktree")).collect();
+        assert_eq!(clones.len(), 6);
+        assert!(clones.iter().all(|i| i.blocked == "Checking git…" && !i.ticked && i.to_check), "{clones:?}");
         let c = checked(&st, &a.id, "loft").await;
         assert_eq!((c.state, c.lines.join(" · ")), ("safe", "Clean, all pushed: safe to delete · the agent clones it again on its next ticket".into()));
         assert_eq!(checked(&st, &a.id, "dirty").await.lines, ["Uncommitted changes (1 file)"]);
@@ -3107,7 +3115,7 @@ mod tests {
         let loft = pushed_clone(&ws, &origin, "loft");
         let items = preview_of(&st, Some(&a.id)).await;
         let main = items.iter().find(|i| i.name == "loft").unwrap();
-        assert!(main.blocked.is_empty());
+        assert!(main.to_check);
         commit_in(&loft, "new.txt");
         let l = clean_paths(&st, Some(&a.id), vec![main.path.clone()]).await;
         assert_eq!((l.removed, l.skipped.len()), (0, 1), "{l:?}");
