@@ -104,19 +104,20 @@ export function cleanLineText(l: CleanLog["lines"][number]): string {
 /** Clean's table: what the Status column says about an item ("Working", "Kept: main clone of loft", "Deletable"),
  * and whether it is locked (can't be ticked). */
 export function cleanStatus(i: CleanItem, depth: number): { text: string; locked: boolean } {
+  if (i.blocked && i.doubt) return { text: `❔ ${i.blocked}`, locked: true };
   if (i.blocked) return { text: i.blocked === "Working" ? "Working" : `Locked: ${i.blocked}`, locked: true };
   if (!canTick(i, depth)) return { text: `Kept: ${i.label}`, locked: true };
   return { text: "Deletable", locked: false };
 }
 
 /** Clean's Status once git is known: a clone or worktree is "Deletable · checked" only after a clean Check; it says
- * "Checking git…" while the check runs, what the check found when it isn't safe, and "Check git first" before any. Locked items and plain folders keep `cleanStatus`. */
+ * "Checking git…" while the check runs, what the check found when it isn't safe (after ❔ when it can't tell), and "Check git first" before any. Locked items and plain folders keep `cleanStatus`. */
 export function cleanState(i: CleanItem, depth: number, check?: GitCheck | null): { text: string; locked: boolean } {
   const s = cleanStatus(i, depth);
   if (s.locked || !canCheck(i, depth)) return s;
   if (check === null) return { text: "Checking git…", locked: false };
   if (!check) return { text: "Check git first", locked: false };
-  return { text: check.state === "safe" ? "Deletable · checked" : check.lines.join(" · "), locked: false };
+  return { text: check.state === "safe" ? "Deletable · checked" : `${check.state === "unknown" ? "❔ " : ""}${check.lines.join(" · ")}`, locked: false };
 }
 
 /** A clone a Check found safe is deletable, even a main clone: its "main clone of X" label, which keeps it from being
@@ -147,6 +148,14 @@ export function selectable(items: CleanItem[], checks: Map<string, GitCheck | nu
  * isn't, whatever the API says, until a Check git finds it safe. */
 export function initialTicks(items: CleanItem[]): Set<string> {
   return new Set(items.filter((i) => i.ticked && !cleanStatus(i, 0).locked && !canCheck(i, 0)).map((i) => i.path));
+}
+
+/** Clean's Delete anyway: the ignored files that alone keep a clone or worktree (per its row's Check when that ran,
+ * else the listing's), which the confirmation lists; empty when anything else keeps it, or nothing does. */
+export function anywayFiles(i: CleanItem, depth: number, check?: GitCheck | null): string[] {
+  if (!canCheck(i, depth) || i.blocked === "Working" || check === null) return [];
+  if (check) return check.state === "safe" ? [] : (check.ignored ?? []);
+  return i.blocked ? i.ignored : [];
 }
 
 /** Whether a clone's checkbox can be used: only once its Check found it safe (not while it runs, not when unsafe). */

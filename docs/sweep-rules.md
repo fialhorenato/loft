@@ -9,9 +9,13 @@ output is one table, `RULES` in `backend/src/sweep.rs`. Nothing else in the swee
 rule("bin", DOTNET),            // folder, markers
 rule("Carthage/Build", &["Cartfile"]),
 rule("node_modules", &[]),
+rule("dist", &["package.json"]),
+rule("*.tsbuildinfo", &[]),
 ```
 
-- **folder**: a folder name, or a path from its parent, like `ios/build` or `Carthage/Build`.
+- **folder**: a folder name, or a path from its parent, like `ios/build` or `Carthage/Build`. It matches folders
+  only: a file called `dist` or `target` is somebody's file. A name with a `*` (`*.tsbuildinfo`) matches files
+  instead: TypeScript writes its incremental build state as one file beside each `tsconfig.json`.
 - **markers**: files that must sit in the folder's parent. The folder is build output only when at least one is
   there. A `*` matches any run of characters: `*.csproj` is any file ending in `.csproj`, `requirements*.txt`
   matches `requirements.txt` and `requirements-dev.txt`.
@@ -23,8 +27,14 @@ rule("node_modules", &[]),
 
 The sweep deletes. A bare `build/`, `dist/`, `bin/` or `out/` may be someone's real files (a script folder, a
 checked-in release), so such a name is build output only beside a file that proves a build tool owns it: `bin/`
-beside a `.csproj`, `build/` beside `build.gradle` or `pubspec.yaml`. Never delete real files: when in doubt, ask
-for a marker.
+beside a `.csproj`, `build/` beside `build.gradle` or `pubspec.yaml`, `dist/` beside `package.json` (what Vite,
+`tsc` and most JavaScript bundlers write). Never delete real files: when in doubt, ask for a marker.
+
+## Clean's Check uses the same table
+
+Clean's Check (`backend/src/git_check.rs`) keeps a clone that holds ignored files, except build output by this table
+(and `.DS_Store`): a `dist/` or `*.tsbuildinfo` it matches doesn't lock a clone. A clone kept only by other ignored
+files (`.env`, local media, a test instance's `.loft/`) offers Delete anyway, which lists them first.
 
 ## Never a folder git tracks
 

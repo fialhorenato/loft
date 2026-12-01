@@ -9,7 +9,7 @@
 //! so the user can remove just `backend/target`; `.git` on its own never goes. A working agent's items can't be
 //! removed, and each path is checked again just before it goes.
 //!
-//! The sweep deletes rebuildable build output (the table of `RULES`: Rust, Node, .NET, Gradle, Pods, Flutter,
+//! The sweep deletes rebuildable build output (the table of `RULES`: Rust, Node, TypeScript, .NET, Gradle, Pods, Flutter,
 //! Python and the like, each only beside its marker file) whose newest file is 3 days old, so idle workspaces don't fill the disk.
 //! An agent that works often never leaves its `.cargo-build/` that old, so there its `*/incremental` caches go
 //! once together they pass 2 GB, and once it passes 8 GB the `*/deps` files no build wrote for a day go, oldest
@@ -153,6 +153,11 @@ pub struct Item {
     /// Locked until the client asks `POST /api/workspaces/clean/check` and it says safe. A client that doesn't
     /// leaves it locked.
     pub to_check: bool,
+    /// Locked because the git check couldn't tell (state "unknown", like "Can't confirm 1 commit is pushed"), not
+    /// because it found work to lose.
+    pub doubt: bool,
+    /// A clone or worktree kept only by these ignored files that aren't build output: Clean offers Delete anyway.
+    pub ignored: Vec<String>,
     /// A `scratch/` entry with git repos in it: locked until the git check clears it.
     #[serde(skip)]
     scratch_git: bool,
@@ -343,7 +348,7 @@ async fn git_checked(state: &AppState, items: Vec<Item>, defer: bool) -> Vec<Ite
         } else if c.state == "safe" {
             (i.label, i.note) = (String::new(), c.lines.join(" · "));
         } else {
-            (i.blocked, i.note, i.ticked) = (c.lines.join(" · "), String::new(), false);
+            (i.blocked, i.note, i.ticked, i.ignored, i.doubt) = (c.lines.join(" · "), String::new(), false, c.ignored, c.state == "unknown");
         }
     }
     items
@@ -372,6 +377,15 @@ pub struct CleanBody {
     agent: Option<String>,
     /// The listed items the user ticked.
     paths: Vec<PathBuf>,
+    /// Clones the user chose to delete anyway, each with the ignored files the confirmation listed.
+    #[serde(default)]
+    anyway: Vec<Anyway>,
+}
+
+#[derive(Deserialize)]
+pub struct Anyway {
+    path: PathBuf,
+    ignored: Vec<String>,
 }
 
 /// `POST /api/workspaces/clean`: removes the items the user ticked in Clean (`agent`) or Clean all, each checked
@@ -413,7 +427,9 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
                     } else {
                         None
                     };
-                    if let Some(c) = c.filter(|c| c.state != "safe") {
+                    // Delete anyway: only ignored files keep it, every one of them in the list the user confirmed.
+                    let confirmed = |c: &crate::git_check::GitCheck| !c.ignored.is_empty() && b.anyway.iter().any(|a| a.path == path && c.ignored.iter().all(|f| a.ignored.contains(f)));
+                    if let Some(c) = c.filter(|c| c.state != "safe" && !confirmed(c)) {
                         log.skipped.push(skip(&id, &rel, &format!("kept: {}", c.lines.join(" · "))));
                         show(&st, &log);
                         continue;
@@ -838,7 +854,7 @@ fn item(agent: &str, rel: String, path: PathBuf) -> Item {
         Some(m) if m.is_dir() => match path.join(".git").symlink_metadata() {
             Ok(g) if g.is_dir() => "clone",
             Ok(_) => "worktree",
-            Err(_) if is_build(&path) => "build",
+            Err(_) if is_build(&path, true) => "build",
             Err(_) => "folder",
         },
         _ => "file",
@@ -861,6 +877,8 @@ fn item(agent: &str, rel: String, path: PathBuf) -> Item {
         blocked: if link { "symlink".into() } else { String::new() },
         opens: false,
         to_check: false,
+        doubt: false,
+        ignored: vec![],
         scratch_git: false,
     }
 }
@@ -1216,13 +1234,14 @@ fn find_clones(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         return;
     }
     for (_, path) in subdirs(dir) {
-        if !is_build(&path) {
+        if !is_build(&path, true) {
             find_clones(&path, depth - 1, out);
         }
     }
 }
 
-/// One kind of build output: a `folder` (a name, or a path like `ios/build`) and the `markers` that must sit
+/// One kind of build output: a `folder` (a name, or a path like `ios/build`; a name with a `*`, like `*.tsbuildinfo`,
+/// names files instead, never a folder) and the `markers` that must sit
 /// beside it, in the folder's parent (a `*` matches any run of characters: `*.csproj`, `requirements*.txt`). A folder is build output
 /// only when one marker is there, so a `build/` or `bin/` that is somebody's real files stays. No markers means
 /// the name never holds anything but rebuildable files.
@@ -1248,6 +1267,9 @@ const RULES: &[Rule] = &[
     // Node, Next.js, Nuxt, Expo
     rule("node_modules", &[]),
     rule(".next", &["package.json"]),
+    rule("dist", &["package.json"]),
+    // TypeScript's incremental build state, a file
+    rule("*.tsbuildinfo", &[]),
     rule(".nuxt", &["package.json"]),
     rule(".expo", &["app.json", "package.json"]),
     // .NET
@@ -1277,38 +1299,55 @@ const RULES: &[Rule] = &[
 ];
 
 impl Rule {
-    /// Whether `path` is the folder this rule names, with a marker beside it.
-    fn matches(&self, path: &Path) -> bool {
+    /// Whether `path` is the folder (`dir`) or the file this rule names, with a marker beside it. A plain name is
+    /// only ever a folder, so a file called `dist` or `target` is somebody's file.
+    fn matches(&self, path: &Path, dir: bool) -> bool {
+        if self.folder.contains('*') == dir {
+            return false;
+        }
         let Some(base) = path.ancestors().nth(self.folder.split('/').count()) else { return false };
-        path.ends_with(self.folder) && (self.markers.is_empty() || self.markers.iter().any(|m| has_marker(base, m)))
+        let named = if self.folder.contains('*') { path.file_name().is_some_and(|n| glob(self.folder, &n.to_string_lossy())) } else { path.ends_with(self.folder) };
+        named && (self.markers.is_empty() || self.markers.iter().any(|m| has_marker(base, m)))
+    }
+}
+
+/// Whether `name` matches `pattern`, whose one `*` matches any run of characters.
+fn glob(pattern: &str, name: &str) -> bool {
+    match pattern.split_once('*') {
+        Some((start, end)) => name.len() >= start.len() + end.len() && name.starts_with(start) && name.ends_with(end),
+        None => name == pattern,
     }
 }
 
 fn has_marker(dir: &Path, marker: &str) -> bool {
-    match marker.split_once('*') {
-        Some((start, end)) => std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
-            let n = e.file_name().to_string_lossy().to_string();
-            n.len() >= start.len() + end.len() && n.starts_with(start) && n.ends_with(end)
-        }),
-        None => dir.join(marker).exists(),
+    if marker.contains('*') {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| glob(marker, &e.file_name().to_string_lossy()))
+    } else {
+        dir.join(marker).exists()
     }
 }
 
-/// Whether `path` is build output.
-pub(crate) fn is_build(path: &Path) -> bool {
-    RULES.iter().any(|r| r.matches(path))
+/// Whether `path`, a folder (`dir`) or a file, is build output.
+pub(crate) fn is_build(path: &Path, dir: bool) -> bool {
+    RULES.iter().any(|r| r.matches(path, dir))
 }
 
-/// Collects the clone's build folders and the symlinked ones it leaves, stopping at nested clones.
+/// Collects the clone's build folders (and build files, like `*.tsbuildinfo`) and the symlinked ones it leaves,
+/// stopping at nested clones.
 fn walk(dir: &Path, builds: &mut Vec<PathBuf>, links: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         // Not followed: a symlink's own metadata.
         let Ok(meta) = e.metadata() else { continue };
         let path = e.path();
-        let build = is_build(&path);
+        // A symlink is judged as a folder: one named like a build folder is reported, never followed.
+        let build = is_build(&path, !meta.is_file());
         if meta.is_symlink() && build {
             links.push(path.clone());
+        }
+        if meta.is_file() && build {
+            builds.push(path);
+            continue;
         }
         if !meta.is_dir() || name == ".git" {
             continue;
@@ -1679,6 +1718,8 @@ mod tests {
         (".cargo-build", None),
         ("node_modules", None),
         (".next", Some("package.json")),
+        ("dist", Some("package.json")),
+        ("*.tsbuildinfo", None),
         (".nuxt", Some("package.json")),
         (".expo", Some("app.json")),
         (".expo", Some("package.json")),
@@ -1712,13 +1753,19 @@ mod tests {
         (".ruff_cache", None),
     ];
 
-    /// A clone holding `folder` (with a file in it) and, beside it, `marker`; whether a sweep removes the folder.
+    /// A clone holding `folder` (with a file in it; a file of that name for a `*` rule, in `web/`) and, beside it,
+    /// `marker`; whether a sweep removes the folder.
     fn swept(folder: &str, marker: Option<&str>) -> bool {
         let storage = temp();
         let clone = storage.join("agent/app");
         git(&clone, &["init", "-q"]);
         file(&clone.join("src/Program.cs"));
-        file(&clone.join(folder).join("out.bin"));
+        let folder = &folder.replace('*', "web/tsconfig");
+        if folder.contains("web/") {
+            file(&clone.join(folder));
+        } else {
+            file(&clone.join(folder).join("out.bin"));
+        }
         if let Some(m) = marker {
             let base = clone.join(folder).ancestors().nth(folder.split('/').count()).unwrap().to_path_buf();
             file(&base.join(m));
@@ -1763,6 +1810,43 @@ mod tests {
         git(&clone, &["add", "Podfile"]);
         let log = sweep(&storage, None, &|_| false, later(), IDLE);
         assert_eq!(log.removed_paths(), [clone.join("Pods")]);
+    }
+
+    #[test]
+    fn a_build_file_git_tracks_is_kept() {
+        let storage = temp();
+        let clone = storage.join("agent/app");
+        git(&clone, &["init", "-q"]);
+        file(&clone.join("web/tsconfig.tsbuildinfo"));
+        file(&clone.join("web/old.tsbuildinfo"));
+        git(&clone, &["add", "web/tsconfig.tsbuildinfo"]);
+        let log = sweep(&storage, None, &|_| false, later(), IDLE);
+        assert!(clone.join("web/tsconfig.tsbuildinfo").exists());
+        assert!(log.skipped.contains(&skip("agent", "app/web/tsconfig.tsbuildinfo", "tracked by git")), "{:?}", log.skipped);
+        assert_eq!(log.removed_paths(), [clone.join("web/old.tsbuildinfo")]);
+    }
+
+    #[test]
+    fn a_file_named_like_a_folder_rule_is_kept() {
+        for (folder, marker) in CASES.iter().filter(|(f, _)| !f.contains('*')) {
+            let storage = temp();
+            let clone = storage.join("agent/app");
+            git(&clone, &["init", "-q"]);
+            file(&clone.join(folder));
+            if let Some(m) = marker {
+                file(&clone.join(folder).ancestors().nth(folder.split('/').count()).unwrap().join(m));
+            }
+            let log = sweep(&storage, None, &|_| false, later(), IDLE);
+            assert!(clone.join(folder).is_file(), "a file named {folder} beside {marker:?} should stay");
+            assert!(log.removed_paths().is_empty(), "{folder}: {:?}", log.removed_paths());
+        }
+        // And a folder named like a file rule is somebody's folder.
+        let storage = temp();
+        let clone = storage.join("agent/app");
+        git(&clone, &["init", "-q"]);
+        file(&clone.join("web/old.tsbuildinfo/notes.txt"));
+        sweep(&storage, None, &|_| false, later(), IDLE);
+        assert!(clone.join("web/old.tsbuildinfo/notes.txt").exists());
     }
 
     #[test]
@@ -1820,7 +1904,11 @@ mod tests {
     }
 
     async fn clean_paths(st: &AppState, agent: Option<&str>, paths: Vec<PathBuf>) -> Log {
-        let axum::Json(l) = clean(axum::extract::State(st.clone()), axum::Json(CleanBody { agent: agent.map(Into::into), paths })).await;
+        clean_anyway(st, agent, paths, vec![]).await
+    }
+
+    async fn clean_anyway(st: &AppState, agent: Option<&str>, paths: Vec<PathBuf>, anyway: Vec<Anyway>) -> Log {
+        let axum::Json(l) = clean(axum::extract::State(st.clone()), axum::Json(CleanBody { agent: agent.map(Into::into), paths, anyway })).await;
         l
     }
 
@@ -3094,6 +3182,7 @@ mod tests {
         assert_eq!(by("stash").blocked, "Stashed changes");
         assert_eq!(by("detached").blocked, "1 commit not pushed (detached HEAD)");
         assert!(by("refused").blocked.starts_with("Can't check: "), "{:?}", by("refused").blocked);
+        assert!(by("refused").doubt && !by("ahead").doubt, "a check that can't tell is a doubt");
         assert!(items.iter().all(|i| i.name != ".git"));
     }
 
@@ -3110,6 +3199,37 @@ mod tests {
         assert!(ahead.join("b.txt").exists());
         let reasons: Vec<_> = l.skipped.iter().map(|s| (s.rel.as_str(), s.reason.as_str())).collect();
         assert_eq!(reasons, [("ahead", "kept: 1 commit not pushed (main)"), ("loft/.git", "no longer there")]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clone_kept_only_by_ignored_files_goes_anyway_once_confirmed() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        pushed_clone(&ws, &origin, "safe");
+        let env = pushed_clone(&ws, &origin, "env");
+        fs::write(env.join(".git/info/exclude"), ".env\nmedia/\n").unwrap();
+        file(&env.join(".env"));
+        file(&env.join("media/a.mov"));
+        let ahead = pushed_clone(&ws, &origin, "ahead");
+        fs::write(ahead.join(".git/info/exclude"), ".env\n").unwrap();
+        file(&ahead.join(".env"));
+        commit_in(&ahead, "b.txt");
+        let items = preview_of(&st, Some(&a.id)).await;
+        let by = |n: &str| items.iter().find(|i| i.name == n).unwrap().clone();
+        assert!(by("safe").blocked.is_empty() && by("safe").ignored.is_empty() && !by("safe").doubt);
+        assert!(!by("env").doubt && !by("ahead").doubt);
+        assert_eq!(by("env").ignored, [".env", "media/"]);
+        assert_eq!(by("env").blocked, "Ignored files that aren't build output (.env, media/)");
+        assert!(by("ahead").ignored.is_empty(), "a commit not pushed too");
+        // Without the confirmation, or with a list that misses a file, it stays.
+        let l = clean_anyway(&st, Some(&a.id), vec![env.clone()], vec![Anyway { path: env.clone(), ignored: vec![".env".into()] }]).await;
+        assert_eq!(l.removed, 0, "{l:?}");
+        assert_eq!(l.skipped[0].reason, "kept: Ignored files that aren't build output (.env, media/)");
+        let all = || vec![".env".to_string(), "media/".into()];
+        let l = clean_anyway(&st, Some(&a.id), vec![env.clone(), ahead.clone()], vec![Anyway { path: env.clone(), ignored: all() }, Anyway { path: ahead.clone(), ignored: vec![".env".into()] }]).await;
+        assert_eq!(l.removed, 1, "{l:?}");
+        assert!(!env.exists());
+        assert!(ahead.join("b.txt").exists(), "Delete anyway never covers commits not pushed");
     }
 
     #[tokio::test(flavor = "multi_thread")]

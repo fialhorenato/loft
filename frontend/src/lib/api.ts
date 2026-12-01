@@ -620,10 +620,17 @@ export type CleanItem = {
   opens: boolean;
   /** Sent with `defer=1`: locked ("Checking git…") until `cleanCheck` says safe; the table asks for it. */
   to_check?: boolean;
+  /** Locked because the git check couldn't tell ("Can't confirm…", "Can't check…"), not for work it found. */
+  doubt: boolean;
+  /** A clone or worktree kept only by these ignored files that aren't build output: it offers Delete anyway. */
+  ignored: string[];
 };
 /** Clean's Check of a clone or worktree: "safe" (clean and pushed), "unsafe" (unpushed commits or uncommitted
- * changes) or "unknown" (Loft wouldn't run git there), and what to say. */
-export type GitCheck = { state: "safe" | "unsafe" | "unknown"; lines: string[] };
+ * changes) or "unknown" (Loft wouldn't run git there, or commits it can't confirm are pushed), and what to say.
+ * `ignored`: the ignored files that alone keep it, for Delete anyway. */
+export type GitCheck = { state: "safe" | "unsafe" | "unknown"; lines: string[]; ignored?: string[] };
+/** A clone to delete anyway, with the ignored files its confirmation listed. */
+export type CleanAnyway = { path: string; ignored: string[] };
 /** A clean's log, live while `running`: each removal (or its error), what was skipped, and the totals. */
 export type CleanLog = {
   at: string | null;
@@ -886,7 +893,7 @@ export const api = {
   /** Runs Clean's read-only git check in one of the agent's clones or worktrees; only on the user's click. */
   cleanCheck: (agent: string, rel: string) => req<GitCheck>("POST", "/workspaces/clean/check", { agent, rel }),
   /** Removes the previewed folders the user kept ticked. */
-  clean: (agent: string | undefined, paths: string[]) => req<CleanLog>("POST", "/workspaces/clean", { agent, paths }),
+  clean: (agent: string | undefined, paths: string[], anyway: CleanAnyway[] = []) => req<CleanLog>("POST", "/workspaces/clean", { agent, paths, anyway }),
   /** The running or last clean's log, the daily sweep's included. */
   cleanLog: () => req<CleanLog>("GET", "/workspaces/log"),
   /** What each idle agent left running, by agent id. */
