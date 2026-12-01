@@ -63,7 +63,7 @@ fn unknown(why: &str) -> GitCheck {
 }
 
 /// How many `POST /api/workspaces/clean/check` run at once, whoever asks: the rest wait their turn.
-const CHECKS_AT_ONCE: usize = 4;
+pub const CHECKS_AT_ONCE: usize = 4;
 static CHECK_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(CHECKS_AT_ONCE);
 
 /// `POST /api/workspaces/clean/check`: checks one clone or worktree. Never ticks anything.
