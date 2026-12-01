@@ -30,7 +30,9 @@ export default function CleanPage() {
       const [{ items }, l, sizes] = await Promise.all([api.cleanPreview(), api.leftRunning(), api.workspaces()]);
       setLeft(l);
       setS(sizes);
-      setTable({ items, ticked: initialTicks(items) });
+      // The API locks a clone until it is checked, for clients that don't check; this page does, row by row.
+      const open = items.map((i) => (i.to_check ? { ...i, blocked: "" } : i));
+      setTable({ items: open, ticked: initialTicks(open) });
     } catch (e) {
       setErr(errorText(e));
     } finally {
@@ -107,7 +109,7 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
   // Folders listed inside opened items, by path; null while loading.
   const [inside, setInside] = useState<Map<string, CleanItem[] | null>>(new Map());
   const [err, setErr] = useState<string | null>(null);
-  // Check results by path; null while checking. Git runs only when the user clicks, and nothing gets ticked.
+  // Check results by path; null while checking. Git runs after the table is shown, and a clone is ticked only once it is found safe.
   const [checks, setChecks] = useState<Map<string, GitCheck | null>>(new Map());
   const [sort, setSort] = useState<CleanSort>({ by: "size", desc: true });
   const [filter, setFilter] = useState<CleanFilter>({ agent: "", type: "", deletable: false });
@@ -145,6 +147,14 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
     // A clean check ticks the row; any other result unticks it.
     onTick([i.path], ticksAfter(c));
   };
+  // The table comes first, without any git: each clone then shows "Checking git…" until its result arrives.
+  useEffect(() => {
+    let live = true;
+    const todo = items.filter((i) => canCheck(i, 0) && !cleanState(i, 0).locked);
+    setChecks(new Map(todo.map((i) => [i.path, null])));
+    inBatches(todo, 4, async (i) => { if (live) await check(i); });
+    return () => { live = false; };
+  }, [items]);
   const checkAll = async () => {
     const todo = shown.filter((i) => canCheck(i, 0) && !cleanState(i, 0).locked && checks.get(i.path)?.state !== "safe");
     setBatch({ done: 0, total: todo.length });
