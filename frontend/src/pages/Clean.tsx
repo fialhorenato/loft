@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import { ArrowDown, ArrowUp, ChevronRight, Loader2, TriangleAlert } from "lucide-react";
 import { api, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type WorkspaceSizes } from "../lib/api";
 import { fmtDuration } from "../lib/time";
-import { canCheck, cleanState, cleanType, cx, filterClean, fmtBytes, chosenRows, gitCheckText, inBatches, initialTicks, reasonLines, selectable, sortClean, ticksAfter, type CleanFilter, type CleanSort } from "../lib/format";
+import { afterCheck, statusTone, unticksAfter, canCheck, cleanState, unlockToCheck, cleanType, cx, filterClean, fmtBytes, chosenRows, gitCheckText, inBatches, initialTicks, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/format";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { errorText, useAction } from "../lib/useAction";
@@ -30,7 +30,8 @@ export default function CleanPage() {
       const [{ items }, l, sizes] = await Promise.all([api.cleanPreview(), api.leftRunning(), api.workspaces()]);
       setLeft(l);
       setS(sizes);
-      setTable({ items, ticked: initialTicks(items) });
+      const open = unlockToCheck(items);
+      setTable({ items: open, ticked: initialTicks(open) });
     } catch (e) {
       setErr(errorText(e));
     } finally {
@@ -107,7 +108,7 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
   // Folders listed inside opened items, by path; null while loading.
   const [inside, setInside] = useState<Map<string, CleanItem[] | null>>(new Map());
   const [err, setErr] = useState<string | null>(null);
-  // Check results by path; null while checking. Git runs only when the user clicks, and nothing gets ticked.
+  // Check results by path; null while checking. Git runs after the table is shown, and a clone is ticked only once it is found safe.
   const [checks, setChecks] = useState<Map<string, GitCheck | null>>(new Map());
   const [sort, setSort] = useState<CleanSort>({ by: "size", desc: true });
   const [filter, setFilter] = useState<CleanFilter>({ agent: "", type: "", deletable: false });
@@ -142,9 +143,17 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
       c = { state: "unknown", lines: [`Can't check: ${errorText(e)}`] };
     }
     setChecks((cur) => new Map(cur).set(i.path, c));
-    // A clean check ticks the row; any other result unticks it.
-    onTick([i.path], ticksAfter(c));
+    // A safe result leaves the tick as it is; any other unticks the row.
+    if (unticksAfter(c)) onTick([i.path], false);
   };
+  // The table comes first, without any git: each clone then shows "Checking git…" until its result arrives.
+  useEffect(() => {
+    let live = true;
+    const todo = items.filter((i) => canCheck(i, 0) && !cleanState(i, 0).locked);
+    setChecks(new Map(todo.map((i) => [i.path, null])));
+    inBatches(todo, 4, async (i) => { if (live) await check(i); });
+    return () => { live = false; };
+  }, [items]);
   const checkAll = async () => {
     const todo = shown.filter((i) => canCheck(i, 0) && !cleanState(i, 0).locked && checks.get(i.path)?.state !== "safe");
     setBatch({ done: 0, total: todo.length });
@@ -177,7 +186,7 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
           <td className="hidden px-2 py-1.5 text-fg-2 sm:table-cell">{depth === 0 ? name(i.agent) : ""}</td>
           <td className="px-2 py-1.5 max-sm:block">
             <div className="flex items-start gap-2" style={{ paddingLeft: depth * 18 }}>
-              <input type="checkbox" className="mt-1 shrink-0" aria-label={`Select ${name(i.agent)} ${i.rel}`} checked={on} disabled={status.locked || busy} onChange={(e) => toggle(i.path, e.target.checked)} />
+              <input type="checkbox" className="mt-1 shrink-0" aria-label={`Select ${name(i.agent)} ${i.rel}`} checked={on} disabled={status.locked || busy || !tickable(i, checked)} onChange={(e) => toggle(i.path, e.target.checked)} />
               <span className="min-w-0">
                 <span className="flex items-center gap-1">
                   {i.opens && (
@@ -188,12 +197,7 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
                   <span className="break-words font-mono text-fg">{i.name}</span>
                 </span>
                 {on && i.warning && !checked && <span className="block text-[11.5px] text-warn">{i.warning}</span>}
-                {checked === null && (
-                  <span className="flex items-center gap-1.5 text-[11.5px] text-fg-3">
-                    <Loader2 className="size-3 animate-spin" /> Checking git…
-                  </span>
-                )}
-                {checked && <span className={cx("block text-[11.5px]", checked.state === "safe" ? "text-good" : checked.state === "unsafe" ? "text-warn" : "text-fg-3")}>{gitCheckText(checked)}</span>}
+                {checked?.state === "safe" && <span className="block text-[11.5px] text-good">{gitCheckText(checked)}</span>}
                 {canCheck(i, depth) && checked !== null && (
                   <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => check(i)}>
                     {checked ? "Check again" : "Check git"}
@@ -207,7 +211,7 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
           <td className="hidden whitespace-nowrap px-2 py-1.5 text-fg-3 sm:table-cell">{cleanType(i)}</td>
           <td className="whitespace-nowrap px-2 py-1.5 text-right tabular-nums max-sm:block max-sm:pl-[2.25rem] max-sm:text-left">{fmtBytes(i.bytes)}</td>
           <td className="hidden whitespace-nowrap px-2 py-1.5 text-fg-3 sm:table-cell">{relTime(i.changed)}</td>
-          <td className={cx("px-2 py-1.5 max-sm:block max-sm:pl-[2.25rem]", status.locked ? "text-warn" : "text-good")}>
+          <td className={cx("px-2 py-1.5 max-sm:block max-sm:pl-[2.25rem]", { warn: "text-warn", neutral: "text-fg-3", good: "text-good" }[statusTone(i, status.locked, checked)])}>
             <Reason status={status} blocked={i.blocked} open={more.has(i.path)} onToggle={() => setMore((m) => { const n = new Set(m); if (!n.delete(i.path)) n.add(i.path); return n; })} />
             {!status.locked && i.label && <span className="block text-[11.5px] text-fg-3">{i.label}</span>}
           </td>
@@ -224,7 +228,9 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
   };
   // An idle agent's leftover processes sit in the table before its first row.
   const shownAgents = new Set<string>();
-  const shown = filterClean(items, filter);
+  // A main clone found safe is deletable, as the API leaves it without `defer`.
+  const rows = items.map((i) => afterCheck(i, checks.get(i.path)));
+  const shown = filterClean(rows, filter);
   const sorted = sortClean(shown, sort, name);
   const chosen = chosenRows(shown, inside, ticked);
   const total = chosen.reduce((n, i) => n + i.bytes, 0);

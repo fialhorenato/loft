@@ -448,7 +448,8 @@ public struct LiveLoftAPI: LoftAPI {
     public func backups() async throws -> BackupStatus { try await get("/backups") }
     public func workspaceSizes() async throws -> WorkspaceSizes { try await get("/workspaces") }
     public func cleanPreview(agentId: String?) async throws -> [CleanItem] {
-        let l: CleanListing = try await get("/workspaces/clean/preview", query: agentId.map { [URLQueryItem(name: "agent", value: $0)] } ?? [])
+        // `defer=1`: clones come back unchecked (`to_check`) and Clean checks each; an older Mac ignores it and checks them all.
+        let l: CleanListing = try await get("/workspaces/clean/preview", query: [URLQueryItem(name: "defer", value: "1")] + (agentId.map { [URLQueryItem(name: "agent", value: $0)] } ?? []))
         return l.items
     }
     public func cleanFolders(agentId: String, rel: String) async throws -> [CleanItem] {

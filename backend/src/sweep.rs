@@ -150,6 +150,9 @@ pub struct Item {
     pub blocked: String,
     /// It opens up to its own folders (`GET /api/workspaces/clean/folders`).
     pub opens: bool,
+    /// Locked until the client asks `POST /api/workspaces/clean/check` and it says safe. A client that doesn't
+    /// leaves it locked.
+    pub to_check: bool,
     /// A `scratch/` entry with git repos in it: locked until the git check clears it.
     #[serde(skip)]
     scratch_git: bool,
@@ -283,11 +286,14 @@ fn busy_check(state: &AppState) -> impl Fn(&str) -> bool + '_ {
 #[derive(Deserialize)]
 pub struct PreviewOpts {
     agent: Option<String>,
+    /// `defer=1`: the client checks each clone itself (`POST /clean/check`), so the listing doesn't wait for git.
+    defer: Option<String>,
 }
 
 /// `GET /api/workspaces/clean/preview[?agent=<id>]`: what Clean on that agent, or Clean all, lists.
 pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>, axum::extract::Query(q): axum::extract::Query<PreviewOpts>) -> axum::Json<Listing> {
     let st = state.clone();
+    let defer = q.defer.as_deref() == Some("1");
     let items = tokio::task::spawn_blocking(move || {
         let projects = projects(&st);
         let of = |id: &str| projects.get(id).cloned().unwrap_or_default();
@@ -295,22 +301,27 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
     })
     .await
     .unwrap_or_default();
-    axum::Json(Listing { items: ticketed(&state, git_checked(&state, items).await).await })
+    axum::Json(Listing { items: ticketed(&state, git_checked(&state, items, defer).await).await })
 }
 
-/// How many git checks run at once.
-const CHECKS_AT_ONCE: usize = 4;
-
 /// `items` with the git check run on each clone and worktree of an agent that isn't working, and on each `scratch/`
-/// entry that holds git repos: a safe one can be ticked, any other is locked with what the check found. This is the user's Check space click, so git runs.
-async fn git_checked(state: &AppState, items: Vec<Item>) -> Vec<Item> {
+/// entry that holds git repos: a safe one can be ticked, any other is locked with what the check found. With `defer`,
+/// a clone or worktree isn't checked here, as there may be dozens and a check takes seconds: it comes back locked
+/// ("Checking git…", `to_check`) for a client that asks `POST /api/workspaces/clean/check` for each and unlocks it
+/// when safe. Any other client leaves it locked.
+async fn git_checked(state: &AppState, items: Vec<Item>, defer: bool) -> Vec<Item> {
     let projects = projects(state);
     let storage = state.cfg.storage_dir.clone();
-    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE));
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(crate::git_check::CHECKS_AT_ONCE));
     let mut set = tokio::task::JoinSet::new();
-    for (n, i) in items.iter().enumerate() {
+    let mut items = items;
+    for (n, i) in items.iter_mut().enumerate() {
         let scratch = i.scratch_git.then(|| i.rel.strip_prefix("scratch/").unwrap_or_default().to_string());
         if scratch.is_none() && (!matches!(i.kind, "clone" | "worktree") || !i.blocked.is_empty()) {
+            continue;
+        }
+        if defer && scratch.is_none() {
+            (i.blocked, i.ticked, i.to_check) = ("Checking git…".into(), false, true);
             continue;
         }
         let (storage, agent, name, projects, gate) = (storage.clone(), i.agent.clone(), i.name.clone(), projects.get(&i.agent).cloned().unwrap_or_default(), gate.clone());
@@ -323,7 +334,6 @@ async fn git_checked(state: &AppState, items: Vec<Item>) -> Vec<Item> {
             (n, c)
         });
     }
-    let mut items = items;
     while let Some(Ok((n, c))) = set.join_next().await {
         let i = &mut items[n];
         i.warning.clear();
@@ -850,6 +860,7 @@ fn item(agent: &str, rel: String, path: PathBuf) -> Item {
         ticked: !link,
         blocked: if link { "symlink".into() } else { String::new() },
         opens: false,
+        to_check: false,
         scratch_git: false,
     }
 }
@@ -1795,6 +1806,12 @@ mod tests {
         let q = agent.map(|a| format!("/?agent={a}")).unwrap_or("/".into());
         let axum::Json(l) = preview(axum::extract::State(st.clone()), axum::extract::Query::try_from_uri(&q.parse().unwrap()).unwrap()).await;
         l.items
+    }
+
+    /// What `POST /api/workspaces/clean/check` answers for `rel` of the agent.
+    async fn checked(st: &AppState, agent: &str, rel: &str) -> crate::git_check::GitCheck {
+        let projects = projects(st).remove(agent).unwrap_or_default();
+        crate::git_check::run(&st.cfg.storage_dir, agent, rel, &projects).await
     }
 
     async fn folders_of(st: &AppState, agent: &str, rel: &str) -> Result<Vec<Item>, axum::http::StatusCode> {
@@ -3108,6 +3125,34 @@ mod tests {
         assert_eq!((l.removed, l.skipped.len()), (0, 1), "{l:?}");
         assert_eq!(l.skipped[0].reason, "kept: 1 commit not pushed (main)");
         assert!(loft.join("new.txt").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deferred_preview_locks_every_clone_and_worktree_until_its_check_and_a_plain_one_still_checks() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        pushed_clone(&ws, &origin, "loft");
+        fs::write(pushed_clone(&ws, &origin, "dirty").join("a.txt"), "changed").unwrap();
+        let loft = ws.join("loft");
+        git(&loft, &["worktree", "add", "-q", "--detach", "../wt"]);
+        file(&ws.join("dev.log"));
+
+        // Without `defer`: git runs, the unsafe clone is locked with the reason.
+        let items = preview_of(&st, Some(&a.id)).await;
+        let by = |items: &[Item], n: &str| items.iter().find(|i| i.name == n).unwrap().clone();
+        assert_eq!(by(&items, "dirty").blocked, "Uncommitted changes (1 file)");
+        assert!(items.iter().all(|i| !i.to_check));
+
+        // With `defer=1`: no git ran, and no clone or worktree can be ticked before its check.
+        let q = format!("/?agent={}&defer=1", a.id);
+        let axum::Json(l) = preview(axum::extract::State(st.clone()), axum::extract::Query::try_from_uri(&q.parse().unwrap()).unwrap()).await;
+        let clones: Vec<_> = l.items.iter().filter(|i| matches!(i.kind, "clone" | "worktree")).collect();
+        assert_eq!(clones.len(), 3);
+        assert!(clones.iter().all(|i| i.blocked == "Checking git…" && !i.ticked && i.to_check && i.note.is_empty()), "{clones:?}");
+        assert!(!by(&l.items, "dev.log").to_check && by(&l.items, "dev.log").blocked.is_empty());
+        // The check each is then asked for says what the plain preview said.
+        assert_eq!(checked(&st, &a.id, "dirty").await.lines, ["Uncommitted changes (1 file)"]);
+        assert_eq!(checked(&st, &a.id, "loft").await.lines, ["Has worktrees: delete them first"]);
     }
 
     /// Windows: free space, hard links, and a removal that never follows a link and leaves only what's in use.
