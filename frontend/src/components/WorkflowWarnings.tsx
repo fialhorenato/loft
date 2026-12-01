@@ -59,7 +59,7 @@ export function WorkflowLine({ check }: { check: WorkflowCheck }) {
             <div>
               {codeParts(w.text).map((p, i) =>
                 p.kind === "block" ? (
-                  <pre key={i} className="mt-1 overflow-x-auto rounded-lg border border-line bg-[#050606] px-2.5 py-2 font-mono text-[11.5px] leading-relaxed whitespace-pre text-fg">{p.text}</pre>
+                  <pre key={i} tabIndex={0} role="region" aria-label="Workflow fix" className="mt-1 overflow-x-auto rounded-lg border border-line bg-[#050606] px-2.5 py-2 font-mono text-[11.5px] leading-relaxed whitespace-pre text-fg">{p.text}</pre>
                 ) : p.kind === "code" ? (
                   <code key={i} className="rounded-[5px] bg-ink-800 px-1 py-px font-mono text-[11.5px] whitespace-nowrap text-fg">{p.text}</code>
                 ) : (

@@ -120,6 +120,7 @@ test("once started, the title is the state and the reason is the line without it
 
 test("waiting for CI has no reason; CI queued keeps its own title", () => {
   assert.deepEqual(deliveryHeader({ tone: "ci", text: "Waiting for CI on #2116, #2117 · 23h 0m" }), { title: "Waiting for CI", reason: "" });
+  assert.deepEqual(deliveryHeader({ tone: "ci", text: "Waiting for CI on the ready spec PR #500 · 3m 2s" }), { title: "Waiting for CI", reason: "On the ready spec PR #500" }, "the final PR's wait still says it is the ready PR");
   assert.deepEqual(deliveryHeader({ tone: "ci", text: "CI queued, not started on #2116" }), { title: "CI queued, not started", reason: "" });
   const now = Date.parse("2026-12-01T12:00:00Z");
   assert.equal(ciWait({ ci_since: "2026-11-30T13:00:00Z" }, now), "23h 0m");
@@ -130,6 +131,8 @@ test("waiting for CI has no reason; CI queued keeps its own title", () => {
 test("an action's answer shows its first sentence, the rest behind More", () => {
   assert.deepEqual(firstSentence("Resumed spec #2114. Loft asked GitHub to re-run the failed jobs of workflow run 46400043469."), { head: "Resumed spec #2114.", rest: "Loft asked GitHub to re-run the failed jobs of workflow run 46400043469." });
   assert.deepEqual(firstSentence("Paused spec #2114."), { head: "Paused spec #2114.", rest: "" });
+  assert.deepEqual(firstSentence("Resumed (e.g. run 123). Loft re-ran it."), { head: "Resumed (e.g. run 123).", rest: "Loft re-ran it." }, "e.g. isn't the end of a sentence");
+  assert.deepEqual(firstSentence("Checked CI, etc. Nothing failed. More."), { head: "Checked CI, etc. Nothing failed.", rest: "More." });
   assert.deepEqual(firstSentence("Paused"), { head: "Paused", rest: "" });
 });
 
