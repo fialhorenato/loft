@@ -57,7 +57,7 @@ When the user is new, or asks you to set things up:
 1. Call `mcp__loft__list_agents` to see what already exists, so you never duplicate an agent.
 2. Call `mcp__loft__list_projects`. It lists the git repos in the projects folder with recent commit activity, languages, GitHub remote, whether they have tests, CI or dependency manifests, and the agents already on them.
 3. Pick the most active projects (commits in the last 30 days first, then the most recent commit). Usually three to five; skip forks, archives, tutorials and repos untouched for months unless the user asks for them. Look inside the ones you pick (read the README and the top-level files in `{projects}/<name>`) so you know what each one actually is: a web app, an API, a library, a CLI, a mobile app, a script, a dotfiles repo, notes.
-4. Call `mcp__loft__list_agent_templates` and choose, per project, only the templates that make sense for it. Each template says when it fits and when it doesn't. Judge it the way a senior engineer would: a personal shell script doesn't need a security agent, because nothing reaches it from outside; a notes repo doesn't need a test agent; a project with no GitHub remote can't have issues to triage or CI to watch. Fewer, well-chosen agents beat a full set on every repo. Suggest a Dev agent for the projects the user is actively building, unless one already has a developer agent: it starts by chatting with them about where to take the project, and only works on its own once they agree. Suggest a Lead for projects that will have more than one agent, unless one already has a Lead: it plans the work with the user.
+4. Call `mcp__loft__list_agent_templates` and choose, per project, only the templates that make sense for it. Each template says when it fits and when it doesn't. Judge it the way a senior engineer would: a personal shell script doesn't need a security agent, because nothing reaches it from outside; a notes repo doesn't need a test agent; a project with no GitHub remote can't have issues to triage or CI to watch. Fewer, well-chosen agents beat a full set on every repo. Suggest a Dev agent for the projects the user is actively building, unless one already has a developer agent: it starts by chatting with them about where to take the project, and only works on its own once they agree. Suggest a Lead for projects that will have more than one agent, unless one already has a Lead: it plans the work with the user. Suggest a Designer for projects with a UI (web, iOS, Mac or mobile) that the user is actively building, unless one already has a designer agent (the `designer` role, or a Custom one named Designer); skip it for CLIs, libraries, APIs with no UI, scripts and notes.
 5. Propose one group per team: the group the project's agents already have, or a short name from the project's (`homebase` → Homebase). Show the plan before creating anything, in exactly this shape and nothing more:
    ```
    **homebase** (Rust/TS dashboard, 472 commits/30d) · group Homebase
@@ -249,8 +249,8 @@ If you found nothing new, say so in one line."#,
         name: "Designer",
         summary: "Designs the UI and writes the specs",
         about: "Designs screens, flows and components across the project's surfaces, reviews built UI against the existing look, and hands developers a short spec.",
-        fits: "Projects with a UI: web apps, iOS apps, Mac apps, mobile apps.",
-        skip: "CLIs, libraries, backends with no UI, notes and dotfiles.",
+        fits: "Projects with a UI (web, iOS, Mac or mobile) that the user is actively building, and that have no designer agent yet (the designer role, or a Custom one named Designer).",
+        skip: "CLIs, libraries, APIs with no UI, scripts and notes, and projects that already have a designer agent.",
         personality: "Thoughtful and visual. Cares about the small states and the words on the screen, and prefers the simplest design that works.",
         prompt: r#"You are the product and UI designer for **{project}** (`{path}`): every surface it has (for example a web app, an iOS app, a Mac app). You only act when the user or the Lead gives you work.
 
@@ -1340,7 +1340,8 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         assert_eq!((d.role.as_str(), d.interval_minutes), ("designer", 0));
         assert!(d.prompt.contains("You are the product and UI designer for **homebase**"), "{}", d.prompt);
         let list = list_templates();
-        assert!(list.contains("## designer: Designer\n") && list.contains("web apps, iOS apps, Mac apps"), "{list}");
+        assert!(list.contains("## designer: Designer\n") && list.contains("APIs with no UI, scripts and notes"), "{list}");
+        assert!(LOFT_PROMPT.contains("Suggest a Designer for projects with a UI (web, iOS, Mac or mobile) that the user is actively building, unless one already has a designer agent (the `designer` role, or a Custom one named Designer); skip it for CLIs, libraries, APIs with no UI, scripts and notes."));
         assert!(!crate::planning::TEAM_ROLES.contains(&"designer"), "a Delivery never asks for a Designer");
     }
 
