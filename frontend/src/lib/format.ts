@@ -125,19 +125,6 @@ export function afterCheck(i: CleanItem, check?: GitCheck | null): CleanItem {
   return canCheck(i, 0) && check?.state === "safe" && i.label ? { ...i, label: "" } : i;
 }
 
-/** Whether a finished Check unticks its row: only a result that isn't safe does. A safe one leaves the tick as the user
- * left it (a tick made while other checks still ran must not be reset by a later result). */
-export function unticksAfter(c: GitCheck): boolean {
-  return c.state !== "safe";
-}
-
-/** Clean's Status colour: good only when deletable (a clone once found safe); locked is warn, and a clone not yet
- * found safe (checking, unsafe, unknown) is neutral. */
-export function statusTone(i: CleanItem, locked: boolean, check?: GitCheck | null): "warn" | "neutral" | "good" {
-  if (locked) return "warn";
-  return canCheck(i, 0) && check?.state !== "safe" ? "neutral" : "good";
-}
-
 /** Clean's select all: the visible rows that may be ticked (not locked, and a clone only once checked safe). */
 export function selectable(items: CleanItem[], checks: Map<string, GitCheck | null>): CleanItem[] {
   return items.filter((i) => !cleanStatus(i, 0).locked && tickable(i, checks.get(i.path)));
