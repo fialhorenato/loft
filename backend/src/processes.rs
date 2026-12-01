@@ -459,9 +459,11 @@ pub fn post(url: &str, body: &str) -> anyhow::Result<Value> {
     let rest = url.strip_prefix("http://").ok_or_else(|| anyhow::anyhow!("bad Loft URL"))?;
     let (host, path) = rest.split_once('/').ok_or_else(|| anyhow::anyhow!("bad Loft URL"))?;
     let mut s = std::net::TcpStream::connect(host)?;
+    // A Loft one member of an org runs wants its instance token (org.rs), which this command inherited.
+    let instance = std::env::var(crate::org::INSTANCE_VAR).map(|t| format!("{}: {t}\r\n", crate::org::INSTANCE_HEADER)).unwrap_or_default();
     write!(
         s,
-        "POST /{path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /{path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n{instance}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )?;
     let mut resp = String::new();

@@ -528,7 +528,7 @@ pub fn decide(state: &AppState, id: &str, decision: &str, rule: Option<String>, 
 /// The agent's current memories as they go in the system prompt. Runs use the copy frozen when the
 /// Session started (`Agent::memory_index`), so this is only built again for a new Session.
 fn memory_block(state: &AppState, agent_id: &str) -> String {
-    memory_index(&state.db.list_memories(agent_id).unwrap_or_default())
+    memory_index(&crate::org::memories(state, agent_id).list_memories(agent_id).unwrap_or_default())
 }
 
 /// About 3,000 tokens of titles, at roughly 4 characters a token.
@@ -626,7 +626,7 @@ fn system_prompt_on(state: &AppState, a: &Agent, os: &str) -> String {
             s
         }
     };
-    format!(
+    let base = format!(
         r#"# Identity
 You are **{name}** ({role}), an autonomous agent living inside Loft — the user's local developer command center. You talk with the user through the Loft chat UI, which shows your replies, reasoning, and every tool call.
 
@@ -703,7 +703,8 @@ Be concise in chat. Lead with the answer or the result. When you finish a task, 
         ports = crate::ports::range(state, &a.id).map(|r| format!("{}–{}", r.start(), r.end())).unwrap_or_else(|_| "your port range".into()),
         range_var = crate::ports::RANGE_VAR,
         tool_wait = TOOL_WAIT.as_millis(),
-    )
+    );
+    base + &crate::org::prompt_block(a)
 }
 
 /// A path as the prompt shows it: with forward slashes on Windows (see [`crate::sys::forward_slashes`]).
@@ -995,6 +996,16 @@ pub fn message_on_ticket(state: &AppState, from: &Agent, to: &Agent, text: &str,
     queued
 }
 
+/// A message from a colleague's copy of a shared agent (a hand-off, or its answer; org.rs): it shows in the chat
+/// as from them, and wakes the agent with `prompt`.
+pub fn message_from_member(state: &AppState, to: &Agent, text: &str, meta: Value, prompt: String) {
+    let msg = add_msg(state, &to.id, None, "user", "text", text, meta).map(|m| m.id);
+    start_with(state, &to.id, Some(prompt), "agent", false, false, None, msg, false);
+    if msg.is_some_and(|id| state.rt.lock().unwrap().queued_messages.get(&to.id).is_some_and(|q| q.iter().any(|(i, _)| *i == id))) {
+        emit_run(state, &to.id);
+    }
+}
+
 /// Deliver an FYI from one agent to another: it shows in the recipient's chat at once, marked as FYI,
 /// but starts no run. The recipient reads it at the start of its next run, whatever starts that.
 pub fn fyi_from_agent(state: &AppState, from: &Agent, to: &Agent, text: &str) {
@@ -1173,7 +1184,7 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
                 let command = rt.queued.get(&agent_id).filter(|q| q.len() > 1).and_then(|q| q.iter().find(|p| is_command(p)).cloned());
                 let (delivered, next) = if let Some(cmd) = command {
                     let id = rt.queued_messages.get(&agent_id).and_then(|q| q.iter().find(|(_, p)| *p == cmd)).map(|(i, _)| *i);
-                    let mine = id.is_some_and(|i| state.db.get_message(&agent_id, i).ok().flatten().is_some_and(|m| m.meta["from_agent"].is_null()));
+                    let mine = id.is_some_and(|i| users_message(&state, &agent_id, i));
                     match id {
                         Some(i) => {
                             unqueue(&state, &mut rt, &agent_id, i);
@@ -1312,11 +1323,16 @@ fn unqueue(state: &AppState, rt: &mut crate::state::Runtime, agent_id: &str, id:
     // the next run isn't an answer to them.
     let rest: Vec<i64> = rt.queued_messages.get(agent_id).map(|q| q.iter().map(|(i, _)| *i).collect()).unwrap_or_default();
     if rt.queued.get(agent_id).map_or(0, |q| q.len()) == rest.len()
-        && !rest.iter().any(|i| state.db.get_message(agent_id, *i).ok().flatten().is_some_and(|m| m.meta["from_agent"].is_null()))
+        && !rest.iter().any(|i| users_message(state, agent_id, *i))
     {
         rt.queued_for_user.remove(agent_id);
     }
     Some(prompt)
+}
+
+/// Message `id` in `agent_id`'s chat is the user's own, not another agent's. False when there's no such message.
+fn users_message(state: &AppState, agent_id: &str, id: i64) -> bool {
+    state.db.get_message(agent_id, id).ok().flatten().is_some_and(|m| m.meta["from_agent"].is_null())
 }
 
 fn emit_message(state: &AppState, agent_id: &str, id: i64) -> Result<()> {
@@ -1326,14 +1342,13 @@ fn emit_message(state: &AppState, agent_id: &str, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Send now: delivers the user's queued message `id` into `agent_id`'s run in progress, as Ctrl+Enter does in the
-/// terminal, instead of waiting for the run to end. It leaves the queue for good: it can't be cancelled and the next
-/// run doesn't get it again. False, leaving it queued, for an agent's message, or when the run takes no more input
-/// (it's ending, or it's a quiet one): it waits for the next run as before.
+/// Send now: delivers queued message `id` into `agent_id`'s run in progress, as Ctrl+Enter does in the terminal,
+/// instead of waiting for the run to end. It leaves the queue for good: it can't be cancelled and the next run
+/// doesn't get it again. An agent's message goes in as queued, framed as from that agent, and doesn't make the run
+/// an answer to the user. False, leaving it queued, when the run takes no more input (it's ending, or it's a quiet
+/// one): it waits for the next run as before.
 pub fn send_now(state: &AppState, agent_id: &str, id: i64) -> Result<bool> {
-    if !state.db.get_message(agent_id, id)?.is_some_and(|m| m.meta["from_agent"].is_null()) {
-        return Ok(false);
-    }
+    let users = users_message(state, agent_id, id);
     {
         // Under the lock the run closes its input under: a message is either written to it or stays queued.
         let mut rt = state.rt.lock().unwrap();
@@ -1349,8 +1364,10 @@ pub fn send_now(state: &AppState, agent_id: &str, id: i64) -> Result<bool> {
         unqueue(state, &mut rt, agent_id, id);
         let info = rt.runs.get_mut(agent_id).unwrap();
         info.sent.push((id, prompt));
-        // The run now answers the user: its reply is an Unread reply.
-        info.for_user = true;
+        // The user's message makes the run answer them: its reply is an Unread reply.
+        if users {
+            info.for_user = true;
+        }
     }
     state.db.mark_sent_now(agent_id, id, true)?;
     emit_message(state, agent_id, id)?;
@@ -1359,10 +1376,10 @@ pub fn send_now(state: &AppState, agent_id: &str, id: i64) -> Result<bool> {
 }
 
 /// Send now for each of the user's messages in `agent_id`'s queue, in order, as when a goal or Stop hook blocks.
-/// A run that takes no input keeps them queued.
+/// Agents' messages keep waiting. A run that takes no input keeps them queued.
 fn send_queued_now(state: &AppState, agent_id: &str) {
     let ids: Vec<i64> = state.rt.lock().unwrap().queued_messages.get(agent_id).map(|q| q.iter().map(|(i, _)| *i).collect()).unwrap_or_default();
-    for id in ids {
+    for id in ids.into_iter().filter(|i| users_message(state, agent_id, *i)) {
         if let Err(e) = send_now(state, agent_id, id) {
             tracing::warn!("send now {id} for {agent_id}: {e:#}");
         }
@@ -1420,8 +1437,8 @@ fn hook_block_line(goal: bool, reason: &str) -> String {
     if goal { format!("Goal not met: {}", truncate(reason, 600)) } else { format!("Stop hook: {}", truncate(reason, 600)) }
 }
 
-/// The run is over in Loft's books: drops its info, and puts the user's messages sent now that claude never took
-/// back at the front of the queue, as they were, for the next run. Returns the info.
+/// The run is over in Loft's books: drops its info, and puts the messages sent now that claude never took back at
+/// the front of the queue, as they were, for the next run. Returns the info.
 fn end_run_info(state: &AppState, agent_id: &str) -> Option<crate::state::RunInfo> {
     let info = {
         let mut rt = state.rt.lock().unwrap();
@@ -1430,7 +1447,9 @@ fn end_run_info(state: &AppState, agent_id: &str) -> Option<crate::state::RunInf
         for (id, prompt) in info.sent.iter().rev() {
             rt.queued.entry(agent_id.to_string()).or_default().insert(0, prompt.clone());
             rt.queued_messages.entry(agent_id.to_string()).or_default().insert(0, (*id, prompt.clone()));
-            rt.queued_for_user.insert(agent_id.to_string());
+            if users_message(state, agent_id, *id) {
+                rt.queued_for_user.insert(agent_id.to_string());
+            }
         }
         info
     };
@@ -1482,6 +1501,8 @@ fn tool_summary(name: &str, input: &Value) -> String {
             "list_agents" => "Looking up the other agents".into(),
             "read_agent_chat" => format!("Reading {}'s chat", s("agent")),
             "message_agent" => format!("Messaging {}", s("agent")),
+            "hand_off" => format!("Handing off to {}", s("member")),
+            "hand_off_reply" => "Answering a hand-off".to_string(),
             "list_projects" => "Looking through the projects".into(),
             "list_agent_templates" => "Reading the agent templates".into(),
             "create_agent" => format!("Creating {}", if s("name").is_empty() { s("template") } else { s("name") }),
@@ -1606,10 +1627,13 @@ fn build_command(state: &AppState, a: &Agent, resume: bool) -> Result<Command> {
             servers.insert(k.clone(), v.clone());
         }
     }
-    servers.insert(
-        "loft".into(),
-        json!({ "type": "http", "url": format!("http://127.0.0.1:{}/mcp/{}", state.cfg.port, a.id) }),
-    );
+    let mut loft = json!({ "type": "http", "url": format!("http://127.0.0.1:{}/mcp/{}", state.cfg.port, a.id) });
+    // In an org, this Loft answers only requests that carry its instance token (org.rs).
+    if let Some(t) = crate::org::instance_token() {
+        loft["headers"] = json!({ crate::org::INSTANCE_HEADER: t });
+    }
+    servers.insert("loft".into(), loft);
+    crate::org::link_files(state, a);
     let mcp_config = json!({ "mcpServers": servers }).to_string();
 
     // `Kill(<path>)` rules are Loft's own (see processes.rs), not claude tools.
@@ -2726,25 +2750,43 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_project_with_sccache_off_runs_its_agents_without_it() {
+    fn agents_build_without_sccache_unless_their_project_turns_it_on() {
         let st = crate::tasks::tests::state();
         let mut a = crate::tasks::tests::agent(&st, "Worker");
         a.project = "rusty".into();
         let env = |cmd: &Command, k: &str| cmd.as_std().get_envs().find(|(n, _)| *n == k).map(|(_, v)| v.map(|v| v.to_owned()));
-        // On (Loft's default): the shared cache, once sccache is installed.
+        let off = |cmd: &Command| {
+            assert_eq!((env(cmd, "SCCACHE_DIR"), env(cmd, "SCCACHE_CACHE_SIZE")), (Some(None), Some(None)));
+            assert!(!matches!(env(cmd, "RUSTC_WRAPPER"), Some(Some(_))));
+        };
+        // Off (Loft's default): none of it, even with sccache installed or in Loft's own environment.
+        off(&build_command(&st, &a, false).unwrap());
+        // On: the shared cache, once sccache is installed.
+        crate::project_settings::set(&st, "rusty", crate::project_settings::SCCACHE, &serde_json::json!("on"), None).unwrap();
         let cmd = build_command(&st, &a, false).unwrap();
         if crate::sccache::installed().is_some() {
             assert_eq!(env(&cmd, "SCCACHE_DIR"), Some(Some(crate::sccache::cache_dir(st.settings.dir()).into_os_string())));
+        } else {
+            assert_ne!(env(&cmd, "SCCACHE_DIR"), Some(None));
         }
-        // Off: none of it, even when Loft's own environment has it.
-        crate::project_settings::set(&st, "rusty", crate::project_settings::SCCACHE, &serde_json::json!("off"), None).unwrap();
-        let cmd = build_command(&st, &a, false).unwrap();
-        assert_eq!((env(&cmd, "SCCACHE_DIR"), env(&cmd, "SCCACHE_CACHE_SIZE")), (Some(None), Some(None)));
-        assert!(!matches!(env(&cmd, "RUSTC_WRAPPER"), Some(Some(_))));
-        // Another project's agents keep it.
+        // Another project's agents, and an agent with no project, stay off.
         a.project = "other".into();
-        let cmd = build_command(&st, &a, false).unwrap();
-        assert_ne!(env(&cmd, "SCCACHE_DIR"), Some(None));
+        off(&build_command(&st, &a, false).unwrap());
+        a.project = String::new();
+        off(&build_command(&st, &a, false).unwrap());
+    }
+
+    #[test]
+    fn after_the_update_sccache_stays_on_only_where_the_user_turned_it_on() {
+        use crate::project_settings::{SCCACHE, sccache_on, set};
+        let st = crate::tasks::tests::state();
+        // Before #749 sccache was on by Loft's default, which saved nothing: those projects are now off.
+        assert!(!sccache_on(&st, "on-by-default"));
+        // A project whose user turned it on saved `on`, and keeps it; one turned off stays off.
+        set(&st, "turned-on", SCCACHE, &serde_json::json!("off"), None).unwrap();
+        set(&st, "turned-on", SCCACHE, &serde_json::json!("on"), None).unwrap();
+        set(&st, "turned-off", SCCACHE, &serde_json::json!("off"), None).unwrap();
+        assert!(sccache_on(&st, "turned-on") && !sccache_on(&st, "turned-off"));
     }
 
     #[test]
@@ -3919,7 +3961,6 @@ esac
         message_from_agent(&st, &lead, &a, "Status?");
         let from_agent = st.db.list_messages(&a.id, 100, None).unwrap().into_iter().find(|m| m.content == "Status?").unwrap().id;
         let mine = enqueue_chat(&st, &a.id, "The password is BANANA-42.".into(), json!({})).unwrap().id;
-        assert!(!send_now(&st, &a.id, from_agent).unwrap(), "an agent's message only waits in the queue");
         assert!(send_now(&st, &a.id, mine).unwrap());
         {
             let rt = st.rt.lock().unwrap();
@@ -3945,6 +3986,61 @@ esac
         let p = prompts(&st, &a.id);
         assert!(p.contains("Status?") && !p.contains("BANANA-42"), "{p}");
         assert!(unread(&st, &a.id));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_now_delivers_an_agents_queued_message_as_from_that_agent() {
+        let (st, a) = fake_claude_state();
+        let ws = workspace(&st, &a.id);
+        wake(&st, &a.id, "send-now".into(), "agent");
+        until("the goal to block", 60, || asked(&st, &a.id, 2)).await;
+        let lead = crate::tasks::tests::agent(&st, "Lead");
+        let stop = message_on_ticket(&st, &lead, &a, "STOP, don't push that change.", json!({}), None, false).unwrap();
+        assert!(send_now(&st, &a.id, stop).unwrap());
+        assert!(st.rt.lock().unwrap().queued_messages.get(&a.id).is_none_or(|q| q.is_empty()), "it left the queue");
+        assert_eq!(st.db.get_message(&a.id, stop).unwrap().unwrap().meta["sent_now"], true);
+        assert!(!cancel_queued(&st, &a.id, stop).unwrap(), "sent now: no cancelling it");
+        idle(&st, &a.id).await;
+        let line: Value = serde_json::from_str(std::fs::read_to_string(ws.join("sent.log")).unwrap().trim()).unwrap();
+        assert_eq!(line["priority"], "now");
+        let text = user_text(&line);
+        assert!(text.starts_with(&format!("[Message from agent Lead (id {}), not from the user]\nSTOP, don't push that change.", lead.id)), "{text}");
+        assert_eq!(prompt_list(&st, &a.id).len(), 1, "no run after it: it went into the one in progress");
+        assert!(!unread(&st, &a.id), "an agent's message doesn't make the run an answer to the user");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agents_message_sent_now_that_claude_never_took_goes_back_to_the_queue_as_the_agents() {
+        let (st, a) = fake_claude_state();
+        wake(&st, &a.id, "send-lost".into(), "agent");
+        until("the goal to block", 60, || asked(&st, &a.id, 2)).await;
+        let lead = crate::tasks::tests::agent(&st, "Lead");
+        let stop = message_on_ticket(&st, &lead, &a, "STOP", json!({}), None, false).unwrap();
+        assert!(send_now(&st, &a.id, stop).unwrap());
+        until("the next run to take it", 60, || prompt_list(&st, &a.id).len() == 2).await;
+        idle(&st, &a.id).await;
+        assert!(prompt_list(&st, &a.id)[1].contains("[Message from agent Lead"), "{:?}", prompt_list(&st, &a.id));
+        assert!(st.db.get_message(&a.id, stop).unwrap().unwrap().meta.get("sent_now").is_none());
+        let starts: Vec<Value> = st.db.list_messages(&a.id, 100, None).unwrap().into_iter().filter(|m| m.kind == "run_start").map(|m| m.meta["for_user"].clone()).collect();
+        assert_eq!(starts, [json!(false), json!(false)], "the next run isn't an answer to the user either");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_quiet_run_leaves_an_agents_message_sent_now_queued() {
+        let (st, a) = fake_claude_state();
+        let ws = workspace(&st, &a.id);
+        redraw_avatar(&st, &a.id);
+        until("the quiet run", 60, || st.rt.lock().unwrap().runs.contains_key(&a.id)).await;
+        let lead = crate::tasks::tests::agent(&st, "Lead");
+        let stop = message_on_ticket(&st, &lead, &a, "STOP", json!({}), None, false).unwrap();
+        assert!(!send_now(&st, &a.id, stop).unwrap(), "a quiet run takes no input");
+        assert!(st.rt.lock().unwrap().queued_messages[&a.id].iter().any(|(i, _)| *i == stop));
+        std::fs::write(ws.join("go"), "").unwrap();
+        until("the next run to take it", 60, || prompts(&st, &a.id).contains("[Message from agent Lead")).await;
+        idle(&st, &a.id).await;
     }
 
     #[cfg(unix)]

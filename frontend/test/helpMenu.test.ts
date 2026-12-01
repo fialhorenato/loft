@@ -9,7 +9,7 @@ const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/"
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
 for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "KeyboardEvent", "CustomEvent", "localStorage", "matchMedia"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
 
-Object.assign(globalThis, { EventSource: class { close() {} } });
+Object.assign(globalThis, { EventSource: class { addEventListener() {} removeEventListener() {} close() {} } });
 const COMMANDS = [{ name: "/clear", description: "Clear the context", tag: "loft", reason: null }, { name: "/loop", description: "Repeat a prompt", tag: "loft", reason: null }];
 // The server is a Mac's: `/api/info` lists Talk (voice), so Help shows its row. The last Help test switches to a
 // Linux server's answer that lists none (one from before voice came to Linux and Windows).

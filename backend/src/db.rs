@@ -421,6 +421,10 @@ pub struct Agent {
     /// The agent that created this one, if an agent did. None when the user did.
     #[serde(default)]
     pub created_by: Option<String>,
+    /// Hosted, in an org: the member who shared it with the org (org.rs). Its memories and files are then the org's,
+    /// and every member has a copy. None: it's this member's own.
+    #[serde(default)]
+    pub shared_by: Option<String>,
     /// When the last run the user started (by a message or a schedule) ended with a reply or an error.
     #[serde(default)]
     pub replied_at: Option<String>,
@@ -781,6 +785,11 @@ CREATE TABLE IF NOT EXISTS memories (
     updated_at TEXT
 );
 CREATE INDEX IF NOT EXISTS memories_agent ON memories(agent_id, id);
+CREATE TABLE IF NOT EXISTS handoffs (
+    id TEXT PRIMARY KEY,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS permissions (
     id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL,
@@ -1051,6 +1060,13 @@ fn memory_from_row(r: &Row) -> rusqlite::Result<Memory> {
 }
 
 impl Db {
+    /// A database several Lofts open at once (a shared agent's memories, org.rs): each waits its turn to write.
+    pub fn open_shared(path: &Path) -> Result<Self> {
+        let db = Self::open(path)?;
+        db.0.lock().unwrap().busy_timeout(std::time::Duration::from_secs(10))?;
+        Ok(db)
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -1900,6 +1916,14 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
     }
 
+    /// The projects whose `key` is saved as `value`.
+    pub fn projects_with_setting(&self, key: &str, value: &Value) -> Result<Vec<String>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT project FROM project_settings WHERE key = ?1 AND value = ?2")?;
+        let rows = st.query_map(params![key, serde_json::to_string(value)?], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+    }
+
     pub fn set_project_setting(&self, project: &str, key: &str, s: &ProjectSetting) -> Result<()> {
         let c = self.0.lock().unwrap();
         c.execute(
@@ -2111,6 +2135,34 @@ impl Db {
     pub fn delete_memory(&self, agent_id: &str, id: i64) -> Result<bool> {
         let c = self.0.lock().unwrap();
         Ok(c.execute("DELETE FROM memories WHERE agent_id = ?1 AND id = ?2", params![agent_id, id])? > 0)
+    }
+
+    // ---- hand-offs (org.rs) ---------------------------------------------
+
+    pub fn save_handoff(&self, h: &crate::org::Handoff) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "INSERT INTO handoffs (id, data, created_at) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+            params![h.id, serde_json::to_string(h)?, h.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_handoff(&self, id: &str) -> Result<Option<crate::org::Handoff>> {
+        let c = self.0.lock().unwrap();
+        let data: Option<String> = c.query_row("SELECT data FROM handoffs WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        Ok(match data {
+            Some(d) => Some(serde_json::from_str(&d)?),
+            None => None,
+        })
+    }
+
+    /// Newest first.
+    pub fn list_handoffs(&self) -> Result<Vec<crate::org::Handoff>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT data FROM handoffs ORDER BY created_at DESC LIMIT 200")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(|r| r.ok()).filter_map(|d| serde_json::from_str(&d).ok()).collect())
     }
 
     // ---- saved --------------------------------------------------------

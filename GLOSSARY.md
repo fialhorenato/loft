@@ -92,6 +92,18 @@ _Avoid_: Conversation, thread
 A fact an agent keeps across sessions: a one-line title and a body. Every session starts with the titles of the agent's memories; the agent reads a body with `recall` when it needs it, and updates a memory instead of saving a near-copy.
 _Avoid_: Note, knowledge
 
+**Org** (hosted only):
+The people who share one hosted Loft machine. Each **member** has their own system user, Loft and coding agent login on it; owners also manage members and billing in the control plane.
+_Avoid_: Team (that is a group's agents), workspace, company
+
+**Shared agent** (hosted only):
+An agent a member shared with their org. Every member's Loft has a copy, with its own chat and session, and all copies share its memories and its `team/` files. Whoever shared it, and the org's owners, change its setup. It shows an org badge on its sticker.
+_Avoid_: Team agent, public agent, global agent
+
+**Hand-off** (hosted only):
+A shared agent's copy asking the same agent's copy in a colleague's Loft to do something only that colleague's system user can (their keys, logins, files). A short Sonnet call on the colleague's login rates it low, medium or high risk; it runs at once when within the risk the colleague allows (low by default), and otherwise waits for them in Needs you. The colleague's copy answers with `hand_off_reply`.
+_Avoid_: Delegation, remote run, agent message (that is within one Loft)
+
 **Unread reply**:
 The end of a run the user started (by a message or a schedule) that the user hasn't seen yet in that agent's chat. Runs started only by other agents never leave one.
 _Avoid_: Notification, new message, unread message
@@ -197,6 +209,14 @@ _Avoid_: Billing week, 7 days, week
 **All-time spend**:
 The runs and estimated cost of every agent run since Loft started counting, kept as a stored running total: it never goes down, even when an agent is deleted or its history is cleared.
 _Avoid_: Total cost, lifetime cost
+
+**Billing account**:
+The GitHub org or personal account that pays for a repo's GitHub Actions: every private repo it owns draws from the same Included usage.
+_Avoid_: Owner (that's who an issue is assigned to), org, account
+
+**Included usage**:
+The GitHub Actions usage a Billing account's plan covers each month, a dollar amount Loft shows as Linux minutes (Free US$12 = 2,000 minutes, Team or Pro US$18 = 3,000), resetting at 00:00 UTC on the 1st. Loft reads the plan when the token may, otherwise uses the plan the user picked, and until then presumes Free.
+_Avoid_: Quota, free minutes, limit
 
 ## Push
 

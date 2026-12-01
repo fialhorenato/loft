@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { RotateCw, TriangleAlert } from "lucide-react";
-import { api, type ActionsOwner, type ActionsOwners, type AgentDevice, type AgentsSummary, type BackupStatus, type CleanLog, type CleanSkip, type GithubBudget, type WorkspaceSizes, type Settings, type SettingsView } from "../lib/api";
-import { monthName, parseQuota, quotaPercent, quotaTone } from "../lib/actionsQuota";
+import { api, type ActionsAccount, type ActionsAccounts, type AgentDevice, type AgentsSummary, type BackupStatus, type CleanLog, type CleanSkip, type GithubBudget, type WorkspaceSizes, type Settings, type SettingsView } from "../lib/api";
+import { ESTIMATE_COMMAND, limitLine, monthName, parseMinutes, planLabel, percentText, resetLine, usageLine, usagePercent, usageTone, type PlanName } from "../lib/includedUsage";
 import { exactDollars } from "../lib/usage";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { PushSettings } from "./PushSettings";
@@ -29,6 +29,8 @@ import { useMachine, useOffered } from "../hooks/useOffered";
 import type { MacOnly } from "../lib/platform";
 import { useWhisper } from "../hooks/voice";
 import { sectionTitle } from "../lib/voiceSetup";
+import { useOrg, type RiskLimit } from "../lib/org";
+import { RiskSlider } from "../components/RiskSlider";
 
 const LABELS: Record<string, string> = { projects_dir: "Projects folder" };
 
@@ -49,6 +51,23 @@ export function Toggle({ on, onChange, label, hint }: { on: boolean; onChange: (
   );
 }
 
+/**
+ * Hosted, in an org: how much a teammate's copy of a shared agent may run on this loft without asking. Each hand-off
+ * is rated low, medium or high risk by a short Sonnet call on your own Claude login; riskier ones wait in Needs you.
+ */
+function Handoffs({ value, onChange }: { value: RiskLimit; onChange: (v: RiskLimit) => void }) {
+  const org = useOrg();
+  if (!org.on) return null;
+  return (
+    <SettingsCard title="Hand-offs from teammates">
+      <p className="text-[12.5px] leading-relaxed text-fg-2">
+        A shared agent can ask its copy in your loft to do something only your login can, like deploying with your keys. Choose how far it may go without asking you.
+      </p>
+      <RiskSlider value={value} onChange={onChange} />
+    </SettingsCard>
+  );
+}
+
 const SOURCE_LABELS: Record<string, string> = {
   prs: "Pull request cards",
   mirror: "Issue mirror",
@@ -61,7 +80,7 @@ const SOURCE_LABELS: Record<string, string> = {
 };
 
 /** What's left of GitHub's hourly limit (shared with the agents' own `gh`), where Loft's requests went, and each
- *  owner's Actions minutes this month against its quota. */
+ *  Billing account's Actions minutes this month against its Included usage. */
 function GithubUsage() {
   const [b, setB] = useState<GithubBudget | null>(null);
   usePoll(() => api.githubBudget().then(setB).catch(() => {}), 15_000);
@@ -108,7 +127,7 @@ function GithubUsage() {
           )}
         </div>
       )}
-      <ActionsQuotas />
+      <IncludedUsages />
     </SettingsCard>
   );
 }
@@ -132,14 +151,15 @@ function WorkflowScope({ scopes }: { scopes?: string[] | null }) {
   );
 }
 
-/** Each owner's GitHub Actions minutes this month, with its quota to edit: Needs you warns at 70% and 90% of it. */
-function ActionsQuotas() {
-  const [v, setV] = useState<ActionsOwners | null>(null);
+/** Each Billing account's GitHub Actions minutes this month against its Included usage, with its plan to pick: Needs
+ *  you warns at 70%, 90% and 100% of it, picked or presumed. */
+function IncludedUsages() {
+  const [v, setV] = useState<ActionsAccounts | null>(null);
   const [err, setErr] = useState<string | null>(null);
   usePoll(
     () =>
       api
-        .actionsOwners()
+        .actionsAccounts()
         .then((v) => (setV(v), setErr(null)))
         .catch((e) => setErr(errorText(e))),
     60_000,
@@ -149,31 +169,41 @@ function ActionsQuotas() {
       <div className="eyebrow">Actions minutes{v ? ` · ${monthName(v.month)}` : ""}</div>
       {err && !v && <ErrorLine error={err} />}
       {!v && !err && <div className="skeleton h-12 rounded-xl" />}
-      {v && v.owners.length === 0 && <p className="text-[12.5px] text-fg-3">No repo on GitHub read yet: Loft reads each project's repo every 15 minutes.</p>}
-      {v?.owners.map((o) => <OwnerQuota key={o.owner} o={o} onSaved={setV} />)}
+      {v && v.accounts.length === 0 && <p className="text-[12.5px] text-fg-3">No repo on GitHub read yet: Loft reads each project's repo every 15 minutes.</p>}
+      {v?.accounts.map((a) => <AccountUsage key={a.account} a={a} plans={v.plans ?? []} onSaved={setV} />)}
       <p className="text-[11.5px] text-fg-3">
-        Per org or account: the sum of its private repos Loft knows, each job rounded up to the minute (public repos are free) and weighted as GitHub uses up included minutes (macOS jobs 10×, Windows 2×), or the org's own billed minutes when the token has <code className="font-mono">admin:org</code>. At 70% and 90% of a quota,
-        Needs you tells you, once a month.
+        Per Billing account (the org or account that owns the repos), in minutes of GitHub's Linux runner{v?.linux_dollars_per_minute ? ` ($${v.linux_dollars_per_minute} each)` : ""}: the sum of its private repos Loft knows, each job rounded up to the minute (public repos are free) and weighted as GitHub uses up Included usage, by each runner's price over Linux's ({v?.weights ? `${v.weights}; ` : ""}self-hosted and skipped jobs none), or the org's own billed minutes when the token has <code className="font-mono">admin:org</code>.
+        The Included usage comes from the plan GitHub says when the token may read it (<code className="font-mono">admin:org</code> on an org you own, <code className="font-mono">read:user</code> for your own account), else the plan you pick, Free until you do, and resets at 00:00 UTC on the 1st. At 70%, 90% and 100% of it, Needs you tells you, once a month each, with a link to the Billing account's billing on GitHub. When the token may read an org's budgets (an org admin or billing manager), its Actions budget says what happens once it's used up: the CI stops, or GitHub charges up to the budget.
       </p>
     </div>
   );
 }
 
-function OwnerQuota({ o, onSaved }: { o: ActionsOwner; onSaved: (v: ActionsOwners) => void }) {
-  const saved = o.quota === null ? "" : String(o.quota);
-  const [draft, setDraft] = useState(saved);
-  useEffect(() => setDraft(saved), [saved]);
+function AccountUsage({ a, plans, onSaved }: { a: ActionsAccount; plans: NonNullable<ActionsAccounts["plans"]>; onSaved: (v: ActionsAccounts) => void }) {
+  const inc = a.included;
+  const saved: PlanName | "" = inc.source === "chosen" ? inc.plan : "";
+  const savedMinutes = inc.plan === "other" && inc.source === "chosen" ? String(inc.minutes) : "";
+  // `other` picked but its minutes not saved yet.
+  const [otherDraft, setOtherDraft] = useState<string | null>(null);
+  useEffect(() => setOtherDraft(null), [saved, savedMinutes]);
   const save = useAction();
-  const commit = () => {
-    const q = parseQuota(draft);
-    if (q === undefined) return setDraft(saved);
-    if (q === o.quota) return setDraft(saved);
-    save.run(async () => onSaved(await api.setActionsQuota(o.owner, q)));
+  const showOther = otherDraft !== null || saved === "other";
+  const pick = (plan: string) => {
+    // Left empty: clicking away without typing keeps the plan as it was.
+    if (plan === "other") return setOtherDraft(savedMinutes);
+    setOtherDraft(null);
+    save.run(async () => onSaved(await api.setActionsPlan(a.account, plan === "" ? null : { plan: plan as Exclude<PlanName, "other"> })));
   };
-  const pct = quotaPercent(o.minutes, o.quota);
-  const priv = o.repos.filter((r) => r.private).sort((a, b) => b.minutes - a.minutes);
+  const draft = otherDraft ?? savedMinutes;
+  const commit = () => {
+    const minutes = parseMinutes(draft);
+    if (minutes === undefined || (saved === "other" && String(minutes) === savedMinutes)) return setOtherDraft(null);
+    save.run(async () => onSaved(await api.setActionsPlan(a.account, { plan: "other", minutes })));
+  };
+  const pct = usagePercent(a.minutes, inc.minutes);
+  const priv = a.repos.filter((r) => r.private).sort((x, y) => y.minutes - x.minutes);
   const where =
-    o.source === "billing"
+    a.source === "billing"
       ? "As GitHub bills the org"
       : priv.length === 0
         ? "No private repo Loft knows"
@@ -182,38 +212,64 @@ function OwnerQuota({ o, onSaved }: { o: ActionsOwner; onSaved: (v: ActionsOwner
             .map((r) => `${r.repo.split("/")[1]} ${r.minutes.toLocaleString()} min`)
             .join(", ")}${priv.length > 3 ? ", …" : ""}`;
   return (
-    <div className="space-y-1">
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-[13px]">
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-[13px]">
         <span className="min-w-0 [overflow-wrap:anywhere]">
-          <span className="text-fg">{o.owner}</span>
-          {o.kind && <span className="ml-1.5 text-[11.5px] text-fg-3">{o.kind === "Organization" ? "org" : "account"}</span>}
+          <span className="text-fg">{a.account}</span>
+          {a.kind && <span className="ml-1.5 text-[11.5px] text-fg-3">{a.kind === "Organization" ? "org" : "account"}</span>}
         </span>
-        <span className="flex items-center gap-3">
-          <span className="font-mono text-[12.5px] tabular-nums">
-            {o.minutes.toLocaleString()} min{pct !== null && <span className="text-fg-3"> · {Math.round(pct)}%</span>}
-          </span>
-          <label className="flex items-center gap-1.5 text-[11.5px] text-fg-3">
-            quota
-            <input
-              className="input w-24 py-1 text-right font-mono text-[12px] tabular-nums"
-              inputMode="numeric"
-              placeholder="none"
-              aria-label={`Monthly Actions quota of ${o.owner}, in minutes`}
-              value={draft}
-              disabled={save.busy}
-              onChange={(e) => setDraft(e.target.value)}
-              onBlur={commit}
-              onKeyDown={(e) => e.key === "Enter" && commit()}
-            />
-          </label>
+        <span className="font-mono text-[12.5px] tabular-nums">
+          {usageLine(a.minutes, a.dollars, inc)}
+          <span className="text-fg-3"> · {percentText(pct)}%</span>
         </span>
       </div>
-      {pct !== null && (
-        <div className="h-1.5 overflow-hidden rounded-full bg-ink-700">
-          <div className={cx("h-full rounded-full", quotaTone(pct))} style={{ width: `${Math.min(100, pct)}%` }} />
-        </div>
-      )}
+      <div className="h-1.5 overflow-hidden rounded-full bg-ink-700">
+        <div className={cx("h-full rounded-full", usageTone(pct))} style={{ width: `${Math.min(100, pct)}%` }} />
+      </div>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[11.5px] text-fg-3">
+        {inc.source === "github" ? (
+          <span className="chip text-[11px]">plan on GitHub: {planLabel(inc.plan)}</span>
+        ) : (
+          <select
+            className="input w-auto py-1 text-[12px]"
+            aria-label={`GitHub plan of ${a.account}`}
+            value={otherDraft !== null ? "other" : saved}
+            disabled={save.busy}
+            onChange={(e) => pick(e.target.value)}
+          >
+            <option value="">Plan not picked</option>
+            {plans.map((p) => (
+              <option key={p.plan} value={p.plan}>
+                {planLabel(p.plan)} ({p.minutes.toLocaleString()} min / ${p.dollars})
+              </option>
+            ))}
+            <option value="other">Other minutes</option>
+          </select>
+        )}
+        {showOther && inc.source !== "github" && (
+          <input
+            className="input w-24 py-1 text-right font-mono text-[12px] tabular-nums"
+            inputMode="numeric"
+            placeholder="minutes"
+            aria-label={`Included usage of ${a.account}, in minutes`}
+            value={draft}
+            disabled={save.busy}
+            autoFocus={otherDraft !== null}
+            onChange={(e) => setOtherDraft(e.target.value)}
+            onBlur={commit}
+            onKeyDown={(e) => e.key === "Enter" && commit()}
+          />
+        )}
+        {inc.source === "presumed" && <span className="chip text-[11px]">presumed plan: Free</span>}
+        <span>{resetLine(a.resets_at)}</span>
+        {limitLine(a.budget) && <span title="The org's Actions budget on GitHub">{limitLine(a.budget)}</span>}
+      </div>
       <p className="text-[11.5px] text-fg-3 [overflow-wrap:anywhere]">{where}</p>
+      {a.estimate && (
+        <p className="text-[11.5px] text-fg-3 [overflow-wrap:anywhere]">
+          Estimate. To see the real number and plan: <code className="font-mono text-fg-2">{ESTIMATE_COMMAND}</code>
+        </p>
+      )}
       {save.error && <ErrorLine error={save.error} />}
     </div>
   );
@@ -314,8 +370,8 @@ function Workspaces({ idleHours, onIdleHours }: { idleHours: number; onIdleHours
         {s && (
           <p className="text-[12.5px] text-fg-2">
             {s.sccache.installed
-              ? `Rust build cache (sccache, shared by agents): ${fmtBytes(s.sccache.bytes)} of ${fmtBytes(s.sccache.limit_bytes)}`
-              : "Rust build cache: sccache isn't installed. Install it with brew install sccache and agents share compiled Rust dependencies."}
+              ? `Rust build cache (sccache, shared by agents): ${fmtBytes(s.sccache.bytes)} of ${fmtBytes(s.sccache.limit_bytes)}. Off unless a project turns it on in its Project settings.`
+              : "Rust build cache: sccache isn't installed. Install it with brew install sccache, then turn it on in a project's Project settings."}
           </p>
         )}
         {err && <Callout tone="bad" icon={<TriangleAlert />}>{err}</Callout>}
@@ -772,6 +828,8 @@ export default function SettingsPage() {
         </SettingsCard>
 
         <Backups folder={draft.backup_dir ?? ""} onFolder={(v) => set("backup_dir", v)} folderErr={folderErr} />
+
+        <Handoffs value={draft.handoff_auto_approve ?? "low"} onChange={(v) => set("handoff_auto_approve", v)} />
 
         <Workspaces idleHours={draft.idle_timeout_hours ?? 4} onIdleHours={(v) => set("idle_timeout_hours", v)} />
 

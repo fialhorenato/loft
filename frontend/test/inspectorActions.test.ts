@@ -9,7 +9,7 @@ const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/"
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
 for (const k of ["HTMLElement", "Node", "Event"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
 // The memory list listens for server events; nothing is sent here.
-Object.assign(globalThis, { EventSource: class { close() {} } });
+Object.assign(globalThis, { EventSource: class { addEventListener() {} removeEventListener() {} close() {} } });
 
 let vite: ViteDevServer;
 let api: Record<string, (...a: unknown[]) => Promise<unknown>>;

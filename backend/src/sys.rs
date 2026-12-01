@@ -255,7 +255,9 @@ pub fn forward_slashes(p: &Path) -> String {
     if cfg!(windows) { s.replace('\\', "/") } else { s.into_owned() }
 }
 
-/// A program's name the way Windows matches one: lowercased, without `.exe` (`Node.EXE` is `node`).
+/// A program's name the way Windows matches one: lowercased, without `.exe` (`Node.EXE` is `node`). Used by
+/// processes/by_name.rs, which only Windows builds (and every OS tests).
+#[cfg(any(windows, test))]
 pub fn program_name(name: &str) -> String {
     let lower = name.to_lowercase();
     lower.strip_suffix(".exe").map(String::from).unwrap_or(lower)

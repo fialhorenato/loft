@@ -17,6 +17,8 @@ Object.assign(globalThis, {
     onopen = null;
     onerror = null;
     onmessage: ((m: { data: string }) => void) | null = null;
+    addEventListener() {}
+    removeEventListener() {}
     constructor() {
       stream = this;
     }

@@ -527,6 +527,8 @@ pub async fn merge(state: &AppState, id: &str, method: Option<&str>) -> Result<P
 /// Keep open PRs current so merges made elsewhere show up.
 pub async fn poller(state: AppState) {
     let mut tick = tokio::time::interval(POLL_EVERY);
+    // A hosted machine wakes from sleep with ticks missed: one poll then, not one per missed tick.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     github::as_source("prs", async {
         loop {
             tick.tick().await;

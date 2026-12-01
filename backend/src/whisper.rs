@@ -695,6 +695,14 @@ pub async fn engine_status(State(state): State<AppState>) -> Result<Json<Value>,
     })))
 }
 
+/// A hosted machine has voice built in and no checkout to rebuild.
+fn refuse_when_hosted(hosted: bool) -> Result<(), ApiError> {
+    if hosted {
+        return Err(ApiError(StatusCode::CONFLICT, "Voice is built into hosted machines: there is nothing to rebuild.".into()));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 pub struct EngineSet {
     on: bool,
@@ -706,6 +714,7 @@ pub async fn engine_set(State(state): State<AppState>, Json(p): Json<EngineSet>)
     if cfg!(target_os = "macos") {
         return Err(unsupported().unwrap());
     }
+    refuse_when_hosted(crate::hosted::on())?;
     // Claimed in one step, so a second request can't pass the same check while the tools are looked at.
     let Some(claim) = crate::updater::claim_voice(&state) else {
         return Err(ApiError(StatusCode::CONFLICT, "Loft is already rebuilding.".into()));
@@ -741,6 +750,12 @@ mod tests {
     use axum::http::{HeaderMap, header};
     use axum::response::IntoResponse;
     use axum::routing::get;
+
+    #[test]
+    fn a_hosted_machine_refuses_to_rebuild_for_voice() {
+        assert_eq!(refuse_when_hosted(true).unwrap_err().0, StatusCode::CONFLICT);
+        assert!(refuse_when_hosted(false).is_ok());
+    }
 
     /// A model server: `data` for `/file`, honouring `Range`, and remembering the Range it was asked for.
     async fn server(data: Vec<u8>) -> (String, Arc<Mutex<Vec<String>>>) {

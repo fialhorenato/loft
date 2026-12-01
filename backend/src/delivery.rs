@@ -2166,7 +2166,7 @@ fn past_grace(since: &str, grace: i64) -> bool {
 }
 
 /// Whether ticket `t` is submitted and waits for its CI.
-fn waits_for_ci(t: &DeliveryTicket) -> bool {
+pub(crate) fn waits_for_ci(t: &DeliveryTicket) -> bool {
     t.state == "review" && t.verdicts.get("ci").is_some_and(|v| v == "pending")
 }
 
@@ -2873,6 +2873,8 @@ async fn ready_ci_failed(state: &AppState, d: &Delivery, head: &str, names: &[St
 /// PR card's poll or spending an agent's run.
 pub async fn ci_poller(state: AppState) {
     let mut tick = tokio::time::interval(CI_EVERY);
+    // A hosted machine wakes from sleep with ticks missed: one look then, not one per missed tick.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     crate::github::as_source("delivery", async {
         loop {
             tick.tick().await;
@@ -4378,10 +4380,10 @@ pub(crate) fn done(state: &AppState, repo: &str, spec: i64) {
 }
 
 /// What a Delivery on GitHub spent on Actions, for its done summary: its jobs' time, and what that used up of the
-/// owner's included minutes when macOS or Windows jobs weigh more. None for a plan kept in Loft.
+/// Billing account's Included usage, in Linux minutes, when macOS or Windows jobs weigh more. None for a plan kept in Loft.
 pub(crate) fn minutes_line(d: &Delivery) -> Option<String> {
     let (n, w) = (crate::actions::total(&d.actions_runs), crate::actions::weighted_total(&d.actions_runs));
-    let weighted = if w > n { format!(" ({w} of the owner's included minutes: macOS jobs count 10×, Windows 2×)") } else { String::new() };
+    let weighted = if w > n { format!(" ({w} Linux minutes of the Billing account's Included usage: {})", crate::actions::weights_text()) } else { String::new() };
     (!d.local).then(|| format!("GitHub Actions: {n} min of jobs on its {} `{}`{weighted}.", branch_name(d), d.branch))
 }
 

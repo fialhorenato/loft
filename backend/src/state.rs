@@ -33,6 +33,8 @@ pub enum Event {
     /// The "needs you" list changed: its size, how many are urgent, how many of each the user hasn't seen
     /// (`new`, `new_urgent`: the counter), and the item ids.
     NeedsYou { count: u64, urgent: u64, new: u64, new_urgent: u64, ids: Vec<serde_json::Value> },
+    /// Hosted, in an org: a hand-off between copies of a shared agent changed (org.rs).
+    Handoffs,
 }
 
 /// Decision sent back to a blocked permission prompt.

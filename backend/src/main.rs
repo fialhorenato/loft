@@ -22,6 +22,8 @@ mod guard;
 mod herdr;
 #[cfg(windows)]
 mod job;
+mod hosted;
+mod org;
 mod kill_guard;
 mod chat_commands;
 mod login;
@@ -93,6 +95,11 @@ fn main() -> anyhow::Result<()> {
 fn api_routes() -> Router<AppState> {
     Router::new()
         .route("/info", get(api::info))
+        .route("/hosted/idle", get(hosted::idle))
+        .route("/hosted/org", get(org::info))
+        .route("/hosted/handoff", post(org::receive))
+        .route("/hosted/handoffs/{id}", post(org::decide))
+        .route("/agents/{id}/share", post(org::set_shared))
         .route("/update", get(api::update_status))
         .route("/usage", get(api::usage))
         .route("/claude/login", get(login::get))
@@ -199,8 +206,8 @@ fn api_routes() -> Router<AppState> {
         .route("/pull-requests/{id}/refresh", post(api::refresh_pull_request))
         .route("/pull-requests/{id}/merge", post(api::merge_pull_request))
         .route("/github/budget", get(github::budget))
-        .route("/actions/owners", get(actions::owners_get))
-        .route("/actions/owners/{owner}", put(actions::set_quota))
+        .route("/actions/accounts", get(actions::accounts_get))
+        .route("/actions/accounts/{account}", put(actions::set_plan))
         .route("/actions/project", get(actions::project))
         // Herdr UI: Loft's agents in the Herdr terminal multiplexer (herdr.rs, herdr/ at the root).
         .route("/herdr", get(herdr::status))
@@ -229,6 +236,8 @@ fn app(state: &AppState, dist: &std::path::Path) -> Router {
         // visits read and drive the API from their browser.
         .fallback_service(ServeDir::new(dist).fallback(ServeFile::new(dist.join("index.html"))))
         .layer(compression())
+        // Hosted, one Loft per member: only loft-gate and the member's own processes get in (org.rs).
+        .layer(axum::middleware::from_fn(org::require_instance))
         .with_state(state.clone())
 }
 
@@ -296,6 +305,8 @@ async fn serve() -> anyhow::Result<()> {
             tracing::warn!("GitHub settings migration: {e}");
         }
     }
+    // The cache that filled while sccache was on by default isn't trusted (#757).
+    sccache::reset_once(state.settings.dir()).await;
     // Before any run starts: the runs Deliveries were waiting on were lost with the last process.
     delivery::stall_lost_runs(&state);
     tokio::spawn(agents::scheduler(state.clone()));
@@ -306,26 +317,33 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(delivery::track_open_prs(state.clone()));
     tokio::spawn(agents::backfill_context(state.clone()));
     tokio::spawn(updater::clear_set_aside());
-    tokio::spawn(updater::updater(state.clone(), root.clone()));
+    // Hosted machines get new versions from the control plane, never by pulling and building on the machine.
+    if !hosted::on() {
+        tokio::spawn(updater::updater(state.clone(), root.clone()));
+    }
     tokio::spawn(system::sampler(state.clone()));
     tokio::spawn(grill::sweeper(state.clone()));
     tokio::spawn(needs_you::watcher(state.clone()));
     tokio::spawn(agents::quiet_watcher(state.clone()));
     tokio::spawn(processes::pruner(state.cfg.storage_dir.clone()));
-    if api::ON_MAC {
+    // macOS folder access belongs to a Mac, Tailscale's HTTPS name to the user's own machine; a hosted machine has neither.
+    if api::ON_MAC && !hosted::on() {
         tokio::spawn(mac_access::watcher(state.clone()));
     }
-    let port = state.cfg.port;
-    tokio::task::spawn_blocking(move || tailnet::check_https(port));
+    if !hosted::on() {
+        let port = state.cfg.port;
+        tokio::task::spawn_blocking(move || tailnet::check_https(port));
+    }
     tokio::spawn(mirror::poller(state.clone()));
     tokio::spawn(delivery::ci_poller(state.clone()));
     tokio::spawn(actions::poller(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(sweep::scheduler(state.clone()));
-    if api::ON_MAC {
+    if api::ON_MAC && !hosted::on() {
         tokio::spawn(simulator::tidier(state.clone()));
     }
     tokio::spawn(processes::idle_stopper(state.clone()));
+    tokio::spawn(org::syncer(state.clone()));
 
     // Serve the built frontend when present (production mode).
     let app = app(&state, &root.join("frontend").join("dist"));

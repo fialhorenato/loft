@@ -64,7 +64,7 @@ export function Who({ d, agentById }: { d: DeliverySummary | null; agentById: Ma
         const a = agentById.get(t.agent_id!);
         return (
           <div key={t.number} className="flex min-w-0 items-center gap-1.5">
-            {a && <Sticker avatar={a.avatar} lead={a.role === "lead"} size={16} />}
+            {a && <Sticker avatar={a.avatar} lead={a.role === "lead"} shared={!!a.shared_by} size={16} />}
             <span className="truncate"><span className="text-fg">{t.agent_name ?? "An agent"}</span> on #{t.number} {t.title}</span>
           </div>
         );
