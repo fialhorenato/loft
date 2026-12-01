@@ -774,11 +774,11 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     }
     /// One of the fixture's Clean items, in `/Users/me/loft/agent-local-storage`.
     private func cleanItem(_ agent: String, _ rel: String, _ kind: String, _ bytes: Int64, hoursAgo: Double, label: String = "", note: String = "",
-                           ticked: Bool = true, blocked: String = "", opens: Bool = false) -> CleanItem {
+                           ticked: Bool = true, blocked: String = "", opens: Bool = false, toCheck: Bool? = nil) -> CleanItem {
         let path = "/Users/me/loft/agent-local-storage/\(agent)/\(rel)"
         return CleanItem(agent: agent, path: path, rel: rel, name: String(rel.split(separator: "/").last ?? ""), kind: kind, bytes: bytes,
                          changed: Date().addingTimeInterval(-hoursAgo * 3600), command: rel.hasSuffix(".git") ? "" : "rm -rf \(path)", label: label, note: note,
-                         warning: ticked && (kind == "clone" || kind == "worktree") ? "may contain unpushed work" : "", ticked: ticked, blocked: blocked, opens: opens)
+                         warning: ticked && (kind == "clone" || kind == "worktree") ? "may contain unpushed work" : "", ticked: ticked, blocked: blocked, opens: opens, toCheck: toCheck)
     }
     private static let kept = "Kept: this is the agent's working copy. Its own build stays (e.g. backend/target or node_modules/), usually 1–5 GB, and the agent reuses it on its next build."
     public func cleanPreview(agentId: String?) async throws -> [CleanItem] {
@@ -787,8 +787,8 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         let items: [CleanItem] = [
             cleanItem("a2", "loft", "clone", 4_800_000_000, hoursAgo: 0.2, label: "main clone of loft", note: Self.kept, ticked: false, opens: true),
             cleanItem("a2", ".cargo-build", "build", 2_200_000_000, hoursAgo: 2.7),
-            cleanItem("a2", "loft-review", "clone", 1_900_000_000, hoursAgo: 216),
-            cleanItem("a2", "wt-253", "worktree", 730_000_000, hoursAgo: 216),
+            cleanItem("a2", "loft-review", "clone", 1_900_000_000, hoursAgo: 216, ticked: false, blocked: "Checking git…", toCheck: true),
+            cleanItem("a2", "wt-253", "worktree", 730_000_000, hoursAgo: 216, ticked: false, blocked: "Checking git…", toCheck: true),
             cleanItem("a2", "test-run.log", "file", 12_000_000, hoursAgo: 50),
             cleanItem("a2", "notes", "folder", 1_200_000, hoursAgo: 1, label: "reports and notes", ticked: false),
             cleanItem("a2", "uploads", "folder", 3_100_000, hoursAgo: 30, label: "chat attachments", ticked: false),

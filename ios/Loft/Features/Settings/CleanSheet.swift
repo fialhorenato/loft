@@ -32,7 +32,7 @@ struct CleanSheet: View {
     @State private var error: APIError?
     @State private var copied = false
     /// Check results by path; nil while checking. Each clone and worktree is checked once the list shows, 4 at a time,
-    /// and is ticked only when its check says safe.
+    /// and can be ticked only once its check says safe.
     @State private var checks: [String: GitCheck?] = [:]
     @State private var sort: CleanSort = .size
     /// What idle agents left running, by agent id, and the agent whose Stop them is working.
@@ -73,7 +73,8 @@ struct CleanSheet: View {
     private func load() async {
         do {
             if store.info?.supports(.leftProcesses) == true { left = (try? await store.leftRunning()) ?? [:] }
-            items = try await store.cleanPreview(agentId: nil)
+            // Clones come unchecked ("Checking git…"); `checkOnOpen` checks each.
+            items = CleanItem.unlockingToCheck(try await store.cleanPreview(agentId: nil))
             ticked = []
         } catch { self.error = APIError.from(error) }
     }
@@ -218,15 +219,22 @@ struct CleanSheet: View {
         .accessibilityIdentifier("cleanItem-\(i.rel)")
     }
 
+    /// What the check found, unless the Status line above already says it (a row left to check, not safe).
     @ViewBuilder
     private func checkLine(_ i: CleanItem) -> some View {
         switch checks[i.path] {
         case .some(.none):
-            HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Checking git…") }.font(.caption).foregroundStyle(.secondary)
+            if i.waitsForCheck {
+                ProgressView().controlSize(.mini)
+            } else {
+                HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Checking git…") }.font(.caption).foregroundStyle(.secondary)
+            }
         case .some(.some(let c)):
-            Text(c.text).font(.caption)
-                .foregroundStyle(c.state == "safe" ? Color.green : c.state == "unsafe" ? Theme.attentionInk : Color.secondary)
-                .accessibilityIdentifier("check-\(i.rel)")
+            if !i.waitsForCheck || c.state == "safe" {
+                Text(c.text).font(.caption)
+                    .foregroundStyle(c.state == "safe" ? Color.green : c.state == "unsafe" ? Theme.attentionInk : Color.secondary)
+                    .accessibilityIdentifier("check-\(i.rel)")
+            }
             checkButton("Check again", i)
         case .none:
             checkButton("Check", i)
@@ -244,12 +252,13 @@ struct CleanSheet: View {
 
     /// The Status line; a clone or worktree is deletable only once its check said safe.
     private func statusText(_ i: CleanItem) -> (text: String, color: Color) {
-        if i.status.locked { return (i.status.text, Theme.attentionInk) }
-        if !i.canCheck { return (i.status.text, .green) }
-        return i.tickable(after: checks[i.path] ?? nil) ? ("Deletable · checked", .green) : ("Check git first", .secondary)
+        let check = checks[i.path] ?? nil
+        let s = i.status(checking: checks[i.path] != nil && check == nil, check: check)
+        if s.locked || check.map({ $0.state != "safe" }) == true { return (s.text, Theme.attentionInk) }
+        return (s.text, i.tickable(after: check) ? .green : .secondary)
     }
 
-    /// The list comes without git: checks each clone and worktree it shows, 4 at a time, each row filling in as its result arrives.
+    /// The list comes without git (`defer=1`): checks each clone and worktree it shows, 4 at a time, each row filling in as its result arrives.
     private func checkOnOpen() async {
         let todo = (items ?? []).filter(\.checksOnOpen)
         for i in todo { checks[i.path] = .some(nil) }
@@ -273,8 +282,8 @@ struct CleanSheet: View {
             c = GitCheck(state: "unknown", lines: ["Can't check: \(APIError.from(error).localizedDescription)"])
         }
         checks[i.path] = .some(c)
-        // A safe check ticks the row; any other result unticks it.
-        tick(i.path, c.state == "safe")
+        // A safe check only unlocks the row (git-ignored files like `.env` go with a clone); any other result unticks it.
+        if c.state != "safe" { tick(i.path, false) }
     }
 
     private func open(_ i: CleanItem) {

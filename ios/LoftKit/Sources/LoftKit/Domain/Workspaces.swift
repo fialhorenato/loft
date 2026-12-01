@@ -65,6 +65,8 @@ public struct CleanItem: Codable, Hashable, Identifiable {
     public var blocked: String
     /// It opens up to its own folders.
     public var opens: Bool
+    /// With `defer=1`: a clone or worktree the preview ran no git on, locked "Checking git…" until Clean checks it.
+    public var toCheck: Bool?
     public var id: String { path }
     /// A main clone itself can't be ticked; the folders inside it can.
     public var canTick: Bool { blocked.isEmpty && !(opens && !label.isEmpty) }
@@ -80,11 +82,30 @@ public struct CleanItem: Codable, Hashable, Identifiable {
     }
     /// It gets a Check button: a clone or worktree (only top-level items are).
     public var canCheck: Bool { kind == "clone" || kind == "worktree" }
-    /// The list comes without git (#784): Clean checks this one as soon as it shows, showing "Checking git…" meanwhile.
-    public var checksOnOpen: Bool { canCheck && !status.locked }
-    /// Whether it may be ticked, given its check so far: a clone or worktree only once its check said safe.
+    /// A clone or worktree the preview (`defer=1`) ran no git on: it may be ticked only once Clean's check says safe.
+    public var waitsForCheck: Bool { toCheck == true && canCheck }
+    /// Clean checks this one as soon as the list shows.
+    public var checksOnOpen: Bool { waitsForCheck && !status.locked }
+    /// Whether it may be ticked, given its check so far: a clone or worktree left to check only once it said safe.
     public func tickable(after check: GitCheck?) -> Bool {
-        !status.locked && (!canCheck || check?.state == "safe")
+        !status.locked && (!waitsForCheck || check?.state == "safe")
+    }
+    /// The Status line given its check: "Checking git…" while it runs, "Deletable · checked" when safe, what the check
+    /// found otherwise, and "Check git first" before any. A locked item, or one the preview checked, keeps `status`.
+    public func status(checking: Bool, check: GitCheck?) -> (text: String, locked: Bool) {
+        if status.locked || !waitsForCheck { return status }
+        if checking { return ("Checking git…", false) }
+        guard let check else { return ("Check git first", false) }
+        return (check.state == "safe" ? "Deletable · checked" : check.lines.joined(separator: " · "), false)
+    }
+    /// The preview locks a clone until it is checked, for a client that doesn't check; Clean does, row by row, so it
+    /// takes the lock off and `tickable(after:)` waits for a safe check instead.
+    public static func unlockingToCheck(_ items: [CleanItem]) -> [CleanItem] {
+        items.map { i in
+            var i = i
+            if i.toCheck == true { i.blocked = "" }
+            return i
+        }
     }
 }
 
