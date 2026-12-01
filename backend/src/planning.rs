@@ -14,7 +14,7 @@ use crate::grill::IssueLink;
 use crate::state::AppState;
 
 /// An agent's role in its team, as stored in `Agent::role`, with how the user sees it.
-pub const ROLES: &[(&str, &str)] = &[("lead", "Lead"), ("dev", "Dev"), ("code_reviewer", "Code reviewer"), ("qa", "QA"), ("security", "Security"), ("custom", "Custom")];
+pub const ROLES: &[(&str, &str)] = &[("lead", "Lead"), ("dev", "Dev"), ("code_reviewer", "Code reviewer"), ("qa", "QA"), ("security", "Security"), ("designer", "Designer"), ("custom", "Custom")];
 
 /// The roles that implement a plan: the end-of-planning team check looks for each in the team.
 pub const TEAM_ROLES: &[&str] = &["dev", "code_reviewer", "qa", "security"];

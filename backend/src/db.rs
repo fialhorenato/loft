@@ -379,7 +379,7 @@ pub struct Agent {
     /// run of that Session, so saving a memory doesn't break the prompt cache. Clear and Compact drop it.
     #[serde(default)]
     pub memory_index: Option<String>,
-    /// What it does in its team: "lead", "dev", "code_reviewer", "qa", "security" or "custom"
+    /// What it does in its team: "lead", "dev", "code_reviewer", "qa", "security", "designer" or "custom"
     /// (`planning::ROLES`). A team (the agents sharing a group, `Agent::team`) has at most one Lead. Set from the
     /// template it came from; agents saved before these roles get one once at startup.
     #[serde(default)]
