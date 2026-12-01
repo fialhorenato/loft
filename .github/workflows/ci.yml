@@ -196,6 +196,10 @@ jobs:
           key: rust-release-${{ runner.os }}-${{ hashFiles('backend/Cargo.lock') }}
           restore-keys: rust-release-${{ runner.os }}-
 
+      # Quick, before the release builds: whether the build turns voice on (scripts/voice-feature.sh).
+      - name: Voice build flag
+        run: bash scripts/test-voice-feature.sh
+
       - name: setup.sh and start.sh
         run: bash scripts/test-setup.sh
 
