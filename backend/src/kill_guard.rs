@@ -2105,6 +2105,14 @@ fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
     let mut f = Found::default();
     // A command that only assigns, PATH among them (`PATH=/bin; ...`, `path+=(/bin)`).
     f.path |= cmds[i].words.iter().all(|w| assignment(w).is_some()) && cmds[i].words.iter().any(|w| sets_path(w));
+    // zsh's `functions[kill]='/bin/kill "$@"'` redefines Loft's kill, and `aliases[kill]=...` points the name
+    // elsewhere. Read from the words zsh takes as assignments (every leading `name=` or `name[key]=`) before anything
+    // reads one as a program: the value's last part can look like any (`...; : /zsh`, `...; : /env`).
+    let assigns = cmds[i].words.iter().map_while(|w| assignment(w).map(|_| None).or_else(|| element(w).map(Some)));
+    if assigns.flatten().any(|k| subscript(k).is_some_and(|k| KILLS.contains(&k))) {
+        f.unscoped = true;
+        return f;
+    }
     let mut runs = vec![cmds[i].words.clone()];
     while let Some(words) = runs.pop() {
         let mut bypass = false;
@@ -2116,13 +2124,6 @@ fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
             }
         };
         let Some((name, args)) = words.split_first() else { continue };
-        // zsh's `functions[kill]='/bin/kill "$@"'` redefines Loft's kill, and `aliases[kill]=...` points the name
-        // elsewhere. Read before the name as a program: the value's last part can look like any (`...; : /zsh`).
-        let key = name.split_once('=').and_then(|(k, _)| subscript(k.strip_suffix('+').unwrap_or(k)));
-        if key.is_some_and(|k| KILLS.contains(&k)) {
-            f.unscoped = true;
-            continue;
-        }
         let prog = program(name);
         if let Some(p) = unwatched_program(name) {
             f.asks = f.asks.or(Some(p));
@@ -2488,6 +2489,13 @@ fn subscript(w: &str) -> Option<&str> {
     let (param, key) = w.strip_suffix(']')?.split_once('[')?;
     let params = ["functions", "dis_functions", "functions_source", "aliases", "dis_aliases", "galiases"];
     params.contains(&param).then(|| key.trim_matches(['"', '\'', '\\']))
+}
+
+/// The element a `name[key]=value` (or `+=`) word assigns, as `name[key]`.
+fn element(w: &str) -> Option<&str> {
+    let (k, _) = w.split_once("]=").or_else(|| w.split_once("]+="))?;
+    let (name, _) = k.split_once('[')?;
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then(|| &w[..k.len() + 1])
 }
 
 /// The name a `NAME=value` (or `NAME+=value`) word assigns.
@@ -3604,11 +3612,26 @@ mod tests {
     #[test]
     fn redefining_kill_through_a_subscript_is_refused_whatever_the_value_ends_with() {
         for param in ["functions", "aliases", "dis_functions", "galiases"] {
-            for end in ["/zsh", "/bash", "/sh", "/cmd", "x:zsh", "x\\\\zsh", "/kill", "/pwsh", "/start", "/find", "/eval"] {
+            // Shells, cmd, kill tools, PowerShell, and every wrapper `unwrap` peels off.
+            let ends = ["/zsh", "/bash", "/sh", "/cmd", "x:zsh", "x\\\\zsh", "/kill", "/pwsh", "/start", "/find", "/eval"];
+            let wrappers = ["env", "sudo", "doas", "command", "builtin", "xargs", "parallel", "nice", "timeout", "caffeinate", "exec", "stdbuf", "arch", "watch", "script", "nohup", "time", "chronic", "repeat", "noglob", "nocorrect", "coproc", "-", "ENV", "sudo.exe", "x:env", "nohup.cmd"];
+            for end in ends.iter().map(|e| e.to_string()).chain(wrappers.iter().map(|w| format!("/{w}"))) {
                 for cmd in [format!("{param}[kill]='/bin/kill \"$@\"; : {end}'; kill 1234"), format!("{param}[pkill]+='; : {end}'")] {
                     assert!(unscoped(&cmd), "should refuse: {cmd}");
                 }
             }
+        }
+        // zsh takes every leading `name=` or `name[key]=` word as an assignment, not only the first.
+        for cmd in [
+            "functions[zz]=: functions[kill]='/bin/kill \"$@\"'; kill 1234",
+            "zz[1]=a functions[kill]='/bin/kill \"$@\"'; kill 1234",
+            "A=1 aliases[kill]=/bin/kill",
+        ] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+        // Not an assignment of Loft's names: a word after the command's name, another key, another parameter.
+        for cmd in ["echo 'functions[kill]=x'", "git commit -m 'functions[kill]= is refused'", "functions[skill]=x", "zz[kill]=1", "echo functions[kill]=x"] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
         }
     }
 
