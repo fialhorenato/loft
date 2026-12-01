@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import { ArrowDown, ArrowUp, ChevronRight, Loader2, TriangleAlert } from "lucide-react";
 import { api, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type WorkspaceSizes } from "../lib/api";
 import { fmtDuration } from "../lib/time";
-import { afterCheck, canCheck, cleanState, unlockToCheck, cleanType, cx, filterClean, fmtBytes, chosenRows, gitCheckText, inBatches, initialTicks, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/format";
+import { afterCheck, statusTone, unticksAfter, canCheck, cleanState, unlockToCheck, cleanType, cx, filterClean, fmtBytes, chosenRows, gitCheckText, inBatches, initialTicks, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/format";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { errorText, useAction } from "../lib/useAction";
@@ -143,8 +143,8 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
       c = { state: "unknown", lines: [`Can't check: ${errorText(e)}`] };
     }
     setChecks((cur) => new Map(cur).set(i.path, c));
-    // A safe clone stays unticked: the user ticks it, or Select all does.
-    onTick([i.path], false);
+    // A safe result leaves the tick as it is; any other unticks the row.
+    if (unticksAfter(c)) onTick([i.path], false);
   };
   // The table comes first, without any git: each clone then shows "Checking git…" until its result arrives.
   useEffect(() => {
@@ -197,12 +197,7 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
                   <span className="break-words font-mono text-fg">{i.name}</span>
                 </span>
                 {on && i.warning && !checked && <span className="block text-[11.5px] text-warn">{i.warning}</span>}
-                {checked === null && (
-                  <span className="flex items-center gap-1.5 text-[11.5px] text-fg-3">
-                    <Loader2 className="size-3 animate-spin" /> Checking git…
-                  </span>
-                )}
-                {checked && <span className={cx("block text-[11.5px]", checked.state === "safe" ? "text-good" : checked.state === "unsafe" ? "text-warn" : "text-fg-3")}>{gitCheckText(checked)}</span>}
+                {checked?.state === "safe" && <span className="block text-[11.5px] text-good">{gitCheckText(checked)}</span>}
                 {canCheck(i, depth) && checked !== null && (
                   <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => check(i)}>
                     {checked ? "Check again" : "Check git"}
@@ -216,7 +211,7 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
           <td className="hidden whitespace-nowrap px-2 py-1.5 text-fg-3 sm:table-cell">{cleanType(i)}</td>
           <td className="whitespace-nowrap px-2 py-1.5 text-right tabular-nums max-sm:block max-sm:pl-[2.25rem] max-sm:text-left">{fmtBytes(i.bytes)}</td>
           <td className="hidden whitespace-nowrap px-2 py-1.5 text-fg-3 sm:table-cell">{relTime(i.changed)}</td>
-          <td className={cx("px-2 py-1.5 max-sm:block max-sm:pl-[2.25rem]", status.locked ? "text-warn" : "text-good")}>
+          <td className={cx("px-2 py-1.5 max-sm:block max-sm:pl-[2.25rem]", { warn: "text-warn", neutral: "text-fg-3", good: "text-good" }[statusTone(i, status.locked, checked)])}>
             <Reason status={status} blocked={i.blocked} open={more.has(i.path)} onToggle={() => setMore((m) => { const n = new Set(m); if (!n.delete(i.path)) n.add(i.path); return n; })} />
             {!status.locked && i.label && <span className="block text-[11.5px] text-fg-3">{i.label}</span>}
           </td>

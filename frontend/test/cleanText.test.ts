@@ -1,7 +1,7 @@
 // Run with `pnpm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { afterCheck, chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, gitCheckText, oneLine, shownCommand } from "../src/lib/format.ts";
+import { afterCheck, statusTone, unticksAfter, chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, gitCheckText, oneLine, shownCommand } from "../src/lib/format.ts";
 
 const item = (o: Partial<{ label: string; blocked: string; opens: boolean; ticked: boolean; to_check: boolean; path: string }> = {}) => ({
   agent: "a", path: "/s/a/loft", rel: "loft", name: "loft", kind: "clone" as const, bytes: 1, changed: "", command: "rm -rf /s/a/loft",
@@ -180,4 +180,17 @@ test("a main clone found safe becomes selectable and tickable; before, or when u
   assert.equal(afterCheck(main, { state: "unsafe", lines: [] }), main);
   assert.equal(afterCheck(main, null), main);
   assert.equal(afterCheck(main), main);
+});
+
+test("a safe check result leaves the user's tick alone; only another result unticks; Status is warn, neutral or good", () => {
+  assert.equal(unticksAfter({ state: "safe", lines: [] }), false);
+  assert.equal(unticksAfter({ state: "unsafe", lines: [] }), true);
+  assert.equal(unticksAfter({ state: "unknown", lines: [] }), true);
+  const clone = item({});
+  const log = { ...item(), kind: "file" as const };
+  assert.equal(statusTone(clone, true), "warn");
+  assert.equal(statusTone(clone, false, null), "neutral");
+  assert.equal(statusTone(clone, false, { state: "unsafe", lines: [] }), "neutral");
+  assert.equal(statusTone(clone, false, { state: "safe", lines: [] }), "good");
+  assert.equal(statusTone(log, false), "good");
 });
