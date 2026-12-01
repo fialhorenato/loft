@@ -89,6 +89,12 @@ export function gitCheckText(c: GitCheck): string {
   return `${c.state === "safe" ? "✅" : c.state === "unsafe" ? "⚠️" : "❔"} ${c.lines.join(" · ")}`;
 }
 
+/** Clean: the preview locks a clone ("Checking git…", `to_check`) until it is checked, for a client that doesn't check;
+ * this page does, row by row, so it takes the lock off and `selectable` waits for a safe check instead. */
+export function unlockToCheck(items: CleanItem[]): CleanItem[] {
+  return items.map((i) => (i.to_check ? { ...i, blocked: "" } : i));
+}
+
 /** Clean: a log line, past tense like its header: "Removed /path (2.2 GB)" or "failed /path: why". */
 export function cleanLineText(l: CleanLog["lines"][number]): string {
   if (l.done) return l.error ? `failed: ${l.done} ${l.rel}: ${l.error}` : `${l.done} ${l.rel}${l.bytes ? ` (${fmtBytes(l.bytes)})` : ""}`;
@@ -103,17 +109,19 @@ export function cleanStatus(i: CleanItem, depth: number): { text: string; locked
   return { text: "Deletable", locked: false };
 }
 
-/** Clean's Status once git is known: a clone or worktree is "Deletable · checked" only after a clean Check, and says
- * "Check git first" until then. Locked items and plain folders keep `cleanStatus`. */
+/** Clean's Status once git is known: a clone or worktree is "Deletable · checked" only after a clean Check; it says
+ * "Checking git…" while the check runs, what the check found when it isn't safe, and "Check git first" before any. Locked items and plain folders keep `cleanStatus`. */
 export function cleanState(i: CleanItem, depth: number, check?: GitCheck | null): { text: string; locked: boolean } {
   const s = cleanStatus(i, depth);
   if (s.locked || !canCheck(i, depth)) return s;
-  return { text: check?.state === "safe" ? "Deletable · checked" : "Check git first", locked: false };
+  if (check === null) return { text: "Checking git…", locked: false };
+  if (!check) return { text: "Check git first", locked: false };
+  return { text: check.state === "safe" ? "Deletable · checked" : check.lines.join(" · "), locked: false };
 }
 
 /** Clean's select all: the visible rows that may be ticked (not locked, and a clone only once checked safe). */
 export function selectable(items: CleanItem[], checks: Map<string, GitCheck | null>): CleanItem[] {
-  return items.filter((i) => !cleanStatus(i, 0).locked && (!canCheck(i, 0) || checks.get(i.path)?.state === "safe"));
+  return items.filter((i) => !cleanStatus(i, 0).locked && tickable(i, checks.get(i.path)));
 }
 
 /** Clean's starting ticks: what the API marks ticked (test output, closed scratch) and the table may tick. A clone
@@ -122,10 +130,9 @@ export function initialTicks(items: CleanItem[]): Set<string> {
   return new Set(items.filter((i) => i.ticked && !cleanStatus(i, 0).locked && !canCheck(i, 0)).map((i) => i.path));
 }
 
-/** Whether a finished Check leaves the row ticked: only "safe" does, so a re-check that finds unpushed work, or can't
- * tell, unticks it. */
-export function ticksAfter(c: GitCheck): boolean {
-  return c.state === "safe";
+/** Whether a clone's checkbox can be used: only once its Check found it safe (not while it runs, not when unsafe). */
+export function tickable(i: CleanItem, check?: GitCheck | null): boolean {
+  return !canCheck(i, 0) || check?.state === "safe";
 }
 
 /** What Delete selected removes: the ticked rows the table shows, and the folders opened inside them. A row the
