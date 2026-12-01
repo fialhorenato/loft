@@ -772,7 +772,10 @@ pub async fn accounts_get(State(state): State<AppState>) -> Json<Value> {
 /// account's month after it. A plan read from GitHub comes before the pick.
 pub async fn set_plan(State(state): State<AppState>, Path(account): Path<String>, Json(body): Json<Value>) -> ApiResult<Value> {
     let account = account.trim();
-    if account.is_empty() || account.len() > 39 || !account.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+    // Only an account the list shows: any other name would save a row nothing ever lists or deletes.
+    let now = Utc::now();
+    let listed = months(&state, now).iter().any(|u| u.account == account) || known_repos(&state).await.iter().any(|r| account_of(r) == account);
+    if !listed {
         return Err(bad(format!("`{account}` isn't a GitHub account or org.")));
     }
     // Only an explicit null forgets the pick: a body without `plan` (an old `{ "quota": n }`) is a mistake.
@@ -787,7 +790,6 @@ pub async fn set_plan(State(state): State<AppState>, Path(account): Path<String>
         },
         _ => return Err(bad("The plan is `free`, `team`, `enterprise`, `other` with its `minutes`, or null to presume Free.")),
     };
-    let now = Utc::now();
     let mut a = accounts(&state).remove(account).unwrap_or_default();
     a.plan = plan;
     save_account(&state, account, &a);
@@ -1027,6 +1029,9 @@ mod tests {
         assert_eq!(quota(&st, "acme", json!(0)).await.unwrap_err().0, axum::http::StatusCode::BAD_REQUEST);
         assert_eq!(pick(&st, "acme", json!({ "plan": "business" })).await.unwrap_err().1, "The plan is `free`, `team`, `enterprise`, `other` with its `minutes`, or null to presume Free.");
         assert_eq!(quota(&st, "acme/../x", json!(10)).await.unwrap_err().1, "`acme/../x` isn't a GitHub account or org.");
+        // A well-formed name Loft doesn't list is refused too, and saves no row.
+        assert_eq!(quota(&st, "stranger", json!(10)).await.unwrap_err(), (axum::http::StatusCode::BAD_REQUEST, "`stranger` isn't a GitHub account or org.".to_string()));
+        assert!(!accounts(&st).contains_key("stranger"));
         let v = quota(&st, "acme", json!(10)).await.unwrap();
         assert_eq!(account(&v, "acme")["included"], json!({ "plan": "other", "minutes": 10, "dollars": 0.06, "source": "chosen" }));
         let id70 = format!("actions_quota:acme:{month}:70");
@@ -1560,6 +1565,8 @@ mod tests {
         let st = crate::tasks::tests::state();
         let fake = crate::github::tests::own_fake(&st);
         project(&st, "app", Some("https://github.com/plans/app"));
+        // An account of a repo Loft knows is listed before any repo of it is read.
+        project(&st, "far", Some("https://github.com/elsewhere/far"));
         repo_on(&fake, "plans/app", true, "Organization", &[(1, &[600])]);
         fake.route("GET", "/organizations/plans/settings/billing/usage/summary", 403, json!({ "message": "Must have admin rights" }));
         follow(&st, Utc::now()).await;
@@ -1631,6 +1638,7 @@ mod tests {
     #[tokio::test]
     async fn each_billing_account_says_when_its_included_usage_resets() {
         let st = crate::tasks::tests::state();
+        project(&st, "api", Some("https://github.com/acme/api"));
         pick(&st, "acme", json!({ "plan": "team" })).await.unwrap();
         let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
         let v = months_json(&st, at("2026-12-31T22:00:00Z"));
