@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { RotateCw, TriangleAlert } from "lucide-react";
-import { api, type ActionsOwner, type ActionsOwners, type AgentDevice, type AgentsSummary, type BackupStatus, type CleanLog, type CleanSkip, type GithubBudget, type WorkspaceSizes, type Settings, type SettingsView } from "../lib/api";
-import { monthName, parseQuota, quotaPercent, quotaTone } from "../lib/actionsQuota";
+import { api, type ActionsAccount, type ActionsAccounts, type AgentDevice, type AgentsSummary, type BackupStatus, type CleanLog, type CleanSkip, type GithubBudget, type WorkspaceSizes, type Settings, type SettingsView } from "../lib/api";
+import { ESTIMATE_COMMAND, limitLine, monthName, parseMinutes, planLabel, percentText, resetLine, usageLine, usagePercent, usageTone, type PlanName } from "../lib/includedUsage";
 import { exactDollars } from "../lib/usage";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { PushSettings } from "./PushSettings";
@@ -22,9 +22,11 @@ import { ClaudeLoginSection } from "./ClaudeLogin";
 import { HerdrSetup } from "./HerdrSetup";
 import { cleanLineText, cx, fmtBytes, oneLine } from "../lib/format";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
-import { comboFromEvent, FIXED, formatCombo, isReserved, loadCombos, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
+import { comboFromEvent, fixedShortcuts, formatCombo, isReserved, loadCombos, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
 import { Keys } from "../components/Shortcuts";
 import { usePoll } from "../hooks/usePoll";
+import { useMachine, useOffered } from "../hooks/useOffered";
+import type { MacOnly } from "../lib/platform";
 import { useWhisper } from "../hooks/voice";
 import { sectionTitle } from "../lib/voiceSetup";
 import { useOrg, type RiskLimit } from "../lib/org";
@@ -78,7 +80,7 @@ const SOURCE_LABELS: Record<string, string> = {
 };
 
 /** What's left of GitHub's hourly limit (shared with the agents' own `gh`), where Loft's requests went, and each
- *  owner's Actions minutes this month against its quota. */
+ *  Billing account's Actions minutes this month against its Included usage. */
 function GithubUsage() {
   const [b, setB] = useState<GithubBudget | null>(null);
   usePoll(() => api.githubBudget().then(setB).catch(() => {}), 15_000);
@@ -125,7 +127,7 @@ function GithubUsage() {
           )}
         </div>
       )}
-      <ActionsQuotas />
+      <IncludedUsages />
     </SettingsCard>
   );
 }
@@ -149,14 +151,15 @@ function WorkflowScope({ scopes }: { scopes?: string[] | null }) {
   );
 }
 
-/** Each owner's GitHub Actions minutes this month, with its quota to edit: Needs you warns at 70% and 90% of it. */
-function ActionsQuotas() {
-  const [v, setV] = useState<ActionsOwners | null>(null);
+/** Each Billing account's GitHub Actions minutes this month against its Included usage, with its plan to pick: Needs
+ *  you warns at 70%, 90% and 100% of it, picked or presumed. */
+function IncludedUsages() {
+  const [v, setV] = useState<ActionsAccounts | null>(null);
   const [err, setErr] = useState<string | null>(null);
   usePoll(
     () =>
       api
-        .actionsOwners()
+        .actionsAccounts()
         .then((v) => (setV(v), setErr(null)))
         .catch((e) => setErr(errorText(e))),
     60_000,
@@ -166,31 +169,41 @@ function ActionsQuotas() {
       <div className="eyebrow">Actions minutes{v ? ` · ${monthName(v.month)}` : ""}</div>
       {err && !v && <ErrorLine error={err} />}
       {!v && !err && <div className="skeleton h-12 rounded-xl" />}
-      {v && v.owners.length === 0 && <p className="text-[12.5px] text-fg-3">No repo on GitHub read yet: Loft reads each project's repo every 15 minutes.</p>}
-      {v?.owners.map((o) => <OwnerQuota key={o.owner} o={o} onSaved={setV} />)}
+      {v && v.accounts.length === 0 && <p className="text-[12.5px] text-fg-3">No repo on GitHub read yet: Loft reads each project's repo every 15 minutes.</p>}
+      {v?.accounts.map((a) => <AccountUsage key={a.account} a={a} plans={v.plans ?? []} onSaved={setV} />)}
       <p className="text-[11.5px] text-fg-3">
-        Per org or account: the sum of its private repos Loft knows, each job rounded up to the minute (public repos are free) and weighted as GitHub uses up included minutes (macOS jobs 10×, Windows 2×), or the org's own billed minutes when the token has <code className="font-mono">admin:org</code>. At 70% and 90% of a quota,
-        Needs you tells you, once a month.
+        Per Billing account (the org or account that owns the repos), in minutes of GitHub's Linux runner{v?.linux_dollars_per_minute ? ` ($${v.linux_dollars_per_minute} each)` : ""}: the sum of its private repos Loft knows, each job rounded up to the minute (public repos are free) and weighted as GitHub uses up Included usage, by each runner's price over Linux's ({v?.weights ? `${v.weights}; ` : ""}self-hosted and skipped jobs none), or the org's own billed minutes when the token has <code className="font-mono">admin:org</code>.
+        The Included usage comes from the plan GitHub says when the token may read it (<code className="font-mono">admin:org</code> on an org you own, <code className="font-mono">read:user</code> for your own account), else the plan you pick, Free until you do, and resets at 00:00 UTC on the 1st. At 70%, 90% and 100% of it, Needs you tells you, once a month each, with a link to the Billing account's billing on GitHub. When the token may read an org's budgets (an org admin or billing manager), its Actions budget says what happens once it's used up: the CI stops, or GitHub charges up to the budget.
       </p>
     </div>
   );
 }
 
-function OwnerQuota({ o, onSaved }: { o: ActionsOwner; onSaved: (v: ActionsOwners) => void }) {
-  const saved = o.quota === null ? "" : String(o.quota);
-  const [draft, setDraft] = useState(saved);
-  useEffect(() => setDraft(saved), [saved]);
+function AccountUsage({ a, plans, onSaved }: { a: ActionsAccount; plans: NonNullable<ActionsAccounts["plans"]>; onSaved: (v: ActionsAccounts) => void }) {
+  const inc = a.included;
+  const saved: PlanName | "" = inc.source === "chosen" ? inc.plan : "";
+  const savedMinutes = inc.plan === "other" && inc.source === "chosen" ? String(inc.minutes) : "";
+  // `other` picked but its minutes not saved yet.
+  const [otherDraft, setOtherDraft] = useState<string | null>(null);
+  useEffect(() => setOtherDraft(null), [saved, savedMinutes]);
   const save = useAction();
-  const commit = () => {
-    const q = parseQuota(draft);
-    if (q === undefined) return setDraft(saved);
-    if (q === o.quota) return setDraft(saved);
-    save.run(async () => onSaved(await api.setActionsQuota(o.owner, q)));
+  const showOther = otherDraft !== null || saved === "other";
+  const pick = (plan: string) => {
+    // Left empty: clicking away without typing keeps the plan as it was.
+    if (plan === "other") return setOtherDraft(savedMinutes);
+    setOtherDraft(null);
+    save.run(async () => onSaved(await api.setActionsPlan(a.account, plan === "" ? null : { plan: plan as Exclude<PlanName, "other"> })));
   };
-  const pct = quotaPercent(o.minutes, o.quota);
-  const priv = o.repos.filter((r) => r.private).sort((a, b) => b.minutes - a.minutes);
+  const draft = otherDraft ?? savedMinutes;
+  const commit = () => {
+    const minutes = parseMinutes(draft);
+    if (minutes === undefined || (saved === "other" && String(minutes) === savedMinutes)) return setOtherDraft(null);
+    save.run(async () => onSaved(await api.setActionsPlan(a.account, { plan: "other", minutes })));
+  };
+  const pct = usagePercent(a.minutes, inc.minutes);
+  const priv = a.repos.filter((r) => r.private).sort((x, y) => y.minutes - x.minutes);
   const where =
-    o.source === "billing"
+    a.source === "billing"
       ? "As GitHub bills the org"
       : priv.length === 0
         ? "No private repo Loft knows"
@@ -199,38 +212,64 @@ function OwnerQuota({ o, onSaved }: { o: ActionsOwner; onSaved: (v: ActionsOwner
             .map((r) => `${r.repo.split("/")[1]} ${r.minutes.toLocaleString()} min`)
             .join(", ")}${priv.length > 3 ? ", …" : ""}`;
   return (
-    <div className="space-y-1">
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-[13px]">
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-[13px]">
         <span className="min-w-0 [overflow-wrap:anywhere]">
-          <span className="text-fg">{o.owner}</span>
-          {o.kind && <span className="ml-1.5 text-[11.5px] text-fg-3">{o.kind === "Organization" ? "org" : "account"}</span>}
+          <span className="text-fg">{a.account}</span>
+          {a.kind && <span className="ml-1.5 text-[11.5px] text-fg-3">{a.kind === "Organization" ? "org" : "account"}</span>}
         </span>
-        <span className="flex items-center gap-3">
-          <span className="font-mono text-[12.5px] tabular-nums">
-            {o.minutes.toLocaleString()} min{pct !== null && <span className="text-fg-3"> · {Math.round(pct)}%</span>}
-          </span>
-          <label className="flex items-center gap-1.5 text-[11.5px] text-fg-3">
-            quota
-            <input
-              className="input w-24 py-1 text-right font-mono text-[12px] tabular-nums"
-              inputMode="numeric"
-              placeholder="none"
-              aria-label={`Monthly Actions quota of ${o.owner}, in minutes`}
-              value={draft}
-              disabled={save.busy}
-              onChange={(e) => setDraft(e.target.value)}
-              onBlur={commit}
-              onKeyDown={(e) => e.key === "Enter" && commit()}
-            />
-          </label>
+        <span className="font-mono text-[12.5px] tabular-nums">
+          {usageLine(a.minutes, a.dollars, inc)}
+          <span className="text-fg-3"> · {percentText(pct)}%</span>
         </span>
       </div>
-      {pct !== null && (
-        <div className="h-1.5 overflow-hidden rounded-full bg-ink-700">
-          <div className={cx("h-full rounded-full", quotaTone(pct))} style={{ width: `${Math.min(100, pct)}%` }} />
-        </div>
-      )}
+      <div className="h-1.5 overflow-hidden rounded-full bg-ink-700">
+        <div className={cx("h-full rounded-full", usageTone(pct))} style={{ width: `${Math.min(100, pct)}%` }} />
+      </div>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[11.5px] text-fg-3">
+        {inc.source === "github" ? (
+          <span className="chip text-[11px]">plan on GitHub: {planLabel(inc.plan)}</span>
+        ) : (
+          <select
+            className="input w-auto py-1 text-[12px]"
+            aria-label={`GitHub plan of ${a.account}`}
+            value={otherDraft !== null ? "other" : saved}
+            disabled={save.busy}
+            onChange={(e) => pick(e.target.value)}
+          >
+            <option value="">Plan not picked</option>
+            {plans.map((p) => (
+              <option key={p.plan} value={p.plan}>
+                {planLabel(p.plan)} ({p.minutes.toLocaleString()} min / ${p.dollars})
+              </option>
+            ))}
+            <option value="other">Other minutes</option>
+          </select>
+        )}
+        {showOther && inc.source !== "github" && (
+          <input
+            className="input w-24 py-1 text-right font-mono text-[12px] tabular-nums"
+            inputMode="numeric"
+            placeholder="minutes"
+            aria-label={`Included usage of ${a.account}, in minutes`}
+            value={draft}
+            disabled={save.busy}
+            autoFocus={otherDraft !== null}
+            onChange={(e) => setOtherDraft(e.target.value)}
+            onBlur={commit}
+            onKeyDown={(e) => e.key === "Enter" && commit()}
+          />
+        )}
+        {inc.source === "presumed" && <span className="chip text-[11px]">presumed plan: Free</span>}
+        <span>{resetLine(a.resets_at)}</span>
+        {limitLine(a.budget) && <span title="The org's Actions budget on GitHub">{limitLine(a.budget)}</span>}
+      </div>
       <p className="text-[11.5px] text-fg-3 [overflow-wrap:anywhere]">{where}</p>
+      {a.estimate && (
+        <p className="text-[11.5px] text-fg-3 [overflow-wrap:anywhere]">
+          Estimate. To see the real number and plan: <code className="font-mono text-fg-2">{ESTIMATE_COMMAND}</code>
+        </p>
+      )}
       {save.error && <ErrorLine error={save.error} />}
     </div>
   );
@@ -240,6 +279,7 @@ const chip = (on: boolean) => cx("chip text-[12px]", on && "border-accent/40 tex
 
 /** Backups of Loft's database: the folder (saved with the other settings), the last backup, its error, and Back up now. */
 function Backups({ folder, onFolder, folderErr }: { folder: string; onFolder: (v: string) => void; folderErr: string | null }) {
+  const mac = useMachine();
   const [s, setS] = useState<BackupStatus | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const backUp = useAction();
@@ -281,16 +321,16 @@ function Backups({ folder, onFolder, folderErr }: { folder: string; onFolder: (v
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <button type="button" className={chip(folder === "")} aria-pressed={folder === ""} onClick={() => onFolder("")}>This Mac</button>
+          <button type="button" className={chip(folder === "")} aria-pressed={folder === ""} onClick={() => onFolder("")}>This {mac}</button>
           {s?.icloud && <button type="button" className={chip(folder === s.icloud)} aria-pressed={folder === s.icloud} onClick={() => onFolder(s.icloud!)}>iCloud Drive</button>}
         </div>
         {s?.icloud && folder === s.icloud && (
           <Callout tone="warn" icon={<TriangleAlert />}>
-            Backups in iCloud Drive leave this Mac: all your chats and your GitHub token are then stored by Apple. Save to use it.
+            Backups in iCloud Drive leave this {mac}: all your chats and your GitHub token are then stored by Apple. Save to use it.
           </Callout>
         )}
-        <Field label="Backups folder" hint="Loft backs up its database and settings once a day." help="Backups are owner-only; Loft keeps 7 daily and 4 weekly ones. Point the folder at an external disk to survive this Mac's disk. A cloud folder like iCloud Drive sends your chats and GitHub token off this Mac. To restore, see docs/backups.md.">
-          {(id) => <input id={id} className="input font-mono" placeholder={s?.dir ?? "~/Library/Application Support/Loft/backups"} value={folder} onChange={(e) => onFolder(e.target.value)} />}
+        <Field label="Backups folder" hint="Loft backs up its database and settings once a day." help={`Backups are owner-only; Loft keeps 7 daily and 4 weekly ones. Point the folder at an external disk to survive this ${mac}'s disk. A cloud folder like iCloud Drive sends your chats and GitHub token off this ${mac}. To restore, see docs/backups.md.`}>
+          {(id) => <input id={id} className="input font-mono" placeholder={s?.dir ?? ""} value={folder} onChange={(e) => onFolder(e.target.value)} />}
         </Field>
         {folderErr && <p className="text-[12.5px] text-bad [overflow-wrap:anywhere]">{folderErr}</p>}
     </SettingsCard>
@@ -487,6 +527,7 @@ function Spend() {
 
 /** The keyboard shortcuts: ⌘K and ⌘J can be recorded anew or reset, kept in this browser and used at once (no Save needed); the rest are fixed. */
 function ShortcutSettings() {
+  const offers = useOffered();
   const [combos, setCombos] = useState(loadCombos);
   const [listening, setListening] = useState<Rebindable | null>(null);
   const [hint, setHint] = useState<string | null>(null);
@@ -541,7 +582,7 @@ function ShortcutSettings() {
         {hint ?? "These two work from any page, even while typing. Press Record, then the new keys; they need ⌘, Ctrl or Alt. Kept in this browser."}
       </span>
       <ul className="space-y-2 border-t border-line pt-3">
-        {FIXED.map((f) => (
+        {fixedShortcuts(offers).map((f) => (
           <li key={f.keys} className="flex items-center justify-between gap-3 text-[13px]">
             <span className="min-w-0 text-fg-2">{f.label}</span>
             <Keys keys={f.keys} />
@@ -560,6 +601,9 @@ const SECTIONS = [
   ["herdr", "Herdr UI"], ["push", "Push notifications"], ["https", "Https on the tailnet"], ["voice", "Voice on this Mac"],
   ["claude-login", "Claude login"], ["mac-access", "Mac access"],
 ] as const;
+
+/** The cards that are Mac-only features: listed only where the server offers the feature, like the cards themselves. */
+const MAC_ONLY_CARDS: Partial<Record<(typeof SECTIONS)[number][0], MacOnly>> = { navigation: "simulator", herdr: "herdr", voice: "voice", "mac-access": "mac_access" };
 
 const goTo = (id: string) => {
   document.getElementById(id)?.scrollIntoView({ block: "start" });
@@ -610,7 +654,12 @@ function useCardInView(ready: boolean) {
 }
 
 export default function SettingsPage() {
-
+  const offers = useOffered();
+  const mac = useMachine();
+  const sections = SECTIONS.filter(([id]) => {
+    const feature = MAC_ONLY_CARDS[id];
+    return !feature || offers[feature];
+  });
   const [view, setView] = useState<SettingsView | null>(null);
   const [draft, setDraft] = useState<Settings | null>(null);
   // Write-only: undefined keeps the saved token, "" clears it.
@@ -639,7 +688,7 @@ export default function SettingsPage() {
   const { current: inView, pin } = useCardInView(!!view && !!draft);
   // Windows and Linux transcribe voice on the machine, a Mac with Apple's model: the card is titled to match.
   const onThisMachine = !!useWhisper().whisper;
-  const sections = SECTIONS.map(([id, title]) => [id, sectionTitle(id, title, onThisMachine)] as const);
+  const titled = sections.map(([id, title]) => [id, sectionTitle(id, title, onThisMachine)] as const);
 
   if (!view || !draft) {
     return <div className="mx-auto max-w-3xl px-5 py-8">{err ? <ErrorLine error={err} /> : <div className="skeleton h-96 rounded-2xl" />}</div>;
@@ -698,7 +747,7 @@ export default function SettingsPage() {
         <nav aria-label="On this page" className="hidden lg:block">
           <div className="sticky top-6 space-y-0.5">
             <span className="eyebrow block px-2.5 pb-2">On this page</span>
-            {sections.map(([id, title]) => (
+            {titled.map(([id, title]) => (
               <a
                 key={id}
                 href={`#${id}`}
@@ -721,7 +770,7 @@ export default function SettingsPage() {
             onChange={(e) => e.target.value && (goTo(e.target.value), pin(e.target.value))}
           >
             <option value="">Jump to…</option>
-            {sections.map(([id, title]) => <option key={id} value={id}>{title}</option>)}
+            {titled.map(([id, title]) => <option key={id} value={id}>{title}</option>)}
           </select>
         </div>
 
@@ -753,7 +802,7 @@ export default function SettingsPage() {
           <Field label="Claude command" hint="What agents run.">
             {(id) => <input id={id} className="input font-mono" value={draft.claude_bin} onChange={(e) => set("claude_bin", e.target.value)} />}
           </Field>
-          <Field label="SSH host" hint="Leave empty if you only use Loft on this Mac." help="How other machines reach this one, e.g. loft. /code from them then opens VS Code over Remote-SSH (VS Code only).">
+          <Field label="SSH host" hint={`Leave empty if you only use Loft on this ${mac}.`} help="How other machines reach this one, e.g. loft. /code from them then opens VS Code over Remote-SSH (VS Code only).">
             {(id) => <input id={id} className="input font-mono" placeholder="none" value={draft.ssh_host} onChange={(e) => set("ssh_host", e.target.value)} />}
           </Field>
           <Field label="GitHub token" hint={view.github_token_set ? "A token is saved. Type a new one to replace it." : "Needed for private repos and merging PRs."} help={view.github_token_set ? undefined : "Without one, Loft uses gh auth token."}>
@@ -805,29 +854,31 @@ export default function SettingsPage() {
           />
         </SettingsCard>
 
-        <SettingsCard id="navigation" title="Navigation">
-          <Toggle
-            on={draft.show_simulator}
-            onChange={(v) => set("show_simulator", v)}
-            label="Show Simulator"
-            hint="Adds a tab to view and control a booted iOS Simulator on this Mac."
-          />
-        </SettingsCard>
+        {offers.simulator && (
+          <SettingsCard id="navigation" title="Navigation">
+            <Toggle
+              on={draft.show_simulator}
+              onChange={(v) => set("show_simulator", v)}
+              label="Show Simulator"
+              hint="Adds a tab to view and control a booted iOS Simulator on this Mac."
+            />
+          </SettingsCard>
+        )}
 
         <SettingsCard id="shortcuts" title="Keyboard shortcuts">
           <ShortcutSettings />
         </SettingsCard>
 
-        <HerdrSetup />
+        {offers.herdr && <HerdrSetup />}
 
         <PushSettings />
 
         <HttpsAccess />
-        <VoiceOnThisMac />
+        {offers.voice && <VoiceOnThisMac />}
 
         <ClaudeLoginSection />
 
-        <MacAccess />
+        {offers.mac_access && <MacAccess />}
 
         {(dirty || err || save.error || restartAsk.error) && (
           <FloatingBar at="bottom">

@@ -26,6 +26,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::state::AppState;
+use crate::sys::Canonical;
 
 /// How long one git call may take.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -157,7 +158,7 @@ fn repos_in(dir: &Path) -> Option<Vec<PathBuf>> {
 /// The repo's check, its git folders all inside `within` (the workspace, or a `scratch/` entry). A remote anywhere in
 /// agent storage `storage` doesn't count: the same pass may remove its folder, and the agents can delete it.
 async fn check_repo(within: &Path, storage: &Path, repo: &Path) -> GitCheck {
-    let Ok(goes) = storage.canonicalize() else { return unknown("can't find agent storage") };
+    let Ok(goes) = storage.canonical() else { return unknown("can't find agent storage") };
     let goes = goes.as_path();
     let dirs = match plain_config(within, repo) {
         Ok(d) => d,
@@ -291,7 +292,7 @@ fn place(storage: &Path, agent: &str, rel: &str) -> Result<(PathBuf, PathBuf), &
     if !plain(agent) || agent.starts_with('.') || !plain(rel) {
         return Err("not in a workspace");
     }
-    let root = storage.canonicalize().map_err(|_| "not in a workspace")?;
+    let root = storage.canonical().map_err(|_| "not in a workspace")?;
     let ws = root.join(agent);
     let repo = ws.join(rel);
     for p in [&ws, &repo] {
@@ -301,7 +302,7 @@ fn place(storage: &Path, agent: &str, rel: &str) -> Result<(PathBuf, PathBuf), &
         }
     }
     // APFS finds a name whatever its case or Unicode form; only the name on disk is checked.
-    if repo.canonicalize().ok().as_deref() != Some(repo.as_path()) {
+    if repo.canonical().ok().as_deref() != Some(repo.as_path()) {
         return Err("not the name on disk");
     }
     Ok((ws, repo))
@@ -328,7 +329,7 @@ fn scratch_place(storage: &Path, agent: &str, name: &str) -> Result<PathBuf, &'s
     if m.is_symlink() {
         return Err("symlink");
     }
-    if entry.canonicalize().ok().as_deref() != Some(entry.as_path()) {
+    if entry.canonical().ok().as_deref() != Some(entry.as_path()) {
         return Err("not the name on disk");
     }
     Ok(entry)
@@ -361,7 +362,7 @@ fn plain_config(within: &Path, repo: &Path) -> Result<GitDirs, &'static str> {
     // An agent could point them anywhere; git would then read config and objects from there.
     let mut real = vec![];
     for d in [&dir, &common] {
-        match d.canonicalize() {
+        match d.canonical() {
             Ok(c) if c.starts_with(within) => real.push(c),
             _ => return Err(OUTSIDE),
         }
@@ -432,7 +433,7 @@ async fn merged_heads(slugs: &[String]) -> Option<Vec<(String, String)>> {
         let program = TEST_GH.get().cloned().unwrap_or_else(|| "gh".into());
         #[cfg(not(test))]
         let program = PathBuf::from("gh");
-        let mut cmd = tokio::process::Command::new(program);
+        let mut cmd = crate::sys::async_command(program);
         cmd.args(["pr", "list", "-R", slug, "--state", "merged", "--limit", "300", "--json", "headRefName,headRefOid"])
             .env("GH_PROMPT_DISABLED", "1")
             .env_remove("GH_HOST")
@@ -491,7 +492,7 @@ fn remote_at(repo: &Path, url: &str, goes: &Path) -> Remote {
     } else {
         url
     };
-    match repo.join(path).canonicalize() {
+    match repo.join(path).canonical() {
         Ok(p) if p.starts_with(goes) => Remote::Inside,
         Ok(_) => Remote::Elsewhere,
         Err(_) => Remote::Missing,
@@ -657,7 +658,7 @@ fn plain_key(key: &str) -> bool {
 /// locks, killed after [`TIMEOUT`]; its output if it succeeded within [`MAX_OUTPUT`].
 async fn git(repo: &Path, dirs: &GitDirs, args: &[&str]) -> Option<String> {
     use tokio::io::AsyncReadExt;
-    let mut cmd = tokio::process::Command::new("git");
+    let mut cmd = crate::sys::async_command("git");
     cmd.current_dir(repo)
         .args(crate::repos::SAFE_GIT)
         .args(args)
@@ -688,17 +689,16 @@ async fn git(repo: &Path, dirs: &GitDirs, args: &[&str]) -> Option<String> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::process::Command;
 
     fn sh(dir: &Path, args: &[&str]) {
-        let out = Command::new("git").arg("-C").arg(dir).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        let out = crate::sys::command("git").arg("-C").arg(dir).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
     /// agent-local-storage with agent `a` and `loft`, a clone with one pushed commit on main of `origin.git`
     /// (bare, the remote), which sits beside the storage: outside it.
     fn setup() -> (PathBuf, PathBuf) {
-        let base = crate::testdir::for_this_test("gitcheck").canonicalize().unwrap();
+        let base = crate::testdir::for_this_test("gitcheck").canonical().unwrap();
         let storage = base.join("storage");
         let ws = storage.join("a");
         fs::create_dir_all(&ws).unwrap();
@@ -815,7 +815,7 @@ mod tests {
         let (storage, loft) = setup();
         let marker = storage.join("ran");
         let evil = storage.join("a/evil");
-        assert!(Command::new("cp").arg("-R").arg(loft.join(".git")).arg(&evil).status().unwrap().success());
+        assert!(crate::sys::command("cp").arg("-R").arg(loft.join(".git")).arg(&evil).status().unwrap().success());
         let cfg = fs::read_to_string(evil.join("config")).unwrap();
         fs::write(evil.join("config"), format!("{cfg}[filter \"x\"]\n\tclean = touch {}; cat\n", marker.display())).unwrap();
         fs::write(loft.join(".git/commondir"), "../../evil\n").unwrap();
@@ -831,7 +831,7 @@ mod tests {
         let (storage, loft) = setup();
         let marker = storage.join("ran");
         let trap = storage.join("a/trap");
-        assert!(Command::new("cp").arg("-R").arg(loft.join(".git")).arg(&trap).status().unwrap().success());
+        assert!(crate::sys::command("cp").arg("-R").arg(loft.join(".git")).arg(&trap).status().unwrap().success());
         fs::create_dir_all(trap.join(".git")).unwrap();
         let cfg = fs::read_to_string(trap.join("config")).unwrap();
         fs::write(trap.join("config"), format!("{cfg}[core]\n\tworktree = {}\n[filter \"x\"]\n\tclean = touch {}; cat\n", trap.display(), marker.display())).unwrap();
@@ -858,14 +858,16 @@ mod tests {
         packed.set_len(MAX_FILE + 1).unwrap();
         assert_eq!(run(&storage, "a", "loft", &[]).await, unknown("can't read its refs"));
         fs::remove_file(loft.join(".git/packed-refs")).unwrap();
-        fs::OpenOptions::new().append(true).open(loft.join(".git/HEAD")).unwrap().set_len(MAX_FILE + 1).unwrap();
+        // Windows sets no length through a handle that may only append.
+        fs::OpenOptions::new().write(true).open(loft.join(".git/HEAD")).unwrap().set_len(MAX_FILE + 1).unwrap();
         assert_eq!(run(&storage, "a", "loft", &[]).await, unknown("can't read its HEAD"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_fifo_for_a_git_file_is_unknown_without_hanging() {
         let (storage, loft) = setup();
-        assert!(Command::new("mkfifo").arg(loft.join(".git/packed-refs")).status().unwrap().success());
+        assert!(crate::sys::command("mkfifo").arg(loft.join(".git/packed-refs")).status().unwrap().success());
         let (tx, rx) = std::sync::mpsc::channel();
         let fifo = loft.join(".git/packed-refs");
         std::thread::spawn(move || tx.send(read_small(&fifo).is_err()));
@@ -873,10 +875,11 @@ mod tests {
         assert_eq!(run(&storage, "a", "loft", &[]).await, unknown("can't read its refs"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn only_a_real_folder_at_the_top_of_the_agent_s_own_workspace_is_checked() {
         let (storage, loft) = setup();
-        let outside = crate::testdir::for_this_test("gitcheck-out").canonicalize().unwrap();
+        let outside = crate::testdir::for_this_test("gitcheck-out").canonical().unwrap();
         std::os::unix::fs::symlink(&loft, storage.join("a/link")).unwrap();
         fs::create_dir_all(storage.join("a/plain")).unwrap();
         // A worktree whose `.git` points outside the workspace.
@@ -886,12 +889,14 @@ mod tests {
         fs::write(outside.join("g/commondir"), "../g\n").unwrap();
         fs::create_dir_all(storage.join("a/far")).unwrap();
         fs::write(storage.join("a/far/.git"), format!("gitdir: {}\n", outside.join("g").display())).unwrap();
+        // On a disk that tells case apart (Linux), another case is another name, one that isn't there.
+        let other_case = if storage.join("a/LOFT").exists() { "not the name on disk" } else { "no longer there" };
         for (agent, rel, why) in [
             ("a", "link", "not a folder"),
-            ("a", "LOFT", "not the name on disk"),
+            ("a", "LOFT", other_case),
             ("a", "../a/loft", "not in a workspace"),
             ("a", "..", "not in a workspace"),
-            ("A", "loft", "not the name on disk"),
+            ("A", "loft", other_case),
             (".x", "loft", "not in a workspace"),
             ("a", "plain", "not a git repo"),
             ("a", "away", "not a git repo"),
@@ -1007,6 +1012,8 @@ node_modules
         assert_eq!(run(&storage, "a", "loft", &[]).await, unknown("has submodules: their work isn't checked"));
     }
 
+    // The fake gh is a shell script: Unix only.
+    #[cfg(unix)]
     /// A `gh` that answers `pr list` from files in its folder, one per `<owner>_<repo>`: its text is the answer;
     /// no file, no answer (GitHub unreachable).
     fn fake_gh() -> PathBuf {
@@ -1022,6 +1029,8 @@ node_modules
         gh.parent().unwrap().to_path_buf()
     }
 
+    // The fake gh is a shell script: Unix only.
+    #[cfg(unix)]
     /// A clone of a GitHub-named remote outside storage (`<base>/github.com/octo/<repo>.git`) with `feat` pushed,
     /// then its remote branch deleted, as after a squash merge. The tip of `feat` is returned.
     fn merged_and_deleted(repo: &str) -> (PathBuf, PathBuf, String) {
@@ -1035,10 +1044,12 @@ node_modules
         sh(&loft, &["push", "-q", "origin", "feat"]);
         sh(&loft, &["push", "-q", "origin", "--delete", "feat"]);
         sh(&loft, &["update-ref", "refs/remotes/origin/feat", "HEAD"]);
-        let tip = String::from_utf8(Command::new("git").arg("-C").arg(&loft).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap();
+        let tip = String::from_utf8(crate::sys::command("git").arg("-C").arg(&loft).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap();
         (storage, loft, tip.trim().to_string())
     }
 
+    // The fake gh is a shell script: Unix only.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_branch_whose_pr_was_merged_and_deleted_counts_as_pushed_only_at_the_pr_s_head() {
         let gh = fake_gh();

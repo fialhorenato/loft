@@ -1,6 +1,7 @@
 import type { NeedsYouAction, NeedsYouList } from "./needsYou";
 import { errorText } from "./useAction.ts";
 import type { AgentTemplate } from "./newAgent";
+import type { PlanName } from "./includedUsage";
 
 export type Avatar = { svg: string };
 
@@ -151,7 +152,7 @@ export type IssueDelivery = {
   ci_since?: string | null;
   /** The GitHub Actions minutes its branch spent so far, each job rounded up as GitHub bills it; null before it started or in a plan kept in Loft. An older server doesn't send it. */
   actions_minutes?: number | null;
-  /** `actions_minutes` as they use up the owner's included minutes (macOS jobs count 10×, Windows 2×); null when `actions_minutes` is. An older server doesn't send it. */
+  /** `actions_minutes` as they use up the Billing account's Included usage (each job by its runner's price over Linux's: macOS about 10.3×, Windows about 1.67×); null when `actions_minutes` is. An older server doesn't send it. */
   actions_weighted?: number | null;
   spec?: boolean;
   current?: { number: number; title: string } | null;
@@ -566,7 +567,7 @@ export type Settings = {
   auto_update: boolean;
   show_simulator: boolean;
   messaging_rules: boolean;
-  /** Where the daily backups go; "" is ~/Library/Application Support/Loft/backups. */
+  /** Where the daily backups go; "" is Loft/backups in the system's data folder (~/Library/Application Support on a Mac, %APPDATA% on Windows). */
   backup_dir: string;
   /** Hours with no run before an agent counts as idle and Loft shuts its Simulator device down. At least 1. */
   idle_timeout_hours: number;
@@ -645,24 +646,49 @@ export type GithubBudget = {
   scopes?: string[] | null;
 };
 
-/** An owner's (org or account) GitHub Actions minutes this month, in UTC: the org's billed minutes (`billing`, when the
- *  token has `admin:org`) or the sum of its private repos Loft knows (`repos`), and the monthly quota the user set. */
-export type ActionsOwner = {
-  owner: string;
+/** A Billing account's Included usage in Linux minutes and dollars: the plan GitHub says (`github`, when the token may
+ *  read it), else the one the user picked (`chosen`), else Free (`presumed`). */
+export type IncludedUsage = { plan: PlanName; minutes: number; dollars: number; source: "github" | "chosen" | "presumed" };
+
+/** A Billing account's (org or account) GitHub Actions minutes this month, in UTC, as Linux minutes and dollars: the
+ *  minutes GitHub's billing took off the org's Included usage, its private repos' (`billing`, when the token has
+ *  `admin:org`), or the sum of its private repos Loft knows
+ *  (`repos`), against its Included usage, which resets at `resets_at`. */
+export type ActionsAccount = {
+  account: string;
   /** `Organization` or `User`; empty before any repo of it was read. */
   kind: string;
   minutes: number;
+  dollars: number;
   source: "billing" | "repos";
-  quota: number | null;
+  included: IncludedUsage;
+  /** The minutes or the plan weren't read from GitHub. An older server doesn't send it. */
+  estimate?: boolean;
+  /** 00:00 UTC on the 1st of next month. */
+  resets_at: string;
+  /** An org's Actions budget on GitHub, when the token may read it and there is one: once the Included usage is used
+   *  up the CI stops (`stops`), or GitHub charges up to `dollars`. An older server doesn't send it. */
+  budget?: { stops: boolean; dollars: number } | null;
   repos: { repo: string; minutes: number; private: boolean }[];
 };
 
-export type ActionsOwners = { month: string; owners: ActionsOwner[] };
+/** The Billing accounts' months, with the plans to pick and their Included usage, a Linux minute's price and the
+ *  runners' weights in words ("macOS jobs count 10.3×, Windows 1.67×"). An older server doesn't send the last three. */
+export type ActionsAccounts = {
+  month: string;
+  accounts: ActionsAccount[];
+  plans?: { plan: Exclude<PlanName, "other">; minutes: number; dollars: number }[];
+  linux_dollars_per_minute?: number;
+  weights?: string;
+};
 
-/** A project's repo minutes this month and its owner's month; `repo` is null when the project isn't on GitHub. */
+/** A plan to pick for a Billing account: one of GitHub's, or other minutes. */
+export type PlanChoice = { plan: Exclude<PlanName, "other"> } | { plan: "other"; minutes: number };
+
+/** A project's repo minutes this month and its Billing account's month; `repo` is null when the project isn't on GitHub. */
 export type ProjectActions =
   | { project: string; repo: null; why: string }
-  | { project: string; repo: string; month: string; read: boolean; private: boolean | null; minutes: number; owner: ActionsOwner };
+  | { project: string; repo: string; month: string; read: boolean; private: boolean | null; minutes: number; account: ActionsAccount };
 
 /** What reading GitHub just did: per mirrored project, and why the others aren't mirrored. */
 export type MirrorSync = {
@@ -736,7 +762,7 @@ export type SystemReading = {
 
 /** A folder suggested for the Projects folder: `label` is `path` with `~` for home; `repos` counts the git repos in it. */
 export type FolderSuggestion = { path: string; label: string; repos: number };
-export type Info = { projects_dir: string; storage_dir: string; github_token: boolean; version: string };
+export type Info = { projects_dir: string; storage_dir: string; github_token: boolean; version: string; platform: string; features: string[] };
 
 /** One of a project's settings: its choices, Loft's default, its value and, once changed, when and by which agent (none: the user).
  *  A `branch` setting takes one of the repo's branches (`projectBranches`) instead of `choices`; empty is the repo's default branch.
@@ -866,9 +892,9 @@ export const api = {
   stopLeftRunning: (agent: string) => req<{ stopped: number }>("POST", `/workspaces/${agent}/stop-processes`),
   backUpNow: () => req<BackupStatus>("POST", "/backups"),
   githubBudget: () => req<GithubBudget>("GET", "/github/budget"),
-  actionsOwners: () => req<ActionsOwners>("GET", "/actions/owners"),
-  /** Sets an owner's monthly Actions quota in minutes, or none with null. */
-  setActionsQuota: (owner: string, quota: number | null) => req<ActionsOwners>("PUT", `/actions/owners/${encodeURIComponent(owner)}`, { quota }),
+  actionsAccounts: () => req<ActionsAccounts>("GET", "/actions/accounts"),
+  /** Picks a Billing account's plan, or none with null (Free is presumed). */
+  setActionsPlan: (account: string, plan: PlanChoice | null) => req<ActionsAccounts>("PUT", `/actions/accounts/${encodeURIComponent(account)}`, plan ?? { plan: null }),
   projectActions: (project: string) => req<ProjectActions>("GET", `/actions/project?project=${encodeURIComponent(project)}`),
   repos: (refresh = false) => req<Repo[]>("GET", `/repos${refresh ? "?refresh=true" : ""}`),
   github: (refresh = false) => req<Record<string, GithubInfo>>("GET", `/repos/github${refresh ? "?refresh=true" : ""}`),

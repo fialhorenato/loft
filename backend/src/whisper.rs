@@ -675,7 +675,7 @@ fn on_path(program: &str) -> bool {
 
 /// What scripts/voice-feature.sh says about the tools (`cmake=1`, `libclang=0`): the one place that knows how to look.
 async fn tools(root: &Path) -> (bool, bool) {
-    let out = tokio::process::Command::new("bash").args(["scripts/voice-feature.sh", "tools"]).current_dir(root).output().await;
+    let out = crate::sys::async_command("bash").args(["scripts/voice-feature.sh", "tools"]).current_dir(root).output().await;
     let text = out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
     (text.contains("cmake=1"), text.contains("libclang=1"))
 }
@@ -751,6 +751,12 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::routing::get;
 
+    #[test]
+    fn a_hosted_machine_refuses_to_rebuild_for_voice() {
+        assert_eq!(refuse_when_hosted(true).unwrap_err().0, StatusCode::CONFLICT);
+        assert!(refuse_when_hosted(false).is_ok());
+    }
+
     /// A model server: `data` for `/file`, honouring `Range`, and remembering the Range it was asked for.
     async fn server(data: Vec<u8>) -> (String, Arc<Mutex<Vec<String>>>) {
         type S = (Arc<Vec<u8>>, Arc<Mutex<Vec<String>>>);
@@ -778,12 +784,6 @@ mod tests {
         let d = crate::testdir::for_this_test(name);
         let _ = std::fs::remove_dir_all(&d);
         d
-    }
-
-    #[test]
-    fn a_hosted_machine_refuses_to_rebuild_for_voice() {
-        assert_eq!(refuse_when_hosted(true).unwrap_err().0, StatusCode::CONFLICT);
-        assert!(refuse_when_hosted(false).is_ok());
     }
 
     #[tokio::test]

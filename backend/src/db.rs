@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -1071,6 +1071,15 @@ impl Db {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
+        // It holds chats and device tokens: owner-only, with the -wal and -shm SQLite keeps beside it.
+        for ext in ["", "-wal", "-shm"] {
+            let mut f = path.as_os_str().to_owned();
+            f.push(ext);
+            let f = Path::new(&f);
+            if f.is_file() {
+                crate::owner_only::file(f).with_context(|| format!("couldn't make {} owner-only", f.display()))?;
+            }
+        }
         // Roster order the user sets by dragging; kept out of `data` so status saves can't clobber it.
         let has_position: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('agents') WHERE name = 'position'", [], |r| r.get(0))?;
         if !has_position {

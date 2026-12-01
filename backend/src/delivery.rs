@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::api::{ApiResult, bad, not_found};
 use crate::db::{Delivery, DeliveryTicket};
 use crate::state::AppState;
+use crate::sys::Canonical;
 
 /// Has Loft track the Delivery's PR, owned by its Dev or else its planner, so its card shows and checkers can
 /// set verdicts on it. A PR Loft already tracks keeps its owner and is read again: the planner, when it was
@@ -4379,10 +4380,10 @@ pub(crate) fn done(state: &AppState, repo: &str, spec: i64) {
 }
 
 /// What a Delivery on GitHub spent on Actions, for its done summary: its jobs' time, and what that used up of the
-/// owner's included minutes when macOS or Windows jobs weigh more. None for a plan kept in Loft.
+/// Billing account's Included usage, in Linux minutes, when macOS or Windows jobs weigh more. None for a plan kept in Loft.
 pub(crate) fn minutes_line(d: &Delivery) -> Option<String> {
     let (n, w) = (crate::actions::total(&d.actions_runs), crate::actions::weighted_total(&d.actions_runs));
-    let weighted = if w > n { format!(" ({w} of the owner's included minutes: macOS jobs count 10×, Windows 2×)") } else { String::new() };
+    let weighted = if w > n { format!(" ({w} Linux minutes of the Billing account's Included usage: {})", crate::actions::weights_text()) } else { String::new() };
     (!d.local).then(|| format!("GitHub Actions: {n} min of jobs on its {} `{}`{weighted}.", branch_name(d), d.branch))
 }
 
@@ -4447,7 +4448,7 @@ fn dev_clone(state: &AppState, d: &Delivery, project: &std::path::Path) -> Optio
                 let origin = cfg.split("[remote \"origin\"]").nth(1).unwrap_or("").split("\n[").next().unwrap_or("");
                 let url = origin.lines().find_map(|l| l.trim().strip_prefix("url").map(|r| r.trim_start().trim_start_matches('=').trim()));
                 let to = url.map(|u| std::path::PathBuf::from(u.strip_prefix("file://").unwrap_or(u)));
-                if to.and_then(|t| t.canonicalize().ok()).is_some_and(|t| t == project) {
+                if to.and_then(|t| t.canonical().ok()).is_some_and(|t| t == project) {
                     return Some(p);
                 }
             } else if depth < 3
@@ -4461,7 +4462,7 @@ fn dev_clone(state: &AppState, d: &Delivery, project: &std::path::Path) -> Optio
     if d.dev.is_empty() {
         return None;
     }
-    walk(&crate::agents::workspace(state, &d.dev), 1, &project.canonicalize().ok()?)
+    walk(&crate::agents::workspace(state, &d.dev), 1, &project.canonical().ok()?)
 }
 
 /// Merges a plan kept in Loft whose last review passed: its spec branch, as the Dev last pushed it, into
@@ -4571,7 +4572,7 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         let dir = &path;
         let git = |args: &[&str]| {
-            let out = std::process::Command::new("git").args(args).current_dir(dir).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
+            let out = crate::sys::command("git").args(args).current_dir(dir).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
@@ -4596,7 +4597,7 @@ mod tests {
 
         let cmd = reopen_diff(&reviewed_to, "develop", "spec");
         let cmd = cmd.strip_prefix("git fetch origin && ").unwrap();
-        let out = std::process::Command::new("sh").args(["-c", &format!("{cmd} --name-only")]).current_dir(dir).output().unwrap();
+        let out = crate::sys::command("sh").args(["-c", &format!("{cmd} --name-only")]).current_dir(dir).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ticket.txt", "only the spec's own change");
         assert!(git(&["diff", "--name-only", &format!("{reviewed_to}...origin/spec")]).contains("develop.txt"), "the old range had the merge");

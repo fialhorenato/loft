@@ -39,7 +39,7 @@ loft is built for engineers who already code with AI and want to try autonomous 
 - **Agents that run without you.** Create an agent, give it a repo and standing instructions, and it checks in on its own schedule. Quiet hours keep background runs out of your working day.
 - **Agents that work together.** Agents can see each other, read each other's chats and send each other messages, so one can hand work to another or ask it for help.
 - **Memory that lasts.** Each agent keeps long-term memory across conversations and session resets. It remembers your preferences, past decisions and what it did and why.
-- **You stay in control.** Approve permission requests, review plans and pull requests, and follow every agent's activity from one dashboard, on your desktop or your phone. **Needs you** (the inbox icon in the top bar, with a live count of what you haven't seen yet on every page) lists everything waiting on you: questions, permissions, stalled Deliveries with the question the agent stopped on, tickets published into a spec whose Delivery is done (with Reopen delivery: the spec PR goes back to draft, the new tickets are built and reviewed, and the final review covers only the new commits), pull requests to merge, a nearly full disk, and push being off. Each item opens the agent's chat or the Delivery card with Resume. Close it with the icon, its X or Esc to get back to the page you were on. Opening it marks what it shows as seen, on the web and the iPhone alike: the counter only comes back for something new, and seen items stay listed, dimmed, until you tick Done. Items also leave by themselves once nothing waits on you: a finished issue's result when you open it (or after a day), an agent's question once you or its Lead answer it, a blocked issue once its GitHub issue closes, and a Delivery stalled on its Lead once the Lead hands the ticket out. A blocked or failed issue shows why it stopped, with Send to… to hand it to another agent, or the same one once the block is cleared: the agent gets the reason with the issue.
+- **You stay in control.** Approve permission requests, review plans and pull requests, and follow every agent's activity from one dashboard, on your desktop or your phone. **Needs you** (the inbox icon in the top bar, with a live count of what you haven't seen yet on every page) lists everything waiting on you: questions, permissions, stalled Deliveries with the question the agent stopped on, tickets published into a spec whose Delivery is done (with Reopen delivery: the spec PR goes back to draft, the new tickets are built and reviewed, and the final review covers only the new commits), pull requests to merge, a Billing account at 70%, 90% or 100% of its GitHub Actions Included usage (its plan as GitHub says when the token may read it, else the one picked in Settings, with the command to let Loft read the real numbers when they're an estimate, and at 100% whether the CI stops or GitHub charges up to the org's Actions budget when Loft may read it; once a month each, with its billing page on GitHub), a nearly full disk, and push being off. Each item opens the agent's chat or the Delivery card with Resume. Close it with the icon, its X or Esc to get back to the page you were on. Opening it marks what it shows as seen, on the web and the iPhone alike: the counter only comes back for something new, and seen items stay listed, dimmed, until you tick Done. Items also leave by themselves once nothing waits on you: a finished issue's result when you open it (or after a day), an agent's question once you or its Lead answer it, a blocked issue once its GitHub issue closes, and a Delivery stalled on its Lead once the Lead hands the ticket out. A blocked or failed issue shows why it stopped, with Send to… to hand it to another agent, or the same one once the block is cleared: the agent gets the reason with the issue.
 - **Lean by design.** Every agent works in its own clone of your repos, never your checkout. Your setup is left alone, and all of loft's data lives in one folder, `.loft/`.
 
 loft aims to support any and every coding agent: Claude Code, Codex, and whatever comes next.
@@ -52,6 +52,14 @@ loft aims to support any and every coding agent: Claude Code, Codex, and whateve
 - [Claude Code](https://claude.com/claude-code) (`claude`), installed and logged in. Agents use your login.
 - Optional: [`gh`](https://cli.github.com), logged in, for GitHub pull requests and issues.
 
+loft runs on macOS, Linux and Windows (x64, Windows 10 22H2 or 11). On Windows it runs natively, with these on top:
+
+- [Git for Windows](https://gitforwindows.org): run the installer, `setup.sh` and `start.sh` in its Git Bash. Agents use Git Bash too.
+- The Visual Studio Build Tools with the C++ workload (Rust's MSVC toolchain links with them).
+- Long paths on, in Windows (`LongPathsEnabled`) and in git (`git config --global core.longpaths true`), so agents' clones don't hit the 260-character limit.
+
+`setup.sh` checks each of these and gives the `winget` command for whatever is missing. loft also runs inside WSL2, as on Linux.
+
 ## Install
 
 **One-line installer**
@@ -60,11 +68,11 @@ loft aims to support any and every coding agent: Claude Code, Codex, and whateve
 curl -fsSL https://get-loft.com/install.sh | bash
 ```
 
-The installer downloads loft to `~/loft` (set `LOFT_DIR` to put it elsewhere), then runs `setup.sh`. Setup checks the requirements and tells you how to fix anything missing, asks where your git repos live, and builds loft. On macOS it can also install loft as a background service that starts at login. Both are safe to run again at any time, for example after you move Node or Claude Code.
+The installer downloads loft to `~/loft` (set `LOFT_DIR` to put it elsewhere), then runs `setup.sh`. Setup checks the requirements and tells you how to fix anything missing, asks where your git repos live, and builds loft. On Windows, run it in Git Bash: it saves the projects folder as `C:/…`, the form loft reads. It can also run loft in the background from login: on macOS as a launchd service (logs in `~/Library/Logs/loft.log`), on Windows as a logon task that runs it without a window (logs in `%LOCALAPPDATA%\Loft\loft.log`). Either one starts loft again after an update or a crash; run setup again to update it. The installer and setup are safe to run again at any time, for example after you move Node or Claude Code.
 
 Already have a clone? Run `./setup.sh` from it instead.
 
-To run loft in the foreground instead, use `./start.sh`.
+To run loft in the foreground instead, use `./start.sh`. It builds loft, starts it again after an update or a restart, and stops when loft exits for any other reason. A restart runs the build already on disk without building again (an update builds before it restarts), so a checkout pulled or edited since doesn't keep loft down. Ctrl-C or SIGTERM (`kill`, a process supervisor) on `start.sh` or `dev.sh` stops loft too. On Windows, Loft restarts by exiting, so a loft started some other way (running its binary directly) stays stopped after one; elsewhere it replaces itself with the new build, and if that fails it keeps running, shows "restart failed" and tries again later.
 
 Then open http://localhost:7420 and check **Settings** (gear icon, top right). Settings are saved to `.loft/settings.json`:
 
@@ -72,7 +80,9 @@ Then open http://localhost:7420 and check **Settings** (gear icon, top right). S
 - **Claude command**: the command agents run.
 - **GitHub token**: needed for private repos and merging pull requests. Without one, loft uses `gh auth token`.
 - **SSH host**: when loft runs on another machine, `/code` opens an agent's workspace in your local VS Code over Remote-SSH to this host.
-- **Auto-update**: checks the upstream branch every minute and, once no agent is running, pulls, rebuilds and restarts. Needs `cargo` and `node` (and `npm` when pnpm and corepack are missing) on `PATH`.
+- **Auto-update**: checks the upstream branch every minute and, once no agent is running, pulls, rebuilds and restarts. Needs `cargo` and `node` (and `npm` when pnpm and corepack are missing) on `PATH`. On Windows the running build is renamed to `loft.old.exe` while the new one builds; the new Loft deletes it (the daily sweep retries if it was still in use), so only one is ever kept, and a failed build leaves the running one in place. Agent runs that start during the build keep Loft's Bash hook and kill commands, which run `loft.old.exe` until the new `loft.exe` is there. pnpm, corepack and npm installed as `.cmd` files (as npm and Node's installer put them) are found too.
+
+Some features exist only when loft runs on a Mac: the iOS Simulator tab, Talk (voice), Mac access, Open Terminal in Settings › Claude login, and Herdr setup. Elsewhere the web app doesn't show them.
 
 ### Use it from other devices
 
