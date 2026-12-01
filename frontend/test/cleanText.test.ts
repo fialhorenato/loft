@@ -1,9 +1,9 @@
 // Run with `pnpm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chosenRows, ticksAfter, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, cleanLineText, gitCheckText, oneLine, shownCommand } from "../src/lib/format.ts";
+import { chosenRows, ticksAfter, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, gitCheckText, oneLine, shownCommand } from "../src/lib/format.ts";
 
-const item = (o: Partial<{ label: string; blocked: string; opens: boolean }> = {}) => ({
+const item = (o: Partial<{ label: string; blocked: string; opens: boolean; ticked: boolean; to_check: boolean; path: string }> = {}) => ({
   agent: "a", path: "/s/a/loft", rel: "loft", name: "loft", kind: "clone" as const, bytes: 1, changed: "", command: "rm -rf /s/a/loft",
   label: "", note: "", warning: "", ticked: false, blocked: "", opens: false, ...o,
 });
@@ -140,4 +140,23 @@ test("Delete selected takes only ticked rows the filters show, folders opened in
   const ticked = new Set(["/s/a/x", "/s/b/y", "/s/a/x/out"]);
   assert.deepEqual(chosenRows([a], new Map([[a.path, [child]]]), ticked).map((i) => i.path), ["/s/a/x", "/s/a/x/out"]);
   assert.equal(chosenRows([a], new Map(), ticked).some((i) => i.path === hidden.path), false);
+});
+
+test("a deferred preview's clone is locked until its check: the page unlocks it, and only a safe check makes it selectable", () => {
+  const waiting = item({ blocked: "Checking git…", to_check: true });
+  const log = { ...item({ path: "/s/a/dev.log", ticked: true }), kind: "file" as const };
+  // Left as the API sent it (an older client), it can't be ticked or selected.
+  assert.equal(cleanState(waiting, 0).locked, true);
+  assert.deepEqual(initialTicks([waiting, log]).size, 1);
+  // The page takes the lock off; the row is not ticked and not selectable until the check says safe.
+  const [open, other] = unlockToCheck([waiting, log]);
+  assert.equal(open.blocked, "");
+  assert.equal(other, log);
+  assert.equal(initialTicks([open]).size, 0);
+  const checks = new Map<string, { state: "safe" | "unsafe" | "unknown"; lines: string[] } | null>([[open.path, null]]);
+  assert.equal(selectable([open], checks).length, 0, "while the check is pending");
+  checks.set(open.path, { state: "unsafe", lines: [] });
+  assert.equal(selectable([open], checks).length, 0, "when it finds unpushed work");
+  checks.set(open.path, { state: "safe", lines: [] });
+  assert.equal(selectable([open], checks).length, 1);
 });

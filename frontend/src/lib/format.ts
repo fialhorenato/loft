@@ -89,6 +89,12 @@ export function gitCheckText(c: GitCheck): string {
   return `${c.state === "safe" ? "✅" : c.state === "unsafe" ? "⚠️" : "❔"} ${c.lines.join(" · ")}`;
 }
 
+/** Clean: the preview locks a clone ("Checking git…", `to_check`) until it is checked, for a client that doesn't check;
+ * this page does, row by row, so it takes the lock off and `selectable` waits for a safe check instead. */
+export function unlockToCheck(items: CleanItem[]): CleanItem[] {
+  return items.map((i) => (i.to_check ? { ...i, blocked: "" } : i));
+}
+
 /** Clean: a log line, past tense like its header: "Removed /path (2.2 GB)" or "failed /path: why". */
 export function cleanLineText(l: CleanLog["lines"][number]): string {
   if (l.done) return l.error ? `failed: ${l.done} ${l.rel}: ${l.error}` : `${l.done} ${l.rel}${l.bytes ? ` (${fmtBytes(l.bytes)})` : ""}`;
