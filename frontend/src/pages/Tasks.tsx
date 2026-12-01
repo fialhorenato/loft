@@ -303,8 +303,8 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, to, 
       {t.state === "open" && t.github?.state === "closed" && ["in_progress", "blocked", "waiting_approval"].includes(t.status) && <ClosedOnGithubCard task={t} />}
       {(t.status === "blocked" || t.status === "failed") && <StuckCard task={t} agents={agents} />}
       {isSpec(t) && <SpecPanel spec={t} tasks={tasks} deliveries={deliveries} agentById={agentById} openTicket={openTicket} />}
-      {isStandaloneTicket(t) && <DeliveryCard key={t.id} task={t} />}
-      {isDeliverableSpec(t) && <SpecDeliveryCard key={t.id} task={t} />}
+      {isStandaloneTicket(t) && <DeliveryCard key={t.id} task={t} agentById={agentById} />}
+      {isDeliverableSpec(t) && <SpecDeliveryCard key={t.id} task={t} agentById={agentById} />}
       {t.state === "open" && !t.agent_id && !isSpec(t) && !isStandaloneTicket(t) && agents.length > 0 && <HandOffCard key={t.id} task={t} agents={agents} />}
       {t.state === "open" && !t.github && <PublishCard task={t} repo={repos[t.project]} onEdit={() => setEditAsked((n) => n + 1)} />}
       {t.github && <OwnedBy task={t} agent={agent} deps={deps} />}

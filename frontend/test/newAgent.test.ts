@@ -12,13 +12,14 @@ const served = (project = "site") => [
   tpl("lead", "Lead", "lead", "opus", 0, project),
   tpl("reviewer", "Reviewer", "code_reviewer", "sonnet", 240, project),
   tpl("security", "Security", "security", "sonnet", 1440, project),
+  tpl("designer", "Designer", "designer", "sonnet", 0, project),
   tpl("tests", "QA", "qa", "sonnet", 720, project),
   tpl("deps", "Deps", "custom", "sonnet", 10080, project),
   tpl("docs", "Docs", "custom", "sonnet", 1440, project),
   tpl("triage", "Triage", "custom", "haiku", 180, project),
   tpl("ci", "CI", "custom", "haiku", 120, project),
 ];
-const LABELS: Record<string, string> = { lead: "Lead", dev: "Dev", code_reviewer: "Code reviewer", qa: "QA", security: "Security" };
+const LABELS: Record<string, string> = { lead: "Lead", dev: "Dev", code_reviewer: "Code reviewer", qa: "QA", security: "Security", designer: "Designer" };
 const picks = (t = served()) => rolePicks(t, (r) => LABELS[r] ?? r);
 
 test("a new agent starts Custom and sends no Fresh context, from a template too: the backend starts it Always (#495)", () => {
@@ -30,7 +31,7 @@ test("a new agent starts Custom and sends no Fresh context, from a template too:
 
 test("the picker shows the team in order, then blank Custom and the Custom templates", () => {
   const { team, solo } = picks();
-  assert.deepEqual(team.map((p) => [p.label, p.role]), [["Lead", "lead"], ["Dev", "dev"], ["Code reviewer", "code_reviewer"], ["QA", "qa"], ["Security", "security"]]);
+  assert.deepEqual(team.map((p) => [p.label, p.role]), [["Lead", "lead"], ["Dev", "dev"], ["Code reviewer", "code_reviewer"], ["QA", "qa"], ["Security", "security"], ["Designer", "designer"]]);
   assert.deepEqual(solo.map((p) => p.label), ["Custom", "Deps", "Docs", "Triage", "CI"]);
   assert.equal(solo[0], BLANK_CUSTOM);
   for (const p of [...team, ...solo]) assert.ok(p.summary && p.about, p.key);
@@ -100,7 +101,7 @@ test("a form has no title", () => {
   assert.equal("title" in EMPTY_FORM, false);
 });
 
-// The picker's lines in its order: Lead, Dev, Code reviewer, QA, Security, Custom, Deps, Docs, Triage, CI.
+// The picker's lines in its order: Lead, Dev, Code reviewer, QA, Security, Designer, Custom, Deps, Docs, Triage, CI.
 const rows = () => {
   const { team, solo } = picks();
   return [...team, ...solo];
@@ -109,11 +110,11 @@ const lineAt = (move: ReturnType<typeof pickerKey>) => (move && "at" in move ? m
 
 test("in the picker ↑↓ move the highlight and wrap around", () => {
   const r = rows();
-  assert.equal(r.length, 10);
+  assert.equal(r.length, 11);
   assert.deepEqual(pickerKey(0, r, "ArrowDown", EMPTY_FORM), { at: 1 });
   assert.deepEqual(pickerKey(4, r, "ArrowUp", EMPTY_FORM), { at: 3 });
-  assert.deepEqual(pickerKey(9, r, "ArrowDown", EMPTY_FORM), { at: 0 }, "past the last line: the first");
-  assert.deepEqual(pickerKey(0, r, "ArrowUp", EMPTY_FORM), { at: 9 }, "before the first line: the last");
+  assert.deepEqual(pickerKey(10, r, "ArrowDown", EMPTY_FORM), { at: 0 }, "past the last line: the first");
+  assert.deepEqual(pickerKey(0, r, "ArrowUp", EMPTY_FORM), { at: 10 }, "before the first line: the last");
 });
 
 test("in the picker 1 to 9 jump to their line and 0 to the tenth; a number past the last line does nothing", () => {
@@ -122,8 +123,8 @@ test("in the picker 1 to 9 jump to their line and 0 to the tenth; a number past 
     assert.equal(pickNumber(i), i < 9 ? String(i + 1) : "0");
     assert.deepEqual(pickerKey(5, r, pickNumber(i), EMPTY_FORM), { at: i }, pickNumber(i));
   }
-  assert.equal(r[lineAt(pickerKey(0, r, "7", EMPTY_FORM))!].label, "Deps");
-  assert.equal(r[lineAt(pickerKey(0, r, "0", EMPTY_FORM))!].label, "CI");
+  assert.equal(r[lineAt(pickerKey(0, r, "8", EMPTY_FORM))!].label, "Deps");
+  assert.equal(r[lineAt(pickerKey(0, r, "0", EMPTY_FORM))!].label, "Triage");
   assert.equal(pickNumber(10), "", "no key after the tenth line");
   const six = r.slice(0, 6);
   for (const k of ["7", "9", "0"]) assert.equal(pickerKey(2, six, k, EMPTY_FORM), null, `${k} with six lines`);
@@ -136,14 +137,14 @@ test("in the picker Enter picks the highlighted line, never a locked Lead", () =
   assert.equal(r[0].role, "lead");
   assert.equal(pickerKey(0, r, "Enter", EMPTY_FORM), null, "Lead without a group");
   assert.deepEqual(pickerKey(0, r, "Enter", { ...EMPTY_FORM, group: "Acme" }), { pick: r[0] }, "Lead with a group");
-  assert.deepEqual(pickerKey(6, r, "Enter", EMPTY_FORM), { pick: r[6] });
-  assert.equal(r[6].label, "Deps");
+  assert.deepEqual(pickerKey(7, r, "Enter", EMPTY_FORM), { pick: r[7] });
+  assert.equal(r[7].label, "Deps");
 });
 
 test("the picker's footer is about the highlighted line, the Lead lock first", () => {
   const r = rows();
-  assert.equal(pickerFooter(6, r, EMPTY_FORM), "Deps about");
-  assert.equal(pickerFooter(8, r, { ...EMPTY_FORM, role: "custom", prompt: r[6].template!.prompt }), "Triage about", "not the current line's");
+  assert.equal(pickerFooter(7, r, EMPTY_FORM), "Deps about");
+  assert.equal(pickerFooter(9, r, { ...EMPTY_FORM, role: "custom", prompt: r[7].template!.prompt }), "Triage about", "not the current line's");
   assert.equal(pickerFooter(0, r, EMPTY_FORM), "Only an agent with a group can be Lead: set its group first. Lead about");
   assert.equal(pickerFooter(0, r, { ...EMPTY_FORM, group: "Acme" }), "Lead about");
   assert.equal(pickerFooter(0, [], EMPTY_FORM), "");

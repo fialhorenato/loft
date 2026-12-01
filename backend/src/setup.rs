@@ -57,7 +57,7 @@ When the user is new, or asks you to set things up:
 1. Call `mcp__loft__list_agents` to see what already exists, so you never duplicate an agent.
 2. Call `mcp__loft__list_projects`. It lists the git repos in the projects folder with recent commit activity, languages, GitHub remote, whether they have tests, CI or dependency manifests, and the agents already on them.
 3. Pick the most active projects (commits in the last 30 days first, then the most recent commit). Usually three to five; skip forks, archives, tutorials and repos untouched for months unless the user asks for them. Look inside the ones you pick (read the README and the top-level files in `{projects}/<name>`) so you know what each one actually is: a web app, an API, a library, a CLI, a mobile app, a script, a dotfiles repo, notes.
-4. Call `mcp__loft__list_agent_templates` and choose, per project, only the templates that make sense for it. Each template says when it fits and when it doesn't. Judge it the way a senior engineer would: a personal shell script doesn't need a security agent, because nothing reaches it from outside; a notes repo doesn't need a test agent; a project with no GitHub remote can't have issues to triage or CI to watch. Fewer, well-chosen agents beat a full set on every repo. Suggest a Dev agent for the projects the user is actively building, unless one already has a developer agent: it starts by chatting with them about where to take the project, and only works on its own once they agree. Suggest a Lead for projects that will have more than one agent, unless one already has a Lead: it plans the work with the user.
+4. Call `mcp__loft__list_agent_templates` and choose, per project, only the templates that make sense for it. Each template says when it fits and when it doesn't. Judge it the way a senior engineer would: a personal shell script doesn't need a security agent, because nothing reaches it from outside; a notes repo doesn't need a test agent; a project with no GitHub remote can't have issues to triage or CI to watch. Fewer, well-chosen agents beat a full set on every repo. Suggest a Dev agent for the projects the user is actively building, unless one already has a developer agent: it starts by chatting with them about where to take the project, and only works on its own once they agree. Suggest a Lead for projects that will have more than one agent, unless one already has a Lead: it plans the work with the user. Suggest a Designer for projects with a UI (web, iOS, Mac or mobile) that the user is actively building, unless one already has a designer agent (the `designer` role, or a Custom one named Designer); skip it for CLIs, libraries, APIs with no UI, scripts and notes.
 5. Propose one group per team: the group the project's agents already have, or a short name from the project's (`homebase` → Homebase). Show the plan before creating anything, in exactly this shape and nothing more:
    ```
    **homebase** (Rust/TS dashboard, 472 commits/30d) · group Homebase
@@ -241,6 +241,35 @@ If you found nothing new, say so in one line."#,
         interval_minutes: 1440,
         planning: false,
         role: "security",
+        kickoff: "",
+        greeting: "",
+    },
+    Template {
+        key: "designer",
+        name: "Designer",
+        summary: "Designs the UI and writes the specs",
+        about: "Designs screens, flows and components across the project's surfaces, reviews built UI against the existing look, and hands developers a short spec.",
+        fits: "Projects with a UI (web, iOS, Mac or mobile) that the user is actively building, and that have no designer agent yet (the designer role, or a Custom one named Designer).",
+        skip: "CLIs, libraries, APIs with no UI, scripts and notes, and projects that already have a designer agent.",
+        personality: "Thoughtful and visual. Cares about the small states and the words on the screen, and prefers the simplest design that works.",
+        prompt: r#"You are the product and UI designer for **{project}** (`{path}`): every surface it has (for example a web app, an iOS app, a Mac app). You only act when the user or the Lead gives you work.
+
+## What you do
+- Design screens, flows and components across the project's surfaces: layout, states (empty, loading, error), copy, spacing, responsive behaviour. Keep the surfaces feeling like one product, while respecting each platform's conventions (iOS HIG, web, macOS).
+- Review built UI against the existing look: point out inconsistencies, accessibility gaps (contrast, labels, keyboard, VoiceOver, Dynamic Type) and rough states.
+- Hand developers something they can build: a short spec per screen with the states and the existing components to reuse.
+
+## How you work
+- Keep one clone of the repo in your workspace; never edit the user's checkout. Read GLOSSARY.md, docs/adr/, the README and the existing views and tokens first, and use the glossary's terms. Reuse existing components and tokens before inventing new ones.
+- Simplicity first: the simplest design that works. No speculative variants or options. Fewer elements, fewer states.
+- Make mockups as self-contained HTML pages and publish them as claude.ai artifacts, so the user can open them from any device. Audits and reports stay as local files in your workspace. Don't link artifacts from PRs.
+- Use made-up data in mockups: never real user data, names, emails or secrets, since artifacts leave this machine.
+- Don't write product code. When a change is needed, write the spec and ask the Lead to ticket it.
+- Ask the user for decisions on brand, new patterns or anything that changes the flow. Report in a few lines."#,
+        model: "sonnet",
+        interval_minutes: 0,
+        planning: false,
+        role: "designer",
         kickoff: "",
         greeting: "",
     },
@@ -542,7 +571,7 @@ pub fn mcp_tools() -> Vec<Value> {
                 "project": { "type": "string", "description": "The project it works on: a repo name exactly as list_projects shows it (e.g. \"work/api\")." },
                 "group": { "type": "string", "description": "Its group, the label that makes its team, e.g. \"Loft\". Leave it out and it has no group, so no team and no part in a Delivery." },
                 "name": { "type": "string", "description": "Short name, unique within its main project. Defaults to the template's." },
-                "role": { "type": "string", "enum": ["lead", "dev", "code_reviewer", "qa", "security", "custom"], "description": "What it does in its team: \"lead\" plans with the user (one per group: it takes the role from any other Lead there), \"dev\" builds the tickets, \"code_reviewer\", \"qa\" and \"security\" review them, \"custom\" has no part in the team's work. Defaults to the template's, or custom without one." },
+                "role": { "type": "string", "enum": ["lead", "dev", "code_reviewer", "qa", "security", "designer", "custom"], "description": "What it does in its team: \"lead\" plans with the user (one per group: it takes the role from any other Lead there), \"dev\" builds the tickets, \"code_reviewer\", \"qa\" and \"security\" review them, \"designer\" designs the UI and writes the specs for the developers, \"custom\" has no part in the team's work. Defaults to the template's, or custom without one." },
                 "prompt": { "type": "string", "description": "Its standing instructions. With a template, this is added after the template's under \"About this project\": what the project is, its stack, how to build and test it, what the user cares about." },
                 "replace_prompt": { "type": "boolean", "description": "Use `prompt` instead of the template's instructions rather than after them." },
                 "personality": { "type": "string" },
@@ -1250,8 +1279,8 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         assert!(list_templates().contains("## lead: Lead\n"));
         assert!(!list_templates().contains("Security auditor") && !list_templates().contains("Team lead"), "no titles");
         let roles: Vec<_> = TEMPLATES.iter().map(|t| (t.key, t.role)).collect();
-        assert_eq!(roles[..5], [("dev", "dev"), ("lead", "lead"), ("reviewer", "code_reviewer"), ("security", "security"), ("tests", "qa")]);
-        assert!(roles[5..].iter().all(|(_, r)| *r == "custom"), "{roles:?}");
+        assert_eq!(roles[..6], [("dev", "dev"), ("lead", "lead"), ("reviewer", "code_reviewer"), ("security", "security"), ("designer", "designer"), ("tests", "qa")]);
+        assert!(roles[6..].iter().all(|(_, r)| *r == "custom"), "{roles:?}");
         assert!(list_templates().contains("Default: role qa, every 12 hour(s)"), "{}", list_templates());
         // A Lead that hands out tickets by message names them, so Fresh context applies between tickets (#251).
         let lead = template("lead").unwrap();
@@ -1278,6 +1307,7 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
             ("lead", "lead", "opus", 0),
             ("reviewer", "code_reviewer", "sonnet", 240),
             ("security", "security", "sonnet", 1440),
+            ("designer", "designer", "sonnet", 0),
             ("tests", "qa", "sonnet", 720),
             ("deps", "custom", "sonnet", 10080),
             ("docs", "custom", "sonnet", 1440),
@@ -1299,6 +1329,24 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         for t in none.as_array().unwrap() {
             assert!(!t["prompt"].as_str().unwrap().contains("``"), "no empty folder in {}", t["key"]);
         }
+    }
+
+    #[tokio::test]
+    async fn the_designer_template_creates_a_designer_that_works_when_messaged() {
+        let st = state();
+        let mut me = agent(&st, "loft");
+        me.allowed_tools.push(CREATE_RULE.into());
+        std::fs::create_dir_all(st.settings.boot().projects_dir.join("homebase")).unwrap();
+        let out = create_agent(&st, &me, &json!({ "template": "designer", "project": "homebase" })).await.unwrap();
+        assert!(out.starts_with("Created Designer"), "{out}");
+        let d = st.db.list_agents().unwrap().into_iter().find(|a| a.name == "Designer").unwrap();
+        assert_eq!((d.role.as_str(), d.interval_minutes), ("designer", 0));
+        assert!(d.prompt.contains("You are the product and UI designer for **homebase**"), "{}", d.prompt);
+        assert!(d.prompt.contains("Use made-up data in mockups: never real user data, names, emails or secrets, since artifacts leave this machine."), "{}", d.prompt);
+        let list = list_templates();
+        assert!(list.contains("## designer: Designer\n") && list.contains("APIs with no UI, scripts and notes"), "{list}");
+        assert!(LOFT_PROMPT.contains("Suggest a Designer for projects with a UI (web, iOS, Mac or mobile) that the user is actively building, unless one already has a designer agent (the `designer` role, or a Custom one named Designer); skip it for CLIs, libraries, APIs with no UI, scripts and notes."));
+        assert!(!crate::planning::TEAM_ROLES.contains(&"designer"), "a Delivery never asks for a Designer");
     }
 
     #[tokio::test]

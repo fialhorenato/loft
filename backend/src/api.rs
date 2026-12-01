@@ -308,7 +308,7 @@ fn apply_patch(state: &AppState, a: &mut Agent, p: &Value) -> Result<(), ApiErro
         a.fresh_context = v;
     }
     if let Some(v) = p.get("role") {
-        a.role = v.as_str().filter(|r| crate::planning::is_role(r)).ok_or_else(|| bad("role must be one of lead, dev, code_reviewer, qa, security or custom"))?.into();
+        a.role = v.as_str().filter(|r| crate::planning::is_role(r)).ok_or_else(|| bad("role must be one of lead, dev, code_reviewer, qa, security, designer or custom"))?.into();
     }
     if let Some(v) = str_field("permission_mode") {
         const MODES: &[&str] = &["default", "acceptEdits", "auto", "bypassPermissions", "dontAsk", "plan", "manual"];
@@ -1432,7 +1432,7 @@ pub(crate) mod tests {
     fn an_agent_from_the_new_agent_dialog_starts_with_fresh_context_always() {
         // The dialog sends no fresh_context (#495): every role, Lead included, starts Always.
         let st = crate::tasks::tests::state();
-        for role in ["lead", "dev", "code_reviewer", "qa", "security", "custom"] {
+        for role in ["lead", "dev", "code_reviewer", "qa", "security", "designer", "custom"] {
             let body = serde_json::json!({ "name": role, "group": "Acme", "projects": [], "role": role, "personality": "", "prompt": "Do it.", "model": "sonnet", "interval_minutes": 0 });
             let (a, _) = super::new_agent(&st, uuid::Uuid::new_v4().to_string(), &body, None).unwrap();
             assert_eq!((a.role.as_str(), a.fresh_context.as_str()), (role, "always"));
@@ -1456,7 +1456,7 @@ pub(crate) mod tests {
         let st = crate::tasks::tests::state();
         let (mut a, _) = super::new_agent(&st, uuid::Uuid::new_v4().to_string(), &serde_json::json!({ "name": "Planner" }), None).unwrap();
         assert_eq!(a.role, "custom", "a new agent is Custom");
-        for role in ["dev", "code_reviewer", "qa", "security", "custom"] {
+        for role in ["dev", "code_reviewer", "qa", "security", "designer", "custom"] {
             apply_patch(&st, &mut a, &serde_json::json!({ "role": role })).unwrap();
             assert_eq!(a.role, role);
         }
