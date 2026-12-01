@@ -4012,6 +4012,15 @@ mod tests {
         assert_eq!(program("eval.exe"), "eval.exe");
         assert_eq!(program("Cd"), "Cd");
         assert_eq!(program("eval"), "eval");
+        // A Windows path, Git Bash's or a drive's.
+        assert_eq!(program("C:\\Windows\\System32\\TaskKill.EXE"), "taskkill");
+        assert_eq!(program("C:git.exe"), "git");
+    }
+
+    // The checkout guard's answers are Unix paths here, like the other checkout guard tests.
+    #[cfg(unix)]
+    #[test]
+    fn the_checkout_guard_matches_program_names_in_any_case_and_windows_form() {
         let user = Some(PathBuf::from(USER));
         for (cmd, cwd) in [
             ("GIT -C /nowhere/dev/loft reset --hard", CLONE),
