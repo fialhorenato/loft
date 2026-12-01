@@ -2156,11 +2156,13 @@ fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
         match base(name) {
             _ if prog == "find" => runs.extend(find_execs(args)),
             "eval" => f.add(scan(&args.join(" "), depth + 1, shell)),
-            // `emulate zsh -c 'unfunction kill'` runs its text as zsh's own.
+            // `emulate zsh -c 'unfunction kill'` runs its text as zsh's own. `-c` may share its word with other options
+            // (`-co extendedglob 'text'`), so every word after it is scanned.
             "emulate" => {
-                let c = args.iter().position(|a| a.len() > 1 && a.starts_with('-') && a.ends_with('c') && a[1..].chars().all(|c| "lLRc".contains(c)));
-                if let Some(text) = c.and_then(|c| args.get(c + 1)) {
-                    f.add(scan(text, depth + 1, shell));
+                if let Some(c) = args.iter().position(|a| a.starts_with('-') && a[1..].contains('c')) {
+                    for text in &args[c + 1..] {
+                        f.add(scan(text, depth + 1, shell));
+                    }
                 }
             }
             // Removing or replacing Loft's functions, or pointing the name at the real command.
@@ -2168,11 +2170,12 @@ fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
             // stop nothing.
             "unset" | "unfunction" | "unhash" | "disable" | "enable" | "alias" | "hash" | "functions" => {
                 let maps = matches!(base(name), "alias" | "hash");
+                let mut pattern = false;
                 let mut it = args.iter();
                 while let Some(a) = it.next() {
                     if a.starts_with(['-', '+']) {
-                        // A pattern (`unfunction -m 'kil*'`, `disable -fm '*'`) may match Loft's names.
-                        f.unscoped |= a.starts_with('-') && a.contains('m') && matches!(base(name), "unset" | "unfunction" | "unhash" | "disable");
+                        // The names are patterns (`unfunction -m 'kil*'`, `disable -fm '*'`).
+                        pattern |= a.starts_with('-') && a.contains('m') && matches!(base(name), "unset" | "unfunction" | "unhash" | "disable");
                         // bash's `hash -p /bin/kill k` points `k` at the path: the text after the `p`
                         // (`hash -p/bin/kill k`), or else the next word.
                         if let Some((_, attached)) = a.split_once('p').filter(|_| base(name) == "hash" && a.starts_with('-')) {
@@ -2187,6 +2190,8 @@ fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
                     let n = n.unwrap_or(a.as_str());
                     // zsh's `unset 'functions[kill]'` removes the function too.
                     f.unscoped |= KILLS.contains(&n) || subscript(n).is_some_and(|k| KILLS.contains(&k));
+                    // A pattern that may match a kill name or a parameter that holds functions (`unset -m 'func*'`).
+                    f.unscoped |= pattern && KILLS.iter().chain(&FUNC_PARAMS).any(|k| may_match(n, k));
                     // What an alias or a hashed name runs: `alias k=/bin/kill` and zsh's `hash k=/bin/kill` reach
                     // the real kill under another name.
                     if let Some(value) = value {
@@ -2496,6 +2501,25 @@ fn subscript(w: &str) -> Option<&str> {
     FUNC_PARAMS.contains(&param).then(|| key.trim_matches(['"', '\'', '\\']))
 }
 
+/// Whether zsh pattern `pat` may match `name`: `*` and `?` are read, and any other pattern character (`[`, `(`, `#`,
+/// `^`, `~`, `<`, `|`, `\`) or an expansion may match anything.
+fn may_match(pat: &str, name: &str) -> bool {
+    if pat.contains(['[', '(', '#', '^', '~', '<', '|', '\\', '$', '`']) {
+        return true;
+    }
+    match pat.chars().next() {
+        None => name.is_empty(),
+        Some('*') => {
+            let rest = pat.trim_start_matches('*');
+            (0..=name.len()).filter(|&i| name.is_char_boundary(i)).any(|i| may_match(rest, &name[i..]))
+        }
+        Some(c) => {
+            let mut n = name.chars();
+            n.next().is_some_and(|n| c == '?' || c == n) && may_match(&pat[c.len_utf8()..], n.as_str())
+        }
+    }
+}
+
 /// zsh's special parameters that hold functions or aliases.
 const FUNC_PARAMS: [&str; 6] = ["functions", "dis_functions", "functions_source", "aliases", "dis_aliases", "galiases"];
 
@@ -2530,8 +2554,21 @@ fn writes_kill_function(words: &[String]) -> bool {
                 || [format!("{p}="), format!("{p}+=")].iter().any(|o| start.starts_with(o.as_str()))
                 || (w.contains("${") && ["=", ":=", "::="].iter().any(|o| w.contains(&format!("{p}{o}"))))
                 || (w == p && i > 0 && words[i - 1].starts_with('-') && words[i - 1].contains('A'))
+                || (w == p && names_written(&words[..i]))
         })
     })
+}
+
+/// Whether the word after `before` is a name `read`, `set -A` or `zstyle` writes: for `read` and `zstyle`, any of
+/// their bare words (`read -A -r functions`, `zstyle -a ctx style functions`); for `set`, the first word after its
+/// options when one has `A` (`set +A functions ...`, but not `set -A arr functions`).
+fn names_written(before: &[String]) -> bool {
+    let Some(at) = before.iter().rposition(|w| matches!(base(w), "read" | "set" | "zstyle")) else { return false };
+    if base(&before[at]) != "set" {
+        return true;
+    }
+    let opts = &before[at + 1..];
+    opts.iter().all(|o| o.starts_with(['-', '+'])) && opts.iter().any(|o| o != "--" && o.contains('A'))
 }
 
 /// The name a `NAME=value` (or `NAME+=value`) word assigns.
@@ -3746,6 +3783,48 @@ mod tests {
             "emulate -R zsh -c 'unfunction kill'",
             "emulate zsh -Lc 'unset -f kill'",
         ] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+    }
+
+    /// Security's round 3 on #781 (#782): options between `read -A` and the name, `set +A`, `zstyle -a`, and `emulate`'s
+    /// `-c` sharing a word with other options.
+    #[test]
+    fn read_set_zstyle_and_emulate_co_writing_kill_are_refused() {
+        for param in ["functions", "dis_functions", "functions_source", "aliases", "dis_aliases", "galiases"] {
+            for cmd in [
+                format!("read -A -r {param} <<< 'kill /bin/kill'"),
+                format!("read -A -- {param} <<< 'kill /bin/kill'"),
+                format!("read -A -u0 {param} <<< 'kill /bin/kill'"),
+                format!("read -A -t 1 {param} <<< 'kill /bin/kill'"),
+                format!("read -A -E {param} <<< 'kill /bin/kill'"),
+                format!("builtin read -A -r {param} <<< 'kill /bin/kill'"),
+                format!("set +A {param} kill '/bin/kill \"$@\"'"),
+                format!("set -A -- {param} kill /bin/kill"),
+                format!("zstyle -a ':x' y {param}"),
+            ] {
+                assert!(unscoped(&cmd), "should refuse: {cmd}");
+            }
+        }
+        for cmd in [
+            "emulate zsh -co extendedglob 'unfunction kill'",
+            "emulate -Lco extendedglob 'unset -f kill'",
+            "emulate zsh -o extendedglob -c 'unfunction kill'",
+        ] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+        for cmd in ["set -A arr functions", "set -o functions", "read -r line", "zstyle -a ':x' y arr", "emulate zsh -co extendedglob 'echo hi'"] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+        }
+    }
+
+    /// `-m` asks only when its pattern may match a kill name or a parameter that holds functions (#782).
+    #[test]
+    fn a_pattern_asks_only_when_it_may_match_loft_names() {
+        for cmd in ["unset -m 'TMP_*'", "unset -m 'GIT_?EIL*'", "unhash -m 'xyz*'", "disable -fm 'git*'", "unfunction -m 'nvm_*'"] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+        }
+        for cmd in ["unset -m 'func*'", "unset -m '*'", "unset -m 'gali?ses'", "unset -m '[a-z]*'", "unset -m \"$P\"", "unfunction -m 'kil*'", "unfunction -m '*ll'", "disable -fm 'k(i|x)ll'", "unhash -fm 'pk*'"] {
             assert!(unscoped(cmd), "should refuse: {cmd}");
         }
     }
