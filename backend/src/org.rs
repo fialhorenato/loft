@@ -480,7 +480,7 @@ The request:
 /// in a way that can't be read, is high: it then waits for the member.
 pub async fn rate(state: &AppState, agent: &Agent, from: &str, text: &str) -> (String, String) {
     let prompt = format!("{RISK_PROMPT}<agent>{}</agent>\n<from>{}</from>\n<request>\n{}\n</request>", agent.name, from, text);
-    let mut cmd = tokio::process::Command::new(state.settings.get().claude_bin);
+    let mut cmd = crate::sys::async_command(crate::sys::program(&state.settings.get().claude_bin));
     cmd.args(["-p", "--model", "sonnet", "--output-format", "json", "--tools", "", "--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#])
         .args(["--setting-sources", ""])
         .current_dir(&state.cfg.storage_dir)

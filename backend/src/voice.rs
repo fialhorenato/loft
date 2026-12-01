@@ -15,7 +15,6 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 use crate::api::{ApiError, bad};
 use crate::state::AppState;
@@ -200,7 +199,8 @@ async fn run(state: &AppState, text: &str, prompt: &str, effort: Option<&str>, t
     let name = std::path::Path::new("loft-voice").join(format!("{}.md", uuid::Uuid::new_v4()));
     let file = TempFile(dir.join(&name));
     crate::agents::write_private(&file.0, prompt)?;
-    let mut cmd = Command::new(state.settings.get().claude_bin);
+    // Found the way agents find it: also in Homebrew's and `~/.local/bin` when the service's PATH is short.
+    let mut cmd = crate::sys::async_command(crate::sys::program(&state.settings.get().claude_bin));
     // No tools, no MCP, none of the user's settings: a single text-in, text-out turn.
     cmd.current_dir(&dir)
         .args(["-p", "--model", "haiku", "--output-format", "text"])
@@ -237,7 +237,7 @@ async fn run(state: &AppState, text: &str, prompt: &str, effort: Option<&str>, t
 /// `text` cleaned by Apple's on-device model. None, for Haiku to clean it, when fm is missing, fails, times out, or
 /// does more than a cleanup: adds words the speaker didn't say (a translation, an answer). The dictation goes on stdin.
 async fn clean_on_device(text: &str) -> Option<String> {
-    let mut child = Command::new(fm_bin())
+    let mut child = crate::sys::async_command(fm_bin())
         .args(["respond", "--no-stream", "--greedy", "--instructions", FM_PROMPT])
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
@@ -343,7 +343,7 @@ async fn transcribe_on_mac(state: &AppState, q: TranscribeQuery, audio: Bytes) -
         }
         return Ok(Json(json!({ "text": "", "final": q.last })));
     }
-    let out = Command::new(&helper).arg(&file.0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).output();
+    let out = crate::sys::async_command(&helper).arg(&file.0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).output();
     let out = tokio::time::timeout(transcribe_timeout(size), out).await.map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "Transcribing timed out.".into()))?;
     let out = out.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("Couldn't start the transcriber: {e}")))?;
     let reason = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -408,7 +408,7 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A quick check's stdout on exit 0, or the first line it wrote on failure (at most 200 characters; empty if none).
 async fn check(bin: &std::path::Path, args: &[&str]) -> Result<String, (Option<i32>, String)> {
-    let out = Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).output();
+    let out = crate::sys::async_command(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).output();
     match tokio::time::timeout(CHECK_TIMEOUT, out).await {
         Err(_) => Err((None, "the check timed out".into())),
         Ok(Err(e)) => Err((None, e.to_string())),
@@ -474,8 +474,7 @@ fn model_status(reason: &str) -> String {
 /// Adds `audio` to the session's file, readable only by this user; returns its size.
 fn append(file: &std::path::Path, audio: &[u8]) -> Result<u64, ApiError> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let open = || std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(file);
+    let open = || crate::owner_only::options().create(true).append(true).open(file);
     let mut f = open().or_else(|_| {
         std::fs::create_dir_all(file.parent().unwrap())?;
         open()
@@ -503,6 +502,8 @@ fn plausible(input: &str, output: &str) -> bool {
 }
 
 #[cfg(test)]
+// Most of these fake commands with shell scripts, which run on Unix only.
+#[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 mod tests {
     use super::*;
     #[cfg(target_os = "macos")]
@@ -552,6 +553,7 @@ case "$input" in
 esac
 "#;
 
+    #[cfg(unix)]
     fn fake_state() -> AppState {
         let mut st = crate::tasks::tests::state();
         let dir = st.cfg.root.as_path().to_path_buf();
@@ -574,6 +576,7 @@ esac
         format!("{tag} so the cart total is wrong after a split payment and {}", "we really need to look at it again ".repeat(12))
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn briefs_long_dictations_and_keeps_the_original_otherwise() {
         let st = fake_state();
@@ -617,6 +620,7 @@ esac
     }
 
     /// A stand-in `fm` with `body` as its script; it logs its arguments.
+    #[cfg(unix)]
     fn fake_fm(st: &AppState, body: &str) {
         let bin = st.cfg.root.as_path().join("fake-fm");
         std::fs::write(&bin, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.args\"\n{body}\n")).unwrap();
@@ -628,6 +632,7 @@ esac
         clean(State(st.clone()), Json(CleanBody { text: text.into() })).await.ok().unwrap().0
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn cleanup_runs_on_the_device_model_and_falls_back_to_haiku() {
         let st = fake_state();
@@ -711,6 +716,7 @@ esac
     }
 
     /// A stand-in `loft-transcribe` with `body` as its script, where the backend looks for the helper.
+    #[cfg(unix)]
     fn fake_helper(st: &AppState, body: &str) {
         let bin = helper(st);
         std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
@@ -767,6 +773,7 @@ esac
         assert!(!std::env::temp_dir().join("loft-voice").join(format!("{id}.pcm")).exists(), "the final chunk ends the session");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn refuses_a_session_id_that_isnt_a_plain_name_and_odd_audio() {
         let st = crate::tasks::tests::state();
@@ -781,7 +788,8 @@ esac
     #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn the_whisper_state_is_never_from_the_cache() {
-        let st = fake_state();
+        // Not fake_state: its fake Claude is a shell script, and this runs on Windows too.
+        let st = crate::tasks::tests::state();
         let first = status_within(&st, Duration::from_secs(60)).await;
         assert_eq!((first["whisper"]["model"].as_str(), first["speech"]["ready"].as_bool()), (Some("large-v3-turbo"), Some(false)));
         std::fs::create_dir_all(crate::whisper::dir(&st)).unwrap();

@@ -222,7 +222,7 @@ fn settle(dir: &Path, m: &'static Model, r: Result<(), String>) {
 // ---- status ---------------------------------------------------------------------------------------------------
 
 /// Why there is no voice here: the build has no whisper.cpp, which the user chooses (and which needs CMake and libclang).
-pub const UNAVAILABLE: &str = "voice isn't installed in this build. It needs CMake and LLVM: answer yes to Install voice in ./setup.sh, or turn voice on in Settings";
+pub const UNAVAILABLE: &str = "voice isn't installed in this build. It needs CMake and LLVM: answer yes to Install voice in ./setup.sh, or use Set up voice in Settings";
 
 /// Whether this machine would transcribe with whisper.cpp but this build has none (a Mac never does).
 const ENGINE_OFF: bool = cfg!(not(any(target_os = "macos", whisper_engine)));
@@ -675,7 +675,7 @@ fn on_path(program: &str) -> bool {
 
 /// What scripts/voice-feature.sh says about the tools (`cmake=1`, `libclang=0`): the one place that knows how to look.
 async fn tools(root: &Path) -> (bool, bool) {
-    let out = tokio::process::Command::new("bash").args(["scripts/voice-feature.sh", "tools"]).current_dir(root).output().await;
+    let out = crate::sys::async_command("bash").args(["scripts/voice-feature.sh", "tools"]).current_dir(root).output().await;
     let text = out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
     (text.contains("cmake=1"), text.contains("libclang=1"))
 }
@@ -695,6 +695,14 @@ pub async fn engine_status(State(state): State<AppState>) -> Result<Json<Value>,
     })))
 }
 
+/// A hosted machine has voice built in and no checkout to rebuild.
+fn refuse_when_hosted(hosted: bool) -> Result<(), ApiError> {
+    if hosted {
+        return Err(ApiError(StatusCode::CONFLICT, "Voice is built into hosted machines: there is nothing to rebuild.".into()));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 pub struct EngineSet {
     on: bool,
@@ -706,9 +714,11 @@ pub async fn engine_set(State(state): State<AppState>, Json(p): Json<EngineSet>)
     if cfg!(target_os = "macos") {
         return Err(unsupported().unwrap());
     }
-    if matches!(state.update.lock().unwrap().phase, crate::updater::Phase::Updating) {
+    refuse_when_hosted(crate::hosted::on())?;
+    // Claimed in one step, so a second request can't pass the same check while the tools are looked at.
+    let Some(claim) = crate::updater::claim_voice(&state) else {
         return Err(ApiError(StatusCode::CONFLICT, "Loft is already rebuilding.".into()));
-    }
+    };
     if p.on {
         let (cmake, libclang) = tools(&state.cfg.root).await;
         if !(cmake && libclang) {
@@ -720,7 +730,9 @@ pub async fn engine_set(State(state): State<AppState>, Json(p): Json<EngineSet>)
     s.voice = p.on;
     state.settings.save(s).map_err(|e| bad(e.to_string()))?;
     // The running build has the engine already (or lacks it already, for off): the setting is all there is to change.
+    // (The claim is given back, as the status was, when this returns or the client goes away before.)
     if p.on != !ENGINE_OFF {
+        claim.keep();
         crate::updater::rebuild(state.clone(), state.cfg.root.clone(), move |st: &AppState| {
             let mut s = st.settings.get();
             s.voice = was;
@@ -738,6 +750,12 @@ mod tests {
     use axum::http::{HeaderMap, header};
     use axum::response::IntoResponse;
     use axum::routing::get;
+
+    #[test]
+    fn a_hosted_machine_refuses_to_rebuild_for_voice() {
+        assert_eq!(refuse_when_hosted(true).unwrap_err().0, StatusCode::CONFLICT);
+        assert!(refuse_when_hosted(false).is_ok());
+    }
 
     /// A model server: `data` for `/file`, honouring `Range`, and remembering the Range it was asked for.
     async fn server(data: Vec<u8>) -> (String, Arc<Mutex<Vec<String>>>) {

@@ -73,7 +73,7 @@ async fn reset_once_with(bin: Option<PathBuf>, data_dir: &Path) {
 async fn reset_with(bin: Option<PathBuf>, data_dir: &Path) -> bool {
     let dir = cache_dir(data_dir);
     if let Some(bin) = bin {
-        let mut stop = tokio::process::Command::new(bin);
+        let mut stop = crate::sys::async_command(bin);
         stop.arg("--stop-server").env("SCCACHE_DIR", &dir).env("SCCACHE_SERVER_PORT", PORT).env_remove("SCCACHE_SERVER_UDS");
         stop.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
         // No server running is fine; one that doesn't answer isn't waited on forever.
@@ -104,11 +104,11 @@ mod tests {
 
     #[test]
     fn an_installed_sccache_is_the_wrapper_with_one_capped_cache_in_the_data_folder() {
-        let mut cmd = tokio::process::Command::new("true");
+        let mut cmd = crate::sys::async_command("true");
         apply_with(&mut cmd, Some("/bin/sccache".into()), Path::new("/data"));
         let e = envs(&cmd);
         assert!(e.contains(&("RUSTC_WRAPPER".into(), "/bin/sccache".into())), "{e:?}");
-        assert!(e.contains(&("SCCACHE_DIR".into(), "/data/sccache".into())), "{e:?}");
+        assert!(e.contains(&("SCCACHE_DIR".into(), Path::new("/data").join("sccache").to_string_lossy().into_owned())), "{e:?}");
         assert!(e.contains(&("SCCACHE_CACHE_SIZE".into(), "10G".into())), "{e:?}");
         assert!(e.contains(&("SCCACHE_SERVER_PORT".into(), "4227".into())), "Loft's own server: {e:?}");
         assert!(cmd.as_std().get_envs().any(|(k, v)| k == "SCCACHE_SERVER_UDS" && v.is_none()), "never another server's socket");
@@ -116,14 +116,14 @@ mod tests {
 
     #[test]
     fn without_sccache_the_command_is_untouched() {
-        let mut cmd = tokio::process::Command::new("true");
+        let mut cmd = crate::sys::async_command("true");
         apply_with(&mut cmd, None, Path::new("/data"));
         assert!(envs(&cmd).is_empty());
     }
 
     #[test]
     fn off_clears_every_rust_wrapper() {
-        let mut cmd = tokio::process::Command::new("true");
+        let mut cmd = crate::sys::async_command("true");
         cmd.env("RUSTC_WRAPPER", "x").env("CARGO_BUILD_RUSTC_WRAPPER", "x").env("RUSTC_WORKSPACE_WRAPPER", "x");
         remove(&mut cmd);
         let gone: Vec<String> = cmd.as_std().get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_string_lossy().into()).collect();

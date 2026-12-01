@@ -20,6 +20,8 @@ mod planning;
 mod ports;
 mod guard;
 mod herdr;
+#[cfg(windows)]
+mod job;
 mod hosted;
 mod org;
 mod kill_guard;
@@ -31,6 +33,7 @@ mod mac_access;
 mod mcp;
 mod mentions;
 mod mirror;
+mod owner_only;
 mod processes;
 mod project_settings;
 mod prs;
@@ -49,6 +52,7 @@ mod simulator;
 mod state;
 mod storage;
 mod sweep;
+mod sys;
 mod system;
 mod tailnet;
 mod tags;
@@ -82,6 +86,8 @@ fn main() -> anyhow::Result<()> {
         Some(signing::ARG) => signing::cli(),
         _ => {}
     }
+    // Before any thread starts: read once, and kept from everything Loft runs (see updater::take_restart_by_exit).
+    updater::take_restart_by_exit();
     serve()
 }
 
@@ -249,8 +255,7 @@ async fn serve() -> anyhow::Result<()> {
     let root = std::env::var("LOFT_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf());
-    let data_dir = root.join(".loft");
-    std::fs::create_dir_all(&data_dir)?;
+    let data_dir = settings::data_dir(&root)?;
     let db = db::Db::open(&data_dir.join("loft.db"))?;
     // Agents' workspaces live outside any repo (ADR 0005); an older install's move out of the checkout, before any run.
     let chosen = storage::chosen(&root, &data_dir, storage::data_home)?;
@@ -311,6 +316,7 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(prs::backfill(state.clone()));
     tokio::spawn(delivery::track_open_prs(state.clone()));
     tokio::spawn(agents::backfill_context(state.clone()));
+    tokio::spawn(updater::clear_set_aside());
     // Hosted machines get new versions from the control plane, never by pulling and building on the machine.
     if !hosted::on() {
         tokio::spawn(updater::updater(state.clone(), root.clone()));
@@ -320,9 +326,11 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(needs_you::watcher(state.clone()));
     tokio::spawn(agents::quiet_watcher(state.clone()));
     tokio::spawn(processes::pruner(state.cfg.storage_dir.clone()));
-    // macOS folder access and Tailscale's HTTPS name belong to a Mac; a hosted machine has neither.
-    if !hosted::on() {
+    // macOS folder access belongs to a Mac, Tailscale's HTTPS name to the user's own machine; a hosted machine has neither.
+    if api::ON_MAC && !hosted::on() {
         tokio::spawn(mac_access::watcher(state.clone()));
+    }
+    if !hosted::on() {
         let port = state.cfg.port;
         tokio::task::spawn_blocking(move || tailnet::check_https(port));
     }
@@ -331,7 +339,7 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(actions::poller(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(sweep::scheduler(state.clone()));
-    if !hosted::on() {
+    if api::ON_MAC && !hosted::on() {
         tokio::spawn(simulator::tidier(state.clone()));
     }
     tokio::spawn(processes::idle_stopper(state.clone()));
@@ -450,6 +458,9 @@ mod tests {
             assert_eq!(encoding(&r), None, "{path}");
         }
         assert!(get("/api/info", "").send().await.unwrap().content_length().unwrap() < 1024, "/api/info isn't small any more");
+        let info: serde_json::Value = get("/api/info", "").send().await.unwrap().json().await.unwrap();
+        assert_eq!(info["platform"], std::env::consts::OS);
+        assert_eq!(info["features"].as_array().unwrap().iter().any(|f| f == "simulator"), cfg!(target_os = "macos"), "{info}");
 
         // The event stream's first message arrives right away, uncompressed.
         let mut r = get("/api/events", "gzip, br").send().await.unwrap();

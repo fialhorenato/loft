@@ -7,6 +7,9 @@ const backend = process.env.LOFT_BACKEND ?? `http://127.0.0.1:${backendPort}`;
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  // Loft builds its web app on the machine that serves it, so the page knows whether it runs on a Mac before
+  // /api/info answers: Mac-only features neither flash in off the Mac nor pop in late on it.
+  define: { __LOFT_BUILT_ON_MAC__: JSON.stringify(process.platform === "darwin") },
   server: {
     port: Number(process.env.LOFT_WEB_PORT ?? 7421),
     strictPort: true,

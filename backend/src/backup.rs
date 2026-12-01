@@ -4,7 +4,6 @@
 //! Restoring one is manual: see docs/backups.md.
 
 use std::collections::HashSet;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,9 +16,11 @@ use serde::Serialize;
 
 use crate::api::ApiResult;
 use crate::state::AppState;
+use crate::sys::Canonical;
 
-/// Under the home folder, when Settings names no other.
-const DEFAULT_DIR: &str = "Library/Application Support/Loft/backups";
+/// Under the system's data folder (`~/Library/Application Support` on a Mac, `%APPDATA%` on Windows,
+/// `$XDG_DATA_HOME` or `~/.local/share` on Linux), when Settings names no other.
+const DEFAULT_DIR: &str = "Loft/backups";
 /// iCloud Drive's own folder under the home folder, there only once iCloud Drive is on.
 const ICLOUD_DRIVE: &str = "Library/Mobile Documents/com~apple~CloudDocs";
 /// A backup's folder name: when it was made, in local time.
@@ -61,13 +62,88 @@ pub struct Failure {
 /// The backups folder Settings names, or the default one.
 pub fn dir(s: &crate::settings::Settings) -> PathBuf {
     match s.backup_dir.trim() {
-        "" => dirs::home_dir().unwrap_or_default().join(DEFAULT_DIR),
+        "" => dirs::data_dir().unwrap_or_default().join(DEFAULT_DIR),
         d => PathBuf::from(d),
     }
 }
 
-/// The iCloud Drive choice for this Mac's user.
+/// Where Linux kept the default backups folder before it moved to the system's data folder (under the home folder).
+const OLD_LINUX_DIR: &str = "Library/Application Support/Loft/backups";
+
+/// The old Linux default folder (`OLD_LINUX_DIR`), on Linux when Settings names no backups folder: whether or not it's
+/// still there.
+fn old_default(settings: &crate::settings::Settings) -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") || !settings.backup_dir.trim().is_empty() {
+        return None;
+    }
+    dirs::home_dir().map(|home| home.join(OLD_LINUX_DIR))
+}
+
+/// On Linux, moves the default backups folder from where it used to be to where it is now, once: when the old one
+/// exists and the new one doesn't yet, so retention and restore-backup.sh see the backups made before.
+fn move_old_default(settings: &crate::settings::Settings) {
+    if let Some(old) = old_default(settings) {
+        move_old(&old, &dir(settings), |from, to| std::fs::rename(from, to));
+    }
+}
+
+/// Moves the folder `old` to `new` when `old` is a folder and nothing is at `new` yet. When `rename` can't (`new` on
+/// another disk), the backups in `old` are copied to `new` and deleted from `old`; when that fails too, they stay in
+/// `old`, which each backup then prunes together with `new` (`prune`).
+fn move_old(old: &Path, new: &Path, rename: impl Fn(&Path, &Path) -> std::io::Result<()>) {
+    if !old.is_dir() || std::fs::symlink_metadata(new).is_ok() {
+        return;
+    }
+    let Err(e) = new.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| rename(old, new)) else {
+        tracing::info!("moved the backups folder from {} to {}", old.display(), new.display());
+        return;
+    };
+    let (o, n) = (old.display(), new.display());
+    match copy_backups(old, new) {
+        Ok(count) => tracing::info!("couldn't move the backups folder from {o} to {n} ({e}), so copied its {count} backups there and deleted them from {o}"),
+        Err(c) => tracing::warn!("couldn't move the backups folder from {o} to {n} ({e}) nor copy its backups there ({c:#}): they stay in {o}, which is still pruned"),
+    }
+}
+
+/// Copies the backups in `old` to the new folder `new`, all or none, then deletes them from `old`, and `old` itself
+/// once nothing else is in it. How many it copied.
+fn copy_backups(old: &Path, new: &Path) -> Result<usize> {
+    let partial = new.with_extension("partial");
+    let _ = std::fs::remove_dir_all(&partial);
+    let copied = (|| -> Result<Vec<PathBuf>> {
+        crate::owner_only::create_dir(&partial, false).with_context(|| format!("can't create {}", partial.display()))?;
+        let mut copied = vec![];
+        for at in list(old) {
+            let name = at.format(NAME).to_string();
+            let (from, to) = (old.join(&name), partial.join(&name));
+            crate::owner_only::create_dir(&to, false)?;
+            for f in std::fs::read_dir(&from)?.flatten().filter(|f| f.file_type().is_ok_and(|t| t.is_file())) {
+                let file = to.join(f.file_name());
+                std::fs::copy(f.path(), &file).with_context(|| format!("can't copy {}", f.path().display()))?;
+                crate::owner_only::file(&file)?;
+            }
+            copied.push(from);
+        }
+        std::fs::rename(&partial, new)?;
+        Ok(copied)
+    })()
+    .inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&partial);
+    })?;
+    for from in &copied {
+        if let Err(e) = std::fs::remove_dir_all(from) {
+            tracing::warn!("couldn't delete {} after copying it to {}: {e}", from.display(), new.display());
+        }
+    }
+    let _ = std::fs::remove_dir(old);
+    Ok(copied.len())
+}
+
+/// The iCloud Drive choice for this Mac's user: iCloud Drive is Mac-only.
 fn icloud() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
     dirs::home_dir().and_then(|h| icloud_in(&h))
 }
 
@@ -81,7 +157,7 @@ fn icloud_in(home: &Path) -> Option<PathBuf> {
 /// Backs up `db` (and `settings`, when there is one) into a new folder under `root` named for `at`, and
 /// checks the copy. Blocking. The folder appears only once it's complete.
 pub fn make(db: &Path, settings: &Path, root: &Path, at: NaiveDateTime) -> Result<Last> {
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(root).with_context(|| format!("can't create {}", root.display()))?;
+    crate::owner_only::create_dir(root, true).with_context(|| format!("can't create {}", root.display()))?;
     let done = root.join(at.format(NAME).to_string());
     // Back up now twice in the same second: the backup just made is as fresh, so it is the answer.
     if done.join("loft.db").is_file() {
@@ -89,13 +165,13 @@ pub fn make(db: &Path, settings: &Path, root: &Path, at: NaiveDateTime) -> Resul
     }
     let partial = done.with_extension("partial");
     let _ = std::fs::remove_dir_all(&partial);
-    std::fs::DirBuilder::new().mode(0o700).create(&partial).with_context(|| format!("can't create {}", partial.display()))?;
+    crate::owner_only::create_dir(&partial, false).with_context(|| format!("can't create {}", partial.display()))?;
     let made = (|| -> Result<u64> {
         let out = partial.join("loft.db");
         // Never create: a missing database is an error, not an empty backup.
         let src = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         src.execute("VACUUM INTO ?1", [out.to_string_lossy()])?;
-        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600))?;
+        crate::owner_only::file(&out)?;
         let check: String = Connection::open_with_flags(&out, OpenFlags::SQLITE_OPEN_READ_ONLY)?.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         if check != "ok" {
             bail!("the copy failed its integrity check: {check}");
@@ -104,7 +180,7 @@ pub fn make(db: &Path, settings: &Path, root: &Path, at: NaiveDateTime) -> Resul
         if settings.exists() {
             let to = partial.join("settings.json");
             std::fs::copy(settings, &to)?;
-            std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o600))?;
+            crate::owner_only::file(&to)?;
             bytes += std::fs::metadata(&to)?.len();
         }
         Ok(bytes)
@@ -167,7 +243,7 @@ fn resolved(p: &Path) -> PathBuf {
     let mut rest = vec![];
     let mut cur = p;
     loop {
-        if let Ok(real) = cur.canonicalize() {
+        if let Ok(real) = cur.canonical() {
             return rest.iter().rev().fold(real, |acc, name| acc.join(name));
         }
         match (cur.parent(), cur.file_name()) {
@@ -200,12 +276,15 @@ fn keep(mut times: Vec<NaiveDateTime>) -> HashSet<NaiveDateTime> {
     kept
 }
 
-/// Deletes the backups in `root` that `keep` doesn't keep.
-pub fn prune(root: &Path) {
-    let times = list(root);
-    let kept = keep(times.clone());
-    for t in times.into_iter().filter(|t| !kept.contains(t)) {
-        if let Err(e) = std::fs::remove_dir_all(root.join(t.format(NAME).to_string())) {
+/// Deletes the backups that `keep` doesn't keep from `root` and, when it's a folder, from `old` (the old Linux default
+/// folder, when Loft couldn't move it: see `move_old`). Both are kept as one set, so the backups in `old` age out as
+/// newer ones land in `root`.
+pub fn prune(root: &Path, old: Option<&Path>) {
+    let folders = std::iter::once(root).chain(old.filter(|o| o.is_dir() && *o != root));
+    let all: Vec<(&Path, NaiveDateTime)> = folders.flat_map(|f| list(f).into_iter().map(move |t| (f, t))).collect();
+    let kept = keep(all.iter().map(|(_, t)| *t).collect());
+    for (folder, t) in all.into_iter().filter(|(_, t)| !kept.contains(t)) {
+        if let Err(e) = std::fs::remove_dir_all(folder.join(t.format(NAME).to_string())) {
             tracing::warn!("deleting an old backup: {e}");
         }
     }
@@ -217,7 +296,10 @@ static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Makes a backup now and prunes old ones, then records the result for Settings and Needs you.
 pub async fn run(state: &AppState) -> Status {
     let _one = RUNNING.lock().await;
-    let root = dir(&state.settings.get());
+    let (root, old) = {
+        let s = state.settings.get();
+        (dir(&s), old_default(&s))
+    };
     let db = state.db.path().unwrap_or_default();
     let settings = db.with_file_name("settings.json");
     let loft = [state.cfg.root.clone(), state.cfg.storage_dir.clone()];
@@ -231,7 +313,7 @@ pub async fn run(state: &AppState) -> Status {
                 make(&db, &settings, &root, Local::now().naive_local())
             };
             if made.is_ok() {
-                prune(&root);
+                prune(&root, old.as_deref());
             }
             (made, newest(&root))
         })
@@ -268,6 +350,8 @@ fn due(s: &Status, now: DateTime<Local>, quiet: bool) -> bool {
 /// The day's backup. Looks at the backups folder at start and whenever Settings points elsewhere;
 /// otherwise each tick reads only what the last backup recorded.
 pub async fn scheduler(state: AppState) {
+    let settings = state.settings.get();
+    let _ = tokio::task::spawn_blocking(move || move_old_default(&settings)).await;
     let mut tick = tokio::time::interval(Duration::from_secs(5 * 60));
     loop {
         tick.tick().await;
@@ -310,6 +394,7 @@ pub async fn now(State(state): State<AppState>) -> ApiResult<Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
     fn t(s: &str) -> NaiveDateTime {
@@ -322,6 +407,63 @@ mod tests {
         d
     }
 
+    #[test]
+    fn the_old_default_folder_moves_to_the_new_one_once() {
+        let d = temp();
+        let (old, new) = (d.join("home/Library/Application Support/Loft/backups"), d.join("data/Loft/backups"));
+        std::fs::create_dir_all(old.join("2026-11-08_031500")).unwrap();
+        std::fs::write(old.join("2026-11-08_031500/loft.db"), "db").unwrap();
+        move_old(&old, &new, |a, b| std::fs::rename(a, b));
+        assert!(!old.exists());
+        assert_eq!(std::fs::read_to_string(new.join("2026-11-08_031500/loft.db")).unwrap(), "db");
+        // A new folder already there (backups made since) is left alone, as is the old one then.
+        std::fs::create_dir_all(old.join("2026-11-01_031500")).unwrap();
+        move_old(&old, &new, |a, b| std::fs::rename(a, b));
+        assert!(old.join("2026-11-01_031500").is_dir() && !new.join("2026-11-01_031500").exists());
+        // No old folder: nothing happens.
+        let none = d.join("nothing");
+        move_old(&none, &d.join("other"), |a, b| std::fs::rename(a, b));
+        assert!(!d.join("other").exists());
+    }
+
+    #[test]
+    fn when_the_old_folder_cant_be_renamed_its_backups_are_copied() {
+        let d = temp();
+        let (old, new) = (d.join("home/Library/Application Support/Loft/backups"), d.join("data/Loft/backups"));
+        let names = ["2026-11-01_031500", "2026-11-08_031500"];
+        for name in names {
+            std::fs::create_dir_all(old.join(name)).unwrap();
+            std::fs::write(old.join(name).join("loft.db"), name).unwrap();
+            std::fs::write(old.join(name).join("settings.json"), "{}").unwrap();
+        }
+        std::fs::write(old.join("notes.txt"), "mine").unwrap();
+        let other_disk = |_: &Path, _: &Path| Err(std::io::Error::other("Invalid cross-device link"));
+        move_old(&old, &new, other_disk);
+        for name in names {
+            assert_eq!(std::fs::read_to_string(new.join(name).join("loft.db")).unwrap(), name);
+            assert_eq!(std::fs::read_to_string(new.join(name).join("settings.json")).unwrap(), "{}");
+            assert!(!old.join(name).exists(), "deleted from the old folder once copied");
+            #[cfg(unix)]
+            assert_eq!((mode(&new), mode(&new.join(name)), mode(&new.join(name).join("loft.db"))), (0o700, 0o700, 0o600));
+        }
+        // Anything else stays where it was, and so does the folder holding it.
+        assert_eq!(std::fs::read_to_string(old.join("notes.txt")).unwrap(), "mine");
+        assert!(!new.with_extension("partial").exists());
+
+        // A copy that can't finish leaves no half-made folder, and the backups where they were (pruned there).
+        let (old, new) = (d.join("old2"), d.join("taken"));
+        std::fs::create_dir_all(old.join(names[0])).unwrap();
+        std::fs::write(old.join(names[0]).join("loft.db"), "db").unwrap();
+        std::fs::create_dir_all(new.join("something")).unwrap();
+        assert!(copy_backups(&old, &new).is_err());
+        assert!(!new.with_extension("partial").exists() && !new.join(names[0]).exists());
+        assert_eq!(std::fs::read_to_string(old.join(names[0]).join("loft.db")).unwrap(), "db");
+        // Nor when the new folder's parent can't be made: nothing moves.
+        std::fs::write(d.join("file"), "").unwrap();
+        move_old(&old, &d.join("file/backups"), other_disk);
+        assert!(old.join(names[0]).join("loft.db").is_file());
+    }
+
     /// A state whose backups go to a temp folder, never the real one.
     fn state_backing_up_to(root: &Path) -> AppState {
         let st = crate::tasks::tests::state();
@@ -331,10 +473,12 @@ mod tests {
         st
     }
 
+    #[cfg(unix)]
     fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).unwrap().mode() & 0o777
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_backup_made_while_loft_writes_has_every_committed_row_and_is_owner_only() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -388,6 +532,21 @@ mod tests {
         assert_eq!(settings["backup_dir"], serde_json::json!(root.to_string_lossy()));
     }
 
+    #[test]
+    fn the_default_folder_is_in_the_system_data_folder() {
+        let s = crate::settings::Settings::default();
+        #[cfg(unix)]
+        let home = dirs::home_dir().unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(dir(&s), home.join("Library/Application Support/Loft/backups"), "unchanged on a Mac");
+        #[cfg(windows)]
+        assert_eq!(dir(&s), PathBuf::from(std::env::var_os("APPDATA").unwrap()).join("Loft").join("backups"));
+        #[cfg(target_os = "linux")]
+        assert_eq!(dir(&s), std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|d| d.is_absolute()).unwrap_or(home.join(".local/share")).join("Loft/backups"));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(icloud(), None, "iCloud Drive is Mac-only");
+    }
+
     #[tokio::test]
     async fn two_backups_in_the_same_second_both_succeed_with_one_folder() {
         let base = temp();
@@ -404,6 +563,7 @@ mod tests {
         assert!(names.iter().all(|n| !n.ends_with(".partial")), "{names:?}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_backup_is_recorded_until_a_good_one_and_leaves_nothing_behind() {
         let base = temp();
@@ -467,10 +627,44 @@ mod tests {
         }
         std::fs::write(root.join("notes.txt"), "mine").unwrap();
         std::fs::create_dir_all(root.join("2020-01-01_000000.partial")).unwrap();
-        prune(&root);
+        prune(&root, None);
         assert_eq!(list(&root).len(), 10, "7 days + the 3 earlier weeks");
         assert!(root.join("notes.txt").exists() && root.join("2020-01-01_000000.partial").exists(), "anything else is left alone");
         assert_eq!(newest(&root).unwrap().at.naive_local(), end);
+    }
+
+    #[test]
+    fn backups_left_in_the_old_folder_age_out_with_the_new_ones() {
+        let d = temp();
+        let (root, old) = (d.join("new"), d.join("old"));
+        let add = |folder: &Path, at: NaiveDateTime| {
+            let b = folder.join(at.format(NAME).to_string());
+            std::fs::create_dir_all(&b).unwrap();
+            std::fs::write(b.join("loft.db"), "x").unwrap();
+        };
+        // 30 days of backups the move couldn't take along, then a daily backup in the new folder from 2026-11-01.
+        for day in 1..=30 {
+            add(&old, t(&format!("2026-10-{day:02} 03:00")));
+        }
+        std::fs::write(old.join("notes.txt"), "mine").unwrap();
+        let mut olds: Vec<usize> = vec![];
+        for day in 1..=29 {
+            add(&root, t(&format!("2026-11-{day:02} 03:00")));
+            prune(&root, Some(&old));
+            olds.push(list(&old).len());
+        }
+        // Pruned as one set: on Sunday 2026-11-01 the old folder keeps its last 6 days (10-25..30, the last one this
+        // week's too) and the newest of 2 earlier weeks (10-11, 10-18)...
+        assert_eq!(olds[0], 6 + 2);
+        // ...and once the new folder holds 7 days and 4 weeks of its own (up to Sunday 2026-11-29), nothing old is kept.
+        assert_eq!(list(&old), vec![]);
+        assert_eq!(list(&root).len(), 7 + 3, "7 days + the 3 earlier weeks, all in the new folder");
+        assert!(olds.windows(2).all(|w| w[1] <= w[0]), "the old folder only shrinks: {olds:?}");
+        assert!(old.join("notes.txt").exists(), "anything else is left alone");
+        // No old folder, or the same folder twice: just the new one is pruned.
+        prune(&root, Some(&d.join("gone")));
+        prune(&root, Some(&root));
+        assert_eq!(list(&root).len(), 10);
     }
 
     #[test]
@@ -518,6 +712,7 @@ mod tests {
         assert_eq!(items(&st).len(), 1, "never a good one");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn icloud_drive_is_offered_only_when_it_is_on_and_takes_the_next_backup() {
         let home = temp();
@@ -548,6 +743,7 @@ mod tests {
         assert!(put(&home.join(ICLOUD_DRIVE).join("Other backups")).await.is_err_and(|e| e.1.contains("git repository")));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn settings_refuse_a_backups_folder_that_is_relative_or_inside_loft_or_a_repo() {
         let st = crate::tasks::tests::state();
