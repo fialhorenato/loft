@@ -1,9 +1,9 @@
 // Run with `pnpm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chosenRows, ticksAfter, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, cleanLineText, gitCheckText, oneLine, shownCommand } from "../src/lib/format.ts";
+import { afterCheck, chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, gitCheckText, oneLine, shownCommand } from "../src/lib/format.ts";
 
-const item = (o: Partial<{ label: string; blocked: string; opens: boolean }> = {}) => ({
+const item = (o: Partial<{ label: string; blocked: string; opens: boolean; ticked: boolean; to_check: boolean; path: string }> = {}) => ({
   agent: "a", path: "/s/a/loft", rel: "loft", name: "loft", kind: "clone" as const, bytes: 1, changed: "", command: "rm -rf /s/a/loft",
   label: "", note: "", warning: "", ticked: false, blocked: "", opens: false, ...o,
 });
@@ -98,7 +98,9 @@ test("a clone is Deletable only after a clean check; select all skips unchecked 
   const folder = { ...item(), path: "/s/a/out", kind: "build" as const };
   const working = { ...item(), path: "/s/b/x", blocked: "Working" };
   assert.equal(cleanState(clone, 0).text, "Check git first");
-  assert.equal(cleanState(clone, 0, { state: "unsafe", lines: [] }).text, "Check git first");
+  assert.equal(cleanState(clone, 0, null).text, "Checking git…");
+  assert.equal(cleanState(clone, 0, { state: "unsafe", lines: ["1 commit not pushed (main)", "Stashed changes"] }).text, "1 commit not pushed (main) · Stashed changes");
+  assert.equal(cleanState(clone, 0, { state: "unknown", lines: ["Can't check: x"] }).text, "Can't check: x");
   assert.equal(cleanState(clone, 0, { state: "safe", lines: [] }).text, "Deletable · checked");
   assert.equal(cleanState(folder, 0).text, "Deletable");
   const checks = new Map<string, any>();
@@ -127,10 +129,15 @@ test("Clean starts with the rows the API ticks, but not clones, locked rows or w
   assert.deepEqual([...initialTicks([out, open, clone, working])], ["/s/a/dev.log"]);
 });
 
-test("only a safe check leaves a row ticked, so a re-check that finds trouble unticks it", () => {
-  assert.equal(ticksAfter({ state: "safe", lines: [] }), true);
-  assert.equal(ticksAfter({ state: "unsafe", lines: [] }), false);
-  assert.equal(ticksAfter({ state: "unknown", lines: [] }), false);
+test("a clone's checkbox works only after a safe check: not before, while it runs, or when unsafe", () => {
+  const clone = item({});
+  const folder = { ...item(), path: "/s/a/out", kind: "build" as const };
+  assert.equal(tickable(clone, undefined), false);
+  assert.equal(tickable(clone, null), false);
+  assert.equal(tickable(clone, { state: "unsafe", lines: [] }), false);
+  assert.equal(tickable(clone, { state: "unknown", lines: [] }), false);
+  assert.equal(tickable(clone, { state: "safe", lines: [] }), true);
+  assert.equal(tickable(folder, undefined), true);
 });
 
 test("Delete selected takes only ticked rows the filters show, folders opened inside them included", () => {
@@ -140,4 +147,37 @@ test("Delete selected takes only ticked rows the filters show, folders opened in
   const ticked = new Set(["/s/a/x", "/s/b/y", "/s/a/x/out"]);
   assert.deepEqual(chosenRows([a], new Map([[a.path, [child]]]), ticked).map((i) => i.path), ["/s/a/x", "/s/a/x/out"]);
   assert.equal(chosenRows([a], new Map(), ticked).some((i) => i.path === hidden.path), false);
+});
+
+test("a deferred preview's clone is locked until its check: the page unlocks it, and only a safe check makes it selectable", () => {
+  const waiting = item({ blocked: "Checking git…", to_check: true });
+  const log = { ...item({ path: "/s/a/dev.log", ticked: true }), kind: "file" as const };
+  // Left as the API sent it (an older client), it can't be ticked or selected.
+  assert.equal(cleanState(waiting, 0).locked, true);
+  assert.deepEqual(initialTicks([waiting, log]).size, 1);
+  // The page takes the lock off; the row is not ticked and not selectable until the check says safe.
+  const [open, other] = unlockToCheck([waiting, log]);
+  assert.equal(open.blocked, "");
+  assert.equal(other, log);
+  assert.equal(initialTicks([open]).size, 0);
+  const checks = new Map<string, { state: "safe" | "unsafe" | "unknown"; lines: string[] } | null>([[open.path, null]]);
+  assert.equal(selectable([open], checks).length, 0, "while the check is pending");
+  checks.set(open.path, { state: "unsafe", lines: [] });
+  assert.equal(selectable([open], checks).length, 0, "when it finds unpushed work");
+  checks.set(open.path, { state: "safe", lines: [] });
+  assert.equal(selectable([open], checks).length, 1);
+});
+
+test("a main clone found safe becomes selectable and tickable; before, or when unsafe, it stays kept", () => {
+  const main = item({ label: "main clone of loft", opens: true });
+  const safe = { state: "safe" as const, lines: [] };
+  assert.equal(cleanState(main, 0, safe).locked, true, "kept until checked");
+  assert.equal(selectable([main], new Map([[main.path, safe]])).length, 0);
+  const after = afterCheck(main, safe);
+  assert.equal(cleanState(after, 0, safe).locked, false);
+  assert.equal(cleanState(after, 0, safe).text, "Deletable · checked");
+  assert.deepEqual(selectable([after], new Map([[main.path, safe]])).map((i) => i.path), [main.path]);
+  assert.equal(afterCheck(main, { state: "unsafe", lines: [] }), main);
+  assert.equal(afterCheck(main, null), main);
+  assert.equal(afterCheck(main), main);
 });
