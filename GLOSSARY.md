@@ -194,6 +194,12 @@ _Avoid_: Feature PR, epic PR
 The GitHub user an issue is assigned to, shown with their GitHub profile picture. Always a person, never an agent: agents act on GitHub as the user who runs Loft.
 _Avoid_: Assignee (GitHub's field name; the concept is ownership), claimer
 
+## Platforms
+
+**Mac-only feature**:
+A part of Loft that exists only when Loft runs on a Mac: the Simulator, Mac access, opening Terminal to log in, and Herdr setup. Elsewhere (Linux, Windows) the backend doesn't offer it and the web app hides it instead of showing an error.
+_Avoid_: Mac feature, native feature
+
 ## Usage and spend
 
 **Usage week**:
@@ -203,6 +209,14 @@ _Avoid_: Billing week, 7 days, week
 **All-time spend**:
 The runs and estimated cost of every agent run since Loft started counting, kept as a stored running total: it never goes down, even when an agent is deleted or its history is cleared.
 _Avoid_: Total cost, lifetime cost
+
+**Billing account**:
+The GitHub org or personal account that pays for a repo's GitHub Actions: every private repo it owns draws from the same Included usage.
+_Avoid_: Owner (that's who an issue is assigned to), org, account
+
+**Included usage**:
+The GitHub Actions usage a Billing account's plan covers each month, a dollar amount Loft shows as Linux minutes (Free US$12 = 2,000 minutes, Team or Pro US$18 = 3,000), resetting at 00:00 UTC on the 1st. Loft reads the plan when the token may, otherwise uses the plan the user picked, and until then presumes Free.
+_Avoid_: Quota, free minutes, limit
 
 ## Push
 

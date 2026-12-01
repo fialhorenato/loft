@@ -98,7 +98,7 @@ test("waiting for CI counts from the Delivery's ci_since and links to the checks
 
 test("the Actions minutes its branch spent, once started and only when the server sends them", () => {
   assert.deepEqual(actionsMinutes({ started: true, actions_minutes: 12 }), { text: "12 min of Actions" });
-  assert.deepEqual(actionsMinutes({ started: true, actions_minutes: 7, actions_weighted: 28 }), { text: "7 min of Actions", title: "28 min of the quota (macOS 10×, Windows 2×)" });
+  assert.deepEqual(actionsMinutes({ started: true, actions_minutes: 7, actions_weighted: 28 }), { text: "7 min of Actions", title: "28 of the Included usage (macOS and Windows jobs count by their runner's price)" });
   assert.deepEqual(actionsMinutes({ started: true, actions_minutes: 7, actions_weighted: 7 }), { text: "7 min of Actions" });
   assert.deepEqual(actionsMinutes({ started: true, actions_minutes: 0 }), { text: "0 min of Actions" });
   assert.equal(actionsMinutes({ started: true, actions_minutes: null }), null);

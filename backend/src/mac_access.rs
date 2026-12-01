@@ -17,7 +17,6 @@ use axum::Json;
 use axum::extract::State;
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
-use tokio::process::Command;
 
 use crate::state::AppState;
 
@@ -59,7 +58,7 @@ pub(crate) async fn run(home: &Path, probe: &str) -> Value {
         let state = if std::fs::symlink_metadata(&dir).is_err() {
             "missing"
         } else {
-            let mut cmd = Command::new(probe);
+            let mut cmd = crate::sys::async_command(probe);
             cmd.arg(&dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
             match tokio::time::timeout(WAIT, cmd.status()).await {
                 Err(_) => "waiting",
@@ -75,7 +74,7 @@ pub(crate) async fn run(home: &Path, probe: &str) -> Value {
 /// Whether the binary is ad-hoc signed (macOS then remembers its grants only until the next build), and the
 /// identity it is signed with otherwise.
 async fn signature(exe: &Path) -> Option<(bool, Option<String>)> {
-    let out = tokio::time::timeout(WAIT, Command::new("/usr/bin/codesign").arg("-dvv").arg(exe).kill_on_drop(true).output()).await.ok()?.ok()?;
+    let out = tokio::time::timeout(WAIT, crate::sys::async_command("/usr/bin/codesign").arg("-dvv").arg(exe).kill_on_drop(true).output()).await.ok()?.ok()?;
     Some(parse_signature(&String::from_utf8_lossy(&out.stderr)))
 }
 
@@ -183,7 +182,7 @@ impl Requests {
 pub async fn watcher(state: AppState) {
     let Some(exe) = std::env::current_exe().ok().map(|p| p.display().to_string()) else { return };
     loop {
-        let child = Command::new("/usr/bin/log")
+        let child = crate::sys::async_command("/usr/bin/log")
             .args(["stream", "--style", "compact", "--predicate", PREDICATE])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -203,6 +202,8 @@ pub async fn watcher(state: AppState) {
 }
 
 #[cfg(test)]
+// Some of these use symlinks, file modes or shell commands, which are Unix only.
+#[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 mod tests {
     use super::*;
 
@@ -216,6 +217,7 @@ mod tests {
         assert_eq!(parse_signature(dev).1.as_deref(), Some("Apple Development: A B (TEAM123456)"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn each_folder_reads_as_allowed_blocked_waiting_or_missing_and_a_prompt_never_hangs_the_check() {
         let home = crate::testdir::for_this_test("mac");
@@ -242,7 +244,7 @@ mod tests {
         assert_eq!(asked, ["/Desktop", "/Documents", "/Downloads", "/Library/Application Support/com.apple.TCC"]);
         // The waiting probe was killed when the check gave up on it.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let left = std::process::Command::new("pgrep").args(["-f", probe.to_str().unwrap()]).output().unwrap();
+        let left = crate::sys::command("pgrep").args(["-f", probe.to_str().unwrap()]).output().unwrap();
         assert!(left.stdout.is_empty(), "probe still running: {}", String::from_utf8_lossy(&left.stdout));
         std::fs::remove_dir_all(&home).ok();
     }
@@ -260,6 +262,7 @@ mod tests {
         format!("2026-11-01 18:51:48.260 Df tccd[1110:270c] [com.apple.TCC:access] AUTHREQ_RESULT: msgID={id}, authValue=2, authReason=2, authVersion=1, desired_auth=0, error=(null),")
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_unanswered_folder_request_in_loft_s_name_is_a_needs_you_item_until_answered() {
         let st = crate::tasks::tests::state();

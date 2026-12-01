@@ -14,9 +14,11 @@ export function folderKey(key: string, index: number, count: number, shift = fal
 export const repoCount = (n: number) => (n === 0 ? "no repos" : `${n} repo${n === 1 ? "" : "s"}`);
 
 /** The suggestions answered for `asked` that still fit `typed` while its own answer comes: the ones whose folder name
- * starts with what's typed after the last `/`, none once a `/` begins a new folder. The typed path itself isn't one. */
-export function stillMatching<T extends { path: string }>(asked: string, typed: string, list: T[]): T[] {
+ * starts with what's typed after the last `/`, none once a `/` begins a new folder. The typed path itself isn't one.
+ * On Windows `\` is a `/` too (`C:\Users\me`, `~\projects`); the server's paths always use `/`. */
+export function stillMatching<T extends { path: string }>(asked: string, typed: string, list: T[], windows = false): T[] {
   const fresh = asked === typed;
+  if (windows) typed = typed.replaceAll("\\", "/");
   const part = typed.split("/").pop()!.toLowerCase();
   if (!fresh && part === "") return [];
   return list.filter((f) => f.path !== typed && (fresh || f.path.split("/").pop()!.toLowerCase().startsWith(part)));

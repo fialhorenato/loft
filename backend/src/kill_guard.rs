@@ -2,16 +2,19 @@
 //! `killall`) go through Loft, which lets them stop only the agent's own processes and asks the user about any
 //! other (processes.rs). This hook spots the kills that would skip it, because they don't run Loft's `kill`
 //! function or the commands it puts first on PATH:
-//! - the real command by path (`/bin/kill`, `/usr/bin/pkill`);
+//! - the real command by path (`/bin/kill`, `/usr/bin/pkill`), or on Windows by another spelling (`taskkill.exe`,
+//!   `TASKKILL`, `C:\Windows\System32\taskkill.exe`) that skips the function;
 //! - through `sudo` or `doas`, which reset PATH, or `command` or `builtin`, which skip functions;
-//! - a `kill` in another shell's script (`sh -c 'kill 123'`, `bash <<EOF`, `watch 'kill 1'`), where that shell's
-//!   own builtin runs;
+//! - a `kill` in another shell's script (`sh -c 'kill 123'`, `bash.exe <<EOF`, `watch 'kill 1'`), where that shell's
+//!   own builtin runs, and on Windows any kill `cmd` runs (`cmd //c taskkill //PID 123`, `cmd /d/c "taskkill/pid 1"`,
+//!   `start "" taskkill ...`), which finds the real taskkill;
 //! - with PATH emptied, changed or unset (`env -i kill 1`, `PATH=/bin; xargs kill`), which finds the real command;
 //! - after Loft's functions are removed or replaced (`unset -f kill`, `unfunction kill`, `alias kill=...`).
 //!
-//! It refuses those, telling the agent to run the kill by name, where Loft asks the user about any process that
+//! On Windows Loft's functions include `taskkill`. It refuses those, telling the agent to run the kill by name, where Loft asks the user about any process that
 //! isn't the agent's. (A hook's "ask" doesn't reach the user: in auto mode Claude Code's classifier answers it.)
-//! Everything else runs.
+//! A command that runs PowerShell (`powershell`, `pwsh`), `wmic` or `tskill`, which can stop any process in ways it
+//! can't read, goes to Loft instead (`POST /guard/<agent id>`), which asks the user. Everything else runs.
 //!
 //! Claude runs it before every Bash call, so it is a plain scan of the command's shell text, in this binary
 //! (`loft kill-guard`) and before any runtime starts. It looks through wrappers (`xargs`, `find -exec`, `watch`,
@@ -41,10 +44,11 @@ pub const ARG: &str = "kill-guard";
 /// claude's environment.
 pub const URL_VAR: &str = "LOFT_GUARD_URL";
 
-const REFUSAL: &str = "Loft refused this command: it runs kill, pkill or killall by path, through sudo, `command` \
-or `builtin`, as another shell's `kill`, with PATH changed, or after unsetting or redefining Loft's kill, where Loft \
-can't tell whose processes it stops. Run kill, pkill or killall by name, right in your command: Loft lets them stop \
-your own processes, and asks the user before stopping any other.";
+const REFUSAL: &str = "Loft refused this command: it runs kill, pkill, killall or taskkill by path or another \
+spelling (`taskkill.exe`), through sudo, `command` or `builtin`, as another shell's `kill` or inside `cmd`, with PATH \
+changed, or after unsetting or redefining Loft's kill, where Loft can't tell whose processes it stops. Run kill, \
+pkill or killall (or taskkill on Windows) by name, right in your command: Loft lets them stop your own processes, and \
+asks the user before stopping any other.";
 
 /// Runs as the hook: reads Claude Code's hook input on stdin and exits 2, which blocks the call and shows stderr to
 /// the agent, for a kill that skips Loft's or a change to a user's checkout the user didn't allow. Input it can't
@@ -59,8 +63,9 @@ pub fn hook() -> ! {
     // Loft gives every run a GIT_CEILING_DIRECTORIES (agents.rs), which claude passes on to this hook and the command.
     let ceiling: Vec<PathBuf> = std::env::var_os("GIT_CEILING_DIRECTORIES").map(|v| std::env::split_paths(&v).collect()).unwrap_or_default();
     let changes = outside_changes(&input, &ceiling);
-    if let (false, Ok(url)) = (changes.is_empty(), std::env::var(URL_VAR)) {
-        let body = json!({ "changes": changes });
+    let unwatched = unwatched_in(&input);
+    if let (false, Ok(url)) = (changes.is_empty() && unwatched.is_none(), std::env::var(URL_VAR)) {
+        let body = json!({ "changes": changes, "unwatched": unwatched });
         if let Ok(v) = crate::processes::post(&url, &body.to_string())
             && v["allow"] == false
         {
@@ -71,9 +76,19 @@ pub fn hook() -> ! {
     std::process::exit(0)
 }
 
-/// The `hooks` of a settings file that installs the hook, run as `exe kill-guard`. It may wait for the user that long.
+/// The `hooks` of a settings file that installs the hook, run as `exe kill-guard` (by its Git Bash path on Windows, where
+/// Claude Code runs hooks in Git Bash, and by the build an update set aside while it builds the next one, see
+/// `processes::pick_loft`). It may wait for the user that long.
 pub fn hooks(exe: &std::path::Path) -> Value {
-    let command = format!("'{}' {ARG}", exe.to_string_lossy().replace('\'', r"'\''"));
+    hooks_on(exe, cfg!(windows))
+}
+
+fn hooks_on(exe: &std::path::Path, windows: bool) -> Value {
+    let command = if windows {
+        format!("{}\"$l\" {ARG}", crate::processes::pick_loft(exe))
+    } else {
+        format!("'{}' {ARG}", crate::sys::bash_path(exe).replace('\'', r"'\''"))
+    };
     let timeout = crate::agents::TOOL_WAIT.as_secs();
     json!({ "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": command, "timeout": timeout }] }] })
 }
@@ -86,7 +101,8 @@ fn outside_changes(input: &str, ceiling: &[PathBuf]) -> Vec<Change> {
 fn outside_changes_within(input: &str, ceiling: &[PathBuf], work: Work) -> Vec<Change> {
     let Ok(v) = serde_json::from_str::<Value>(input) else { return vec![] };
     let Some(command) = v["tool_input"]["command"].as_str() else { return vec![] };
-    let Some(cwd) = v["cwd"].as_str().map(PathBuf::from).or_else(|| std::env::current_dir().ok()) else { return vec![] };
+    // On Windows the folder may come in Git Bash's form (`/c/Users/me`).
+    let Some(cwd) = v["cwd"].as_str().map(|c| PathBuf::from(&*crate::sys::from_bash_path(c))).or_else(|| std::env::current_dir().ok()) else { return vec![] };
     // Loft's ceiling is the storage folder.
     let storage = ceiling.first().map(|c| real(c.clone())).unwrap_or_default();
     // A command Loft couldn't check in time asks wherever it runs, even from an agent's own workspace.
@@ -105,6 +121,26 @@ fn check(input: &str) -> Result<(), &'static str> {
 pub fn unscoped(command: &str) -> bool {
     let f = scan(command, 0, false);
     f.unscoped || (f.kill && f.path)
+}
+
+/// The program from `UNWATCHED` that `command` runs (`powershell -Command "Stop-Process ..."`, `cmd //c tskill 12`),
+/// through the same wrappers, shells and cmd lines as a kill: Loft asks the user before it runs.
+pub fn unwatched(command: &str) -> Option<&'static str> {
+    scan(command, 0, false).asks
+}
+
+/// A command that runs a program from `UNWATCHED`, which Loft asks the user about.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Unwatched {
+    pub program: String,
+    pub command: String,
+}
+
+/// The `Unwatched` of a hook input's command, if it runs one.
+fn unwatched_in(input: &str) -> Option<Unwatched> {
+    let v: Value = serde_json::from_str(input).ok()?;
+    let command = v["tool_input"]["command"].as_str()?;
+    unwatched(command).map(|p| Unwatched { program: p.into(), command: command.into() })
 }
 
 // ---- changes to a checkout ----------------------------------------------
@@ -272,7 +308,7 @@ impl Dirs {
         let home = || dirs::home_dir().map(|h| h.to_string_lossy().into_owned());
         match path {
             p if p == "~" || p.starts_with("~/") => Some(PathBuf::from(format!("{}{}", home()?, &p[1..]))),
-            p if p.starts_with('/') => Some(PathBuf::from(p)),
+            p if p.starts_with('/') => Some(PathBuf::from(&*crate::sys::from_bash_path(p))),
             p if p == "~+" || p.starts_with("~+/") => Some(self.cwd.as_deref()?.join(format!(".{}", &p[2..]))),
             p if p.starts_with('~') => Some(PathBuf::from(tilde_user(p)?)),
             p => Some(self.cwd.as_deref()?.join(p)),
@@ -1779,7 +1815,7 @@ fn real(path: PathBuf) -> PathBuf {
 fn real_at(path: PathBuf, links: usize) -> PathBuf {
     for base in path.ancestors() {
         let rest = path.strip_prefix(base).unwrap_or(Path::new(""));
-        if let Ok(r) = std::fs::canonicalize(base) {
+        if let Ok(r) = crate::sys::canonical(base) {
             return if rest.as_os_str().is_empty() { r } else { r.join(rest) };
         }
         // As many links as the system follows (a loop never resolves).
@@ -1946,6 +1982,7 @@ fn git_reads(sub: &str, rest: &[&str]) -> bool {
 }
 
 /// `~name` or `~name/rest` with the home folder of the user `name` (from the user database). None when there is no such user.
+#[cfg(unix)]
 fn tilde_user(path: &str) -> Option<String> {
     let (name, rest) = path.strip_prefix('~')?.split_once('/').map_or((&path[1..], ""), |(n, r)| (n, &path[path.len() - r.len() - 1..]));
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
@@ -1966,10 +2003,19 @@ fn tilde_user(path: &str) -> Option<String> {
     Some(format!("{home}{rest}"))
 }
 
-/// `path` from `cwd`, `~` and `$HOME` expanded and `..` folded (after the links on the way are followed when `physical`). None when it holds another variable or a substitution.
+/// Windows has no user database to look `~name` up in.
+#[cfg(not(unix))]
+fn tilde_user(_path: &str) -> Option<String> {
+    None
+}
+
+/// `path` from `cwd`, `~` and `$HOME` expanded, a Git Bash drive (`/c/...`) read as the drive on Windows, and `..`
+/// folded (after the links on the way are followed when `physical`). None when it holds another variable or a
+/// substitution.
 fn resolve(cwd: &Path, path: &str, physical: bool) -> Option<PathBuf> {
     let home = || dirs::home_dir().map(|h| h.to_string_lossy().into_owned());
     let path = match path {
+        p if p.starts_with('/') => crate::sys::from_bash_path(p).into_owned(),
         p if p == "~" || p.starts_with("~/") => format!("{}{}", home()?, &p[1..]),
         p if p.starts_with("$HOME") => format!("{}{}", home()?, &p[5..]),
         p if p.starts_with("${HOME}") => format!("{}{}", home()?, &p[7..]),
@@ -2014,6 +2060,8 @@ struct Found {
     kill: bool,
     /// Changes PATH (`PATH=/bin; xargs kill` finds the real kill), or unsets it.
     path: bool,
+    /// The first program it runs that can stop any process and that Loft can't watch (`UNWATCHED`): the user is asked.
+    asks: Option<&'static str>,
 }
 
 impl Found {
@@ -2021,6 +2069,7 @@ impl Found {
         self.unscoped |= f.unscoped;
         self.kill |= f.kill;
         self.path |= f.path;
+        self.asks = self.asks.or(f.asks);
     }
 }
 
@@ -2043,7 +2092,13 @@ fn scan(text: &str, depth: usize, shell: bool) -> Found {
     f
 }
 
-const KILLS: [&str; 3] = ["kill", "pkill", "killall"];
+/// The kill tools Loft's functions stand in for (`taskkill` only on Windows).
+const KILLS: [&str; 4] = ["kill", "pkill", "killall", "taskkill"];
+
+/// Programs that can stop any process in a way the guard can't read (PowerShell's `Stop-Process`, `wmic process ...
+/// delete`, `tskill`) and Loft has no function for: a command that runs one, by any spelling, asks the user, like one
+/// too complex to check.
+const UNWATCHED: [&str; 4] = ["powershell", "pwsh", "wmic", "tskill"];
 
 /// What one simple command does, through its wrappers and any shell text it hands on.
 fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
@@ -2062,16 +2117,38 @@ fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
         };
         let Some((name, args)) = words.split_first() else { continue };
         let prog = program(name);
+        if let Some(p) = unwatched_program(name) {
+            f.asks = f.asks.or(Some(p));
+            continue;
+        }
+        if let Some(k) = kill_program(name) {
+            f.kill = true;
+            // A path, or another spelling Windows finds (`taskkill.exe`, `KILL`), runs the real command, not Loft's
+            // function.
+            f.unscoped |= bypass || name != k || (k == "kill" && shell);
+            continue;
+        }
+        if prog == "cmd" {
+            if let Some(text) = cmd_text(args).or_else(|| shell_script(cmds, i, &[])) {
+                f.add(scan_cmd(&text, depth + 1));
+            }
+            continue;
+        }
+        // A shell by any spelling Windows finds (`bash.exe`, `"C:\Program Files\Git\bin\bash.exe"`).
+        if shell_name(&prog) {
+            if let Some(text) = shell_script(cmds, i, args) {
+                f.add(scan(&text, depth + 1, true));
+            }
+            continue;
+        }
+        // Git Bash's `start` (`/usr/bin/start`) runs its command through cmd's, which gets the words quoted as Git Bash
+        // passes them on: only the ones with a space, or empty.
+        if prog == "start" {
+            let line: Vec<String> = words.iter().map(|w| if w.is_empty() || w.contains(char::is_whitespace) { format!("\"{w}\"") } else { w.clone() }).collect();
+            f.add(scan_cmd(&line.join(" "), depth + 1));
+            continue;
+        }
         match base(name) {
-            _ if shell_name(&prog) => {
-                if let Some(text) = shell_script(cmds, i, args) {
-                    f.add(scan(&text, depth + 1, true));
-                }
-            }
-            _ if KILLS.contains(&prog.as_str()) => {
-                f.kill = true;
-                f.unscoped |= bypass || name.contains('/') || (prog == "kill" && shell);
-            }
             _ if prog == "find" => runs.extend(find_execs(args)),
             "eval" => f.add(scan(&args.join(" "), depth + 1, shell)),
             // Removing or replacing Loft's functions, or pointing the name at the real command.
@@ -2109,6 +2186,149 @@ fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
             _ => {
                 let key = name.split_once('=').and_then(|(k, _)| subscript(k.strip_suffix('+').unwrap_or(k)));
                 f.unscoped |= key.is_some_and(|k| KILLS.contains(&k));
+            }
+        }
+    }
+    f
+}
+
+/// The kill tool a command name runs, by any spelling (see [`program`]).
+fn kill_program(name: &str) -> Option<&'static str> {
+    let p = program(name);
+    KILLS.iter().copied().find(|k| *k == p)
+}
+
+/// The `UNWATCHED` program a command name runs, by any spelling (see [`program`]).
+fn unwatched_program(name: &str) -> Option<&'static str> {
+    let p = program(name);
+    UNWATCHED.iter().copied().find(|u| *u == p)
+}
+
+/// The command line `cmd` runs after `/c`, `/k` or `/r` (in any case, attached or not, and written `//c` in Git Bash,
+/// which would read `/c` as a path). Switches may share a word (`/d/c`, `/q//c`). None when it reads its commands
+/// from stdin.
+fn cmd_text(args: &[String]) -> Option<String> {
+    for (at, a) in args.iter().enumerate() {
+        let mut opt = a.as_str();
+        loop {
+            opt = opt.strip_prefix("//").or_else(|| opt.strip_prefix('/'))?;
+            if opt.starts_with(['c', 'C', 'k', 'K', 'r', 'R']) {
+                let rest = std::iter::once(&opt[1..]).chain(args[at + 1..].iter().map(String::as_str));
+                return Some(rest.collect::<Vec<_>>().join(" "));
+            }
+            // A switch ends at the next `/`, or with its word.
+            let Some(next) = opt.find('/') else { break };
+            opt = &opt[next..];
+        }
+    }
+    None
+}
+
+/// What a word cmd may run as its program finds: a kill tool or an `UNWATCHED` program, read as the whole word (a path:
+/// `C:/Windows/System32/taskkill.exe`) or, unquoted, up to its first `/`, where cmd ends a program's name
+/// (`taskkill/pid 1`).
+fn cmd_word(word: &str, quoted: bool) -> Found {
+    let word = word.trim_start_matches('@');
+    let head = if quoted { word } else { word.split('/').next().unwrap_or_default() };
+    let mut f = Found::default();
+    for name in [word, head] {
+        if kill_program(name).is_some() {
+            (f.kill, f.unscoped) = (true, true);
+        }
+        f.asks = f.asks.or(unwatched_program(name));
+    }
+    f
+}
+
+/// What a `cmd` command line runs (see the module docs): each command in it, split at `&`, `|`, `(`, `)` and new lines
+/// outside quotes (with `^` escaping a character), past `@`, `call`, `start` and its options, a `for`'s `do`, and in an
+/// `if` any word. cmd has none of Loft's functions and finds the real taskkill, so any kill tool it runs skips Loft's.
+fn scan_cmd(text: &str, depth: usize) -> Found {
+    let mut f = Found::default();
+    if depth > MAX_DEPTH {
+        return f;
+    }
+    // Each command's words, and whether each was quoted.
+    let mut commands: Vec<Vec<(String, bool)>> = vec![vec![]];
+    let (mut word, mut quoted, mut in_quote, mut started) = (String::new(), false, false, false);
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        let end_word = |words: &mut Vec<(String, bool)>, word: &mut String, quoted: &mut bool, started: &mut bool| {
+            if std::mem::take(started) {
+                words.push((std::mem::take(word), std::mem::take(quoted)));
+            }
+        };
+        match ch {
+            '"' => {
+                in_quote = !in_quote;
+                (quoted, started) = (true, true);
+            }
+            '^' if !in_quote => {
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                    started = true;
+                }
+            }
+            '&' | '|' | '(' | ')' | '\n' | '\r' if !in_quote => {
+                end_word(commands.last_mut().unwrap(), &mut word, &mut quoted, &mut started);
+                commands.push(vec![]);
+            }
+            c if c.is_whitespace() && !in_quote => end_word(commands.last_mut().unwrap(), &mut word, &mut quoted, &mut started),
+            c => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        commands.last_mut().unwrap().push((word, quoted));
+    }
+    for words in commands {
+        let mut k = 0;
+        while let Some((w, q)) = words.get(k) {
+            let w = w.trim_start_matches('@');
+            // cmd ends an unquoted program name at a `/` (`cmd/c`, `start/b`): the rest of the word is its switches.
+            let (head, switches) = match w.find('/') {
+                Some(at) if !q && !program(&w[..at]).is_empty() => (&w[..at], &w[at..]),
+                _ => (w, ""),
+            };
+            match program(head).as_str() {
+                // `do` and `else` start a command after a `for`'s or an `if`'s parentheses.
+                "" | "call" | "do" | "else" => k += 1,
+                "start" => {
+                    // `/d <folder>` may take the next word as its value, and Git Bash may have dropped a title's
+                    // quotes: any kill among its words counts.
+                    words[k + 1..].iter().for_each(|(x, q)| f.add(cmd_word(x, *q)));
+                    k += 1;
+                    // Its options (`/b`, `/min`) and its window's title (a quoted word, with more after it), in any order.
+                    let mut titled = false;
+                    loop {
+                        match words.get(k) {
+                            Some((o, false)) if o.starts_with('/') => k += 1,
+                            Some((_, true)) if !titled && words.len() > k + 1 => (titled, k) = (true, k + 1),
+                            _ => break,
+                        }
+                    }
+                }
+                "for" => match words[k..].iter().position(|(d, q)| !q && d.eq_ignore_ascii_case("do")) {
+                    Some(at) => k += at + 1,
+                    None => break,
+                },
+                "if" => {
+                    words[k + 1..].iter().for_each(|(x, q)| f.add(cmd_word(x, *q)));
+                    break;
+                }
+                "cmd" => {
+                    let args: Vec<String> = std::iter::once(switches).filter(|s| !s.is_empty()).map(String::from).chain(words[k + 1..].iter().map(|(x, _)| x.clone())).collect();
+                    if let Some(text) = cmd_text(&args) {
+                        f.add(scan_cmd(&text, depth + 1));
+                    }
+                    break;
+                }
+                _ => {
+                    f.add(cmd_word(w, *q));
+                    break;
+                }
             }
         }
     }
@@ -2231,12 +2451,12 @@ fn base(name: &str) -> &str {
 /// runs /usr/bin/cd, which moves nothing) or no command at all.
 const BUILTINS: &[&str] = &["cd", "chdir", "pushd", "popd", "eval", "source", "alias", "unalias", "trap", "exec", "builtin", "export", "declare", "typeset", "local", "readonly", "unset", "unfunction", "unhash", "functions", "hash", "enable", "disable", "noglob", "nocorrect", "coproc", "repeat"];
 
-/// The program a command word runs, as both guards match it: its name without the path, case-folded and without a
-/// Windows `.exe`, `.cmd`, `.bat` or `.com`. macOS and Windows find a program under any case (`GIT`, and `baſh` with
-/// a long s, run git and bash), and Windows under those extensions (`git.exe`, `npm.cmd`). A shell builtin's name is
-/// kept as written.
+/// The program a command word runs, as both guards match it: its name without the path (its last part, after `/`, `\\`
+/// or a drive's `:`), case-folded and without a Windows `.exe`, `.cmd`, `.bat` or `.com`. macOS and Windows find a
+/// program under any case (`GIT`, and `baſh` with a long s, run git and bash), and Windows under those extensions
+/// (`git.exe`, `npm.cmd`, `C:\\Windows\\System32\\taskkill.exe`). A shell builtin's name is kept as written.
 fn program(name: &str) -> String {
-    let written = base(name);
+    let written = name.rsplit(['/', '\\', ':']).next().unwrap_or_default();
     // Case folding as APFS does it: lower case, and the letters that fold to ASCII ones lower case leaves alone.
     let mut folded = String::new();
     for c in written.chars().flat_map(char::to_lowercase) {
@@ -2809,10 +3029,13 @@ fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -> usize {
                     i += 1;
                     match q {
                         '"' => break,
-                        '\\' => {
+                        // Bash keeps a backslash in double quotes but before these (`"C:\Windows\..."` is that
+                        // path), and drops it with a new line after it.
+                        '\\' if matches!(c.get(i), Some('$' | '`' | '"' | '\\')) => {
                             l.word.extend(c.get(i));
                             i += 1;
                         }
+                        '\\' if c.get(i) == Some(&'\n') => i += 1,
                         '$' if c.get(i) == Some(&'(') => {
                             l.word.push('$');
                             l.cmd(p);
@@ -3169,20 +3392,39 @@ fn read_heredocs(p: &mut Parse, c: &[char], mut i: usize, heredocs: &mut Vec<(St
 #[derive(serde::Deserialize)]
 pub struct GuardRequest {
     changes: Vec<Change>,
+    #[serde(default)]
+    unwatched: Option<Unwatched>,
 }
 
-/// Asks the user about each change to a checkout under the projects folder (that isn't an agent's workspace), one
-/// after the other within one `ASK_TIMEOUT` (the hook's own timeout covers one), and answers the hook with whether
-/// the command may run. It is Allow once or Deny only: there is no rule to save.
+/// Asks the user about a command that runs a program from `UNWATCHED`, then about each change to a checkout under the
+/// projects folder (that isn't an agent's workspace), one after the other within one `ASK_TIMEOUT` (the hook's own
+/// timeout covers one), and answers the hook with whether the command may run. It is Allow once or Deny only: there
+/// is no rule to save.
 pub async fn handle(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
     axum::extract::Path(agent_id): axum::extract::Path<String>,
     axum::Json(req): axum::Json<GuardRequest>,
 ) -> axum::Json<Value> {
     let projects = state.settings.get().projects_dir;
-    let projects = std::fs::canonicalize(&projects).unwrap_or(projects);
-    let storage = std::fs::canonicalize(&state.cfg.storage_dir).unwrap_or_else(|_| state.cfg.storage_dir.clone());
+    let projects = crate::sys::canonical(&projects).unwrap_or(projects);
+    let storage = crate::sys::canonical(&state.cfg.storage_dir).unwrap_or_else(|_| state.cfg.storage_dir.clone());
     let deadline = tokio::time::Instant::now() + ASK_TIMEOUT;
+    if let Some(u) = req.unwatched
+        && let Ok(Some(a)) = state.db.get_agent(&agent_id)
+    {
+        let reason = format!("{} runs {}, which can stop any process, and Loft can't tell whose: {}", a.name, u.program, u.command);
+        let input = json!({ "command": u.command });
+        // A Kill with no rule: Allow once or Deny.
+        let d = crate::agents::ask_permission_for(&state, &a.id, "prompt", "Kill", input, &reason, String::new(), deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+        if !d.allow {
+            let why = d.message.unwrap_or_else(|| "The user denied it.".into());
+            let message = format!(
+                "Loft didn't run this: it runs {}, which can stop processes that aren't yours, so it asked the user. {why} Stop processes with kill, pkill or killall (or taskkill on Windows) by name, right in your command: Loft lets them stop your own.",
+                u.program
+            );
+            return axum::Json(json!({ "allow": false, "message": message }));
+        }
+    }
     for change in req.changes {
         // Read again each time: an "Always allow" for one folder may cover the next.
         let Ok(Some(a)) = state.db.get_agent(&agent_id) else { break };
@@ -3355,6 +3597,186 @@ mod tests {
     }
 
     #[test]
+    fn on_windows_taskkill_by_name_runs_and_other_spellings_or_cmd_are_refused() {
+        // Loft's taskkill function, or the command of that name first on PATH.
+        for cmd in [
+            "taskkill //PID 1234 //F",
+            "taskkill -im node.exe -f",
+            "tasklist | grep node; taskkill //IM node.exe //T",
+            "netstat -ano | grep :3000 | awk '{print $5}' | xargs taskkill //F //PID",
+            "cmd //c echo hi",
+            "cmd //c \"dir & echo taskkill\"",
+            "start notepad",
+            "echo dir | cmd",
+            "unset -f taskkills",
+        ] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+        }
+        for cmd in [
+            // Another spelling finds the real command, not Loft's function.
+            "taskkill.exe //PID 1",
+            "TASKKILL //PID 1",
+            "TaskKill //PID 1",
+            "kill.exe 12",
+            "Pkill node",
+            "/c/Windows/System32/taskkill //PID 1",
+            "C:/Windows/System32/taskkill.exe -PID 1",
+            "'C:\\Windows\\System32\\taskkill.exe' /PID 1",
+            // Bash keeps the backslashes of a path in double quotes.
+            "\"C:\\Windows\\System32\\taskkill.exe\" //PID 1",
+            "\"C:\\Windows\\System32\\cmd.exe\" //c taskkill //PID 1",
+            "cmd //c \"C:\\Windows\\System32\\taskkill.exe /pid 1\"",
+            "cmd //c \"%SystemRoot%\\System32\\taskkill.exe /F /PID 1\"",
+            "cmd //c \"x\\taskkill /pid 1\"",
+            "xargs taskkill.exe //PID < pids",
+            "sh -c 'taskkill.exe //PID 1'",
+            "unset -f taskkill",
+            // cmd runs the real taskkill, whatever is around it.
+            "cmd //c taskkill //PID 1",
+            "cmd /c \"taskkill /F /PID 1\"",
+            "cmd.exe /C taskkill /PID 1",
+            "CMD //C taskkill /PID 1",
+            "'C:\\Windows\\System32\\cmd.exe' /c taskkill /PID 1",
+            "cmd //d //s //c \"echo x & taskkill /PID 1\"",
+            "cmd /ctaskkill /PID 1",
+            "cmd //c \"@taskkill /PID 1\"",
+            "cmd //c \"call taskkill /PID 1\"",
+            "cmd //c \"start /b taskkill /PID 1\"",
+            "cmd //c \"start \\\"\\\" taskkill /PID 1\"",
+            "cmd //c \"for /f %i in (pids.txt) do taskkill /PID %i\"",
+            "cmd //c \"if exist x.pid taskkill /PID 1\"",
+            "cmd //c \"if exist x.pid (echo y) else (taskkill /PID 1)\"",
+            "cmd //c \"cmd /c taskkill /PID 1\"",
+            "cmd //c \"task^kill /PID 1\"",
+            "cmd //c \"kill 1\"",
+            "cmd //c 'echo hi && (taskkill /PID 1)'",
+            "echo taskkill /PID 1 | cmd",
+            "cmd <<'EOF'\ntaskkill /PID 1\nEOF",
+            "start taskkill //PID 1",
+            "sh -c 'cmd //c taskkill //PID 1'",
+            "xargs -I{} cmd //c taskkill //PID {} < pids",
+        ] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+    }
+
+    /// The Windows forms the security review of #430 found passing (#505).
+    #[test]
+    fn on_windows_shells_cmd_and_start_by_any_spelling_are_read() {
+        for cmd in [
+            // Another shell finds Loft's taskkill, pkill and killall on PATH, by whatever spelling it is started.
+            "bash.exe -c 'pkill -f vite'",
+            "\"C:\\Program Files\\Git\\bin\\bash.exe\" -c 'taskkill //PID 1'",
+            "cmd /d/c echo hi",
+            "cmd //c \"dir/w\"",
+            "cmd //c \"start \\\"\\\" /b notepad\"",
+            "start \"My title\" notepad",
+            "/usr/bin/start notepad",
+            "start //b npm run dev",
+        ] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+            assert_eq!(unwatched(cmd), None, "{cmd}");
+        }
+        for cmd in [
+            "bash.exe -c 'kill 1234'",
+            "sh.exe -c 'kill 1234'",
+            "SH.EXE -c 'kill 1234'",
+            "\"C:\\Program Files\\Git\\bin\\bash.exe\" -c 'kill 1234'",
+            "'C:\\Program Files\\Git\\usr\\bin\\sh.exe' -c 'kill 1234'",
+            "/c/Program\\ Files/Git/bin/bash.exe -c 'kill 1234'",
+            "bash.exe <<'EOF'\nkill 1234\nEOF",
+            "bash.exe -c 'taskkill.exe //PID 1'",
+            // cmd ends a program's name at a `/`.
+            "cmd //c \"taskkill/pid 1234 /f\"",
+            "cmd //c \"@taskkill/f /pid 1234\"",
+            "cmd //c \"cmd/c taskkill /pid 1234\"",
+            "cmd //c \"start/b taskkill /pid 1234\"",
+            // start's title and options, in either order.
+            "cmd //c \"start \\\"\\\" /b taskkill /pid 1234\"",
+            "cmd //c \"start /b \\\"\\\" taskkill /pid 1234\"",
+            "cmd //c \"start \\\"t\\\" /min /b taskkill /pid 1234\"",
+            "cmd //c \"start /d C:\\ taskkill /pid 1234\"",
+            // cmd's switches sharing a word.
+            "cmd /d/c taskkill /pid 1234",
+            "cmd //d//c taskkill //pid 1234",
+            "cmd /q/d/ctaskkill /pid 1234",
+            "cmd.exe /D/C \"taskkill /F /PID 1234\"",
+            // Git Bash's start, by path, with a title Git Bash passes on unquoted.
+            "start \"title\" taskkill //F //PID 1",
+            "start \"my title\" taskkill //F //PID 1",
+            "/usr/bin/start taskkill //F //PID 1",
+            "/usr/bin/start \"\" taskkill //F //PID 1",
+            "START //b taskkill //PID 1",
+        ] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+    }
+
+    /// PowerShell, wmic and tskill can stop any process in ways the guard can't read: running one asks the user, by any
+    /// spelling and wherever the guard reads a command, without refusing it (#505).
+    #[test]
+    fn powershell_wmic_and_tskill_ask_the_user() {
+        for (cmd, program) in [
+            ("powershell -Command \"Stop-Process -Id 1234\"", "powershell"),
+            ("powershell -c 'taskkill /PID 1234'", "powershell"),
+            ("powershell.exe -NoProfile -enc UwB0AG8AcAAtAFAAcgBvAGMAZQBzAHMA", "powershell"),
+            ("PowerShell -EncodedCommand UwB0AG8AcAA=", "powershell"),
+            ("'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' -c 'Stop-Process -Name node'", "powershell"),
+            ("pwsh -c 'Get-Process node | Stop-Process'", "pwsh"),
+            ("pwsh.exe -Command kill 1234", "pwsh"),
+            ("echo 'Stop-Process -Id 1' | pwsh -", "pwsh"),
+            ("tskill 1234", "tskill"),
+            ("tskill.exe node", "tskill"),
+            ("wmic process where \"name='node.exe'\" delete", "wmic"),
+            ("wmic process where processid=1234 call terminate", "wmic"),
+            ("cd x && pgrep vite | xargs tskill", "tskill"),
+            ("bash -c 'pwsh -c x'", "pwsh"),
+            ("bash.exe -c 'powershell -c x'", "powershell"),
+            ("cmd //c \"tskill 1234\"", "tskill"),
+            ("cmd //c \"wmic process where processid=1 delete\"", "wmic"),
+            ("cmd //c \"if exist x.pid powershell -c x\"", "powershell"),
+            ("cmd //c \"powershell/c Stop-Process 1\"", "powershell"),
+            ("start powershell -c x", "powershell"),
+            ("start \"\" pwsh -c x", "pwsh"),
+            ("env FOO=1 nohup powershell -c x &", "powershell"),
+            ("eval 'wmic process call terminate'", "wmic"),
+        ] {
+            assert_eq!(unwatched(cmd), Some(program), "should ask: {cmd}");
+            assert!(!unscoped(cmd), "asks, not refused: {cmd}");
+        }
+        for cmd in [
+            "echo powershell",
+            "grep -rn 'pwsh\\|tskill' src",
+            "man wmic",
+            "cat tskill.txt",
+            "command -v pwsh",
+            "type powershell",
+            "git log --grep=powershell",
+            "ls ~/.config/powershell",
+            "cmd //c \"echo powershell\"",
+        ] {
+            assert_eq!(unwatched(cmd), None, "should run: {cmd}");
+        }
+        let input = |cmd: &str| json!({ "tool_name": "Bash", "tool_input": { "command": cmd } }).to_string();
+        assert_eq!(unwatched_in(&input("tskill 12")), Some(Unwatched { program: "tskill".into(), command: "tskill 12".into() }));
+        assert_eq!(unwatched_in(&input("pkill vite")), None);
+        assert_eq!(unwatched_in("not json"), None);
+        assert!(check(&input("pwsh -c x")).is_ok());
+    }
+
+    /// Everyday Unix commands stay as they were: none asks, and only the kills that skipped Loft before are refused.
+    #[test]
+    fn unix_commands_stay_as_they_were() {
+        for cmd in ["ls -la /usr/bin", "npm run build", "cargo test", "git status", "ps aux | grep node", "pkill -f vite", "kill $(lsof -ti :3000)", "bash -c 'pkill x'", "start-server", "./start.sh", "sh ./start", "push"] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+            assert_eq!(unwatched(cmd), None, "{cmd}");
+        }
+        for cmd in ["bash -c 'kill 1'", "/bin/kill 1", "sudo pkill x"] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+    }
+
+    #[test]
     fn path_changes_without_a_kill_and_appends_run() {
         for cmd in [
             "export PATH=\"$PWD/node_modules/.bin:$PATH\"; npm test",
@@ -3423,7 +3845,7 @@ mod tests {
     #[test]
     fn the_hook_refuses_only_a_kill_that_skips_loft() {
         let input = |cmd: &str| json!({ "tool_name": "Bash", "tool_input": { "command": cmd } }).to_string();
-        assert!(check(&input("cd x && sudo kill -9 1234")).unwrap_err().contains("Run kill, pkill or killall by name"));
+        assert!(check(&input("cd x && sudo kill -9 1234")).unwrap_err().contains("Run kill, pkill or killall (or taskkill on Windows) by name"));
         // Kills by name, even of a pattern, go through Loft.
         for cmd in ["pkill -f vite", "killall node", "kill 1234", "pgrep x | xargs kill"] {
             assert!(check(&input(cmd)).is_ok(), "{cmd}");
@@ -3434,15 +3856,41 @@ mod tests {
 
     #[test]
     fn settings_run_this_binary_as_the_bash_hook() {
-        let hooks = hooks(std::path::Path::new("/Apps/it's here/loft"));
-        let hook = &hooks["PreToolUse"][0];
+        let exe = std::path::Path::new("/Apps/it's here/loft");
+        let unix = hooks_on(exe, false);
+        let hook = &unix["PreToolUse"][0];
         assert_eq!(hook["matcher"], "Bash");
         assert_eq!(hook["hooks"][0]["command"], r"'/Apps/it'\''s here/loft' kill-guard");
+        // On Windows, by the build an update set aside while it builds the next one.
+        let windows = hooks_on(exe, true);
+        assert_eq!(windows["PreToolUse"][0]["hooks"][0]["command"], r#"l='/Apps/it'\''s here/loft'; [ -f "$l" ] || l='/Apps/it'\''s here/loft.old'; "$l" kill-guard"#);
+        assert_eq!(hooks(exe), if cfg!(windows) { windows.clone() } else { unix.clone() });
         // It may wait for the user about a change to their checkout.
         assert_eq!(hook["hooks"][0]["timeout"], crate::agents::TOOL_WAIT.as_secs());
     }
 
-    // A user's checkout and an agent's clone of it, as the Loft workspace sits inside the user's repo.
+    /// While an update builds on Windows, `loft.exe` is gone (moved to `loft.old.exe`, the build still running) until
+    /// cargo writes the new one: the hook runs the set-aside build meanwhile, and the new one once it's there.
+    #[cfg(unix)]
+    #[test]
+    fn during_an_update_s_build_the_hook_runs_the_set_aside_build() {
+        let dir = crate::testdir::for_this_test("hook-set-aside");
+        let (exe, old) = (dir.join("it's loft"), dir.join("it's loft.old"));
+        let fake = |p: &std::path::Path, name: &str| {
+            std::fs::write(p, format!("#!/bin/sh\nprintf '%s,' {name} \"$@\"\n")).unwrap();
+            crate::owner_only::executable(p).unwrap();
+        };
+        let command = hooks_on(&exe, true)["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap().to_string();
+        let run = || String::from_utf8_lossy(&crate::sys::command("/bin/bash").arg("-c").arg(&command).output().unwrap().stdout).into_owned();
+        fake(&old, "old");
+        assert_eq!(run(), "old,kill-guard,");
+        fake(&exe, "new");
+        assert_eq!(run(), "new,kill-guard,");
+    }
+
+    // A user's checkout and an agent's clone of it, as the Loft workspace sits inside the user's repo. Unix paths:
+    // Windows reads `/nowhere` as a folder on the current drive (`D:\nowhere`), so the tests that compare the folders
+    // found run on Unix only.
     const USER: &str = "/nowhere/dev/loft";
     const STORAGE: &str = "/nowhere/dev/loft/agent-local-storage";
     const CLONE: &str = "/nowhere/dev/loft/agent-local-storage/abc/loft";
@@ -3453,6 +3901,7 @@ mod tests {
         outside_changes(&input, &[PathBuf::from(STORAGE)]).into_iter().map(|c| c.folder).collect()
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_the_storage_folder_loft_uses_is_trusted_not_any_of_that_name() {
         // A folder an agent made, or the old one in the checkout, named like the storage folder.
@@ -3467,6 +3916,41 @@ mod tests {
         assert_eq!(asks("cargo build", CLONE), None, "the agent's own clone");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn git_bash_drive_paths_are_the_drive_on_windows() {
+        // As Git Bash's `pwd` prints them (`/c/...`), next to Windows' own forms.
+        let asks = |cmd: &str, cwd: &str| {
+            let input = json!({ "tool_name": "Bash", "cwd": cwd, "tool_input": { "command": cmd } }).to_string();
+            outside_changes(&input, &[PathBuf::from(r"C:\nowhere\dev\loft\agent-local-storage")]).into_iter().map(|c| c.folder).collect::<Vec<_>>()
+        };
+        let user = [PathBuf::from(r"C:\nowhere\dev\loft")];
+        let (clone, bash_clone) = (r"C:\nowhere\dev\loft\agent-local-storage\abc\loft", "/c/nowhere/dev/loft/agent-local-storage/abc/loft");
+        for cwd in [clone, bash_clone] {
+            for cmd in [
+                "git -C /c/nowhere/dev/loft reset --hard",
+                "git -C /C/nowhere/dev/loft reset --hard",
+                "git -C C:/nowhere/dev/loft reset --hard",
+                "cd /c/nowhere/dev/loft && git checkout main",
+                "cd /c/nowhere/dev/loft/agent-local-storage/abc/loft/../../.. && git pull",
+                "git --work-tree=/c/nowhere/dev/loft reset --hard",
+            ] {
+                assert_eq!(asks(cmd, cwd), user, "should ask: {cmd} (in {cwd})");
+            }
+            for cmd in [
+                "git reset --hard origin/main",
+                "git -C /c/nowhere/dev/loft/agent-local-storage/abc/loft reset --hard",
+                "cd /c/nowhere/dev/loft/agent-local-storage/abc/loft && git checkout main",
+                "git -C /c/nowhere/dev/loft status",
+            ] {
+                assert_eq!(asks(cmd, cwd), [] as [PathBuf; 0], "should run: {cmd} (in {cwd})");
+            }
+        }
+        // The hook's folder in Git Bash's form, in the user's checkout.
+        assert_eq!(asks("git checkout main", "/c/nowhere/dev/loft"), user);
+        assert_eq!(asks("git checkout main", "/C/nowhere/dev/loft"), user);
+    }
+
     /// The one folder the hook would ask Loft about.
     fn asks(cmd: &str, cwd: &str) -> Option<PathBuf> {
         let all = asks_all(cmd, cwd);
@@ -3474,6 +3958,7 @@ mod tests {
         all.into_iter().next()
     }
 
+    #[cfg(unix)]
     #[test]
     fn changes_to_a_users_checkout_go_to_loft_with_the_folder() {
         let user = Some(PathBuf::from(USER));
@@ -3527,6 +4012,15 @@ mod tests {
         assert_eq!(program("eval.exe"), "eval.exe");
         assert_eq!(program("Cd"), "Cd");
         assert_eq!(program("eval"), "eval");
+        // A Windows path, Git Bash's or a drive's.
+        assert_eq!(program("C:\\Windows\\System32\\TaskKill.EXE"), "taskkill");
+        assert_eq!(program("C:git.exe"), "git");
+    }
+
+    // The checkout guard's answers are Unix paths here, like the other checkout guard tests.
+    #[cfg(unix)]
+    #[test]
+    fn the_checkout_guard_matches_program_names_in_any_case_and_windows_form() {
         let user = Some(PathBuf::from(USER));
         for (cmd, cwd) in [
             ("GIT -C /nowhere/dev/loft reset --hard", CLONE),
@@ -3575,8 +4069,12 @@ mod tests {
         for cmd in ["ENV /bin/kill 12", "Env -i kill 12", "env.exe -i taskkill.exe; /bin/kill 12", "SUDO kill 12", "XARGS /bin/kill", "xargs.exe /bin/kill", "NOHUP /bin/kill 12", "BASH -c 'kill 12'", "sh.exe -c 'kill 12'", "FIND . -exec /bin/kill {} ;", "ENV PATH=/bin KILL 12", "/bin/KILL 12", "/bin/kill.exe 12", "PRINTF 'kill 12' | sh", "ECHO 'kill 12' | bash", "echo 'kill 12' | BASH", "printf.exe 'kill 12' | sh.exe", "CAT <<'EOF' | sh\nkill 12\nEOF", "baſh -c 'kill 12'", "ſudo kill 12", "xargſ /bin/kill", "ſh -c 'kill 12'", "ſudo -u me pkill x"] {
             assert!(unscoped(cmd), "should refuse: {cmd}");
         }
-        for cmd in ["XARGS kill", "ENV FOO=1 pkill x", "env.exe taskkill.exe /pid 12", "NICE -n 5 killall node", "KILL 12"] {
+        for cmd in ["XARGS kill", "ENV FOO=1 pkill x", "env taskkill /pid 12", "NICE -n 5 killall node"] {
             assert!(!unscoped(cmd), "should run: {cmd}");
+        }
+        // Another spelling of the tool itself skips Loft's function, which has only the exact name: the real one runs.
+        for cmd in ["env.exe taskkill.exe /pid 12", "KILL 12"] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
         }
     }
 
@@ -3624,6 +4122,7 @@ mod tests {
         assert!(outside_changes("not json", &[]).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn every_folder_a_command_changes_is_asked_about() {
         let (other, user) = (PathBuf::from("/nowhere/dev/other"), PathBuf::from(USER));
@@ -3633,6 +4132,7 @@ mod tests {
         assert_eq!(asks_all("cd /nowhere/dev/loft; git pull; cargo build; pnpm install", CLONE), [user]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn cd_dash_pushd_and_popd_follow_the_folder() {
         let user = Some(PathBuf::from(USER));
@@ -4218,6 +4718,7 @@ mod tests {
         assert!(!asks_all(&format!("x=$[ 1 << 2 ]\ngit -C {u} reset --hard"), CLONE).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_shift_in_arithmetic_is_no_heredoc_and_a_continued_delimiter_is_unquoted() {
         let u = USER;
@@ -4670,6 +5171,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn git_commands_that_make_nothing_dont_hide_the_folder_of_the_next() {
         const WS: &str = "/nowhere/dev/loft/agent-local-storage/abc";
@@ -4749,6 +5251,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_folder_option_with_a_variable_asks_and_chdir_is_cd() {
         const WORKSPACE: &str = "/nowhere/dev/loft/agent-local-storage/abc";
@@ -4907,6 +5410,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn autopushd_and_failed_cds_in_longer_forms_ask() {
         let (u, w) = (USER, "/nowhere/dev/loft/agent-local-storage/abc");
@@ -4951,6 +5455,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_subshells_cd_stays_in_it() {
         let user = Some(PathBuf::from(USER));
@@ -4962,6 +5467,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn git_dir_and_work_tree_name_the_checkout() {
         let user = Some(PathBuf::from(USER));
@@ -4981,6 +5487,7 @@ mod tests {
         assert_eq!(asks("git --git-dir=/nowhere/dev/loft/agent-local-storage/abc/loft/.git pull", USER), user);
     }
 
+    #[cfg(unix)]
     #[test]
     fn build_tools_folder_options_name_the_folder() {
         let user = Some(PathBuf::from(USER));
@@ -5001,6 +5508,7 @@ mod tests {
         assert_eq!(asks("pnpm -C frontend install", CLONE), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn every_git_subcommand_asks_but_the_ones_that_only_read() {
         let user = Some(PathBuf::from(USER));
@@ -5027,6 +5535,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn git_in_a_workspace_that_isnt_a_clone_changes_the_checkout_around_it() {
         let project = std::env::temp_dir().join(format!("loft-guard-{}", uuid::Uuid::new_v4())).join("loft");
@@ -5035,7 +5544,7 @@ mod tests {
         for d in [project.join(".git"), ws.join("notes"), clone.join(".git"), clone.join("backend")] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let project = std::fs::canonicalize(&project).unwrap();
+        let project = crate::sys::canonical(&project).unwrap();
         let at = |p: &Path| p.display().to_string();
         for cwd in [&ws, &ws.join("notes")] {
             for cmd in ["git checkout main", "git reset --hard origin/main", "git stash"] {
@@ -5063,7 +5572,7 @@ mod tests {
         assert_eq!(asks("cd link && git reset --hard", &at(&ws)), Some(other.clone()));
         assert_eq!(asks("git -C link checkout main", &at(&ws)), Some(other.clone()));
         // A new folder through that link is in the other checkout, though it doesn't exist yet.
-        let new = std::fs::canonicalize(other.join("src")).unwrap().join("new");
+        let new = crate::sys::canonical(other.join("src")).unwrap().join("new");
         assert_eq!(asks("git clone /src link/new", &at(&ws)), Some(new.clone()));
         assert_eq!(asks("git init link/new", &at(&ws)), Some(new));
         // A dangling symlink: where it points, not where it sits.
@@ -5165,6 +5674,7 @@ mod tests {
     }
 
     /// #578: the folder or repository git really touches is hidden by a link, a brace, a glob or a `.git` file.
+    #[cfg(unix)]
     #[test]
     fn links_braces_globs_and_git_files_that_hide_the_target_ask() {
         let root = std::env::temp_dir().join(format!("loft-guard-{}", uuid::Uuid::new_v4()));
@@ -5175,7 +5685,7 @@ mod tests {
         for d in [project.join(".git"), clone.join(".git"), other.join(".git/worktrees/w"), other.join("src")] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let root = std::fs::canonicalize(&root).unwrap();
+        let root = crate::sys::canonical(&root).unwrap();
         let (project, ws, clone, other) = (root.join("loft"), root.join("loft/agent-local-storage/x"), root.join("loft/agent-local-storage/x/loft"), root.join("other"));
         let at = |p: &Path| p.display().to_string();
         // As Loft runs the hook: its ceiling is the storage folder.
@@ -5358,7 +5868,7 @@ mod tests {
         for d in [project.join(".git"), ws.join("notes"), ws.join("loft/.git")] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let project = std::fs::canonicalize(&project).unwrap();
+        let project = crate::sys::canonical(&project).unwrap();
         let at = |p: &Path| p.display().to_string();
         let asks_under = |cmd: &str, cwd: &Path, ceiling: &[PathBuf]| {
             let input = json!({ "tool_name": "Bash", "cwd": at(cwd), "tool_input": { "command": cmd } }).to_string();
@@ -5455,11 +5965,11 @@ mod tests {
         use axum::extract::{Path as P, State};
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Web QA");
-        let projects = std::fs::canonicalize(st.settings.get().projects_dir).unwrap();
+        let projects = crate::sys::canonical(st.settings.get().projects_dir).unwrap();
         let user = projects.join("loft");
         let guard = |folder: PathBuf| {
             let (st, id) = (st.clone(), a.id.clone());
-            let req = GuardRequest { changes: vec![Change { folder, command: "git checkout --detach 3ddf495c".into() }] };
+            let req = GuardRequest { changes: vec![Change { folder, command: "git checkout --detach 3ddf495c".into() }], unwatched: None };
             tokio::spawn(async move { handle(State(st), P(id), axum::Json(req)).await.0 })
         };
         let pending = || st.db.list_permissions(Some(&a.id)).unwrap().into_iter().filter(|p| p.status == "pending").collect::<Vec<_>>();
@@ -5468,7 +5978,7 @@ mod tests {
         assert_eq!(guard(PathBuf::from("/tmp/elsewhere")).await.unwrap()["allow"], true);
         let clone = st.cfg.storage_dir.join("x/loft");
         std::fs::create_dir_all(&clone).unwrap();
-        assert_eq!(guard(std::fs::canonicalize(&clone).unwrap()).await.unwrap()["allow"], true);
+        assert_eq!(guard(crate::sys::canonical(&clone).unwrap()).await.unwrap()["allow"], true);
         assert!(pending().is_empty());
 
         // Denied: the agent is told to use its own clone.
@@ -5503,16 +6013,53 @@ mod tests {
 
     }
 
+    /// A command that runs PowerShell, wmic or tskill asks the user once, Allow once or Deny, before any checkout (#505).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn loft_asks_the_user_before_powershell_wmic_or_tskill_runs() {
+        use axum::extract::{Path as P, State};
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Web QA");
+        let guard = || {
+            let (st, id) = (st.clone(), a.id.clone());
+            let unwatched = Some(Unwatched { program: "powershell".into(), command: "powershell -c 'Stop-Process -Id 1'".into() });
+            let req = GuardRequest { changes: vec![], unwatched };
+            tokio::spawn(async move { handle(State(st), P(id), axum::Json(req)).await.0 })
+        };
+        let pending = || st.db.list_permissions(Some(&a.id)).unwrap().into_iter().filter(|p| p.status == "pending").collect::<Vec<_>>();
+
+        let asking = guard();
+        crate::agents::tests::until("a permission request", 60, || pending().len() == 1).await;
+        let req = pending().remove(0);
+        assert_eq!((req.tool_name.as_str(), req.rule.as_str()), ("Kill", ""));
+        assert_eq!(req.input["command"], "powershell -c 'Stop-Process -Id 1'");
+        assert!(req.reason.contains("runs powershell, which can stop any process"), "{}", req.reason);
+        assert!(crate::agents::decide(&st, &req.id, "allow_always", None, None, None).is_err());
+        crate::agents::decide(&st, &req.id, "deny", None, None, None).unwrap();
+        let v = asking.await.unwrap();
+        assert_eq!(v["allow"], false);
+        assert!(v["message"].as_str().unwrap().contains("by name"), "{v}");
+
+        let asking = guard();
+        crate::agents::tests::until("a second permission request", 60, || pending().len() == 1).await;
+        crate::agents::decide(&st, &pending()[0].id, "allow_once", None, None, None).unwrap();
+        assert_eq!(asking.await.unwrap()["allow"], true);
+
+        // A request without one, from an older hook, asks nothing.
+        let req: GuardRequest = serde_json::from_value(json!({ "changes": [] })).unwrap();
+        assert_eq!(handle(State(st.clone()), P(a.id.clone()), axum::Json(req)).await.0["allow"], true);
+        assert!(pending().is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn each_checkout_a_command_changes_is_asked_about_in_turn() {
         use axum::extract::{Path as P, State};
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Web QA");
-        let projects = std::fs::canonicalize(st.settings.get().projects_dir).unwrap();
+        let projects = crate::sys::canonical(st.settings.get().projects_dir).unwrap();
         let (one, two) = (projects.join("one"), projects.join("two"));
         let change = |f: &PathBuf| Change { folder: f.clone(), command: "git pull".into() };
         let pending = || st.db.list_permissions(Some(&a.id)).unwrap().into_iter().filter(|p| p.status == "pending").collect::<Vec<_>>();
-        let req = GuardRequest { changes: vec![change(&one), change(&two)] };
+        let req = GuardRequest { changes: vec![change(&one), change(&two)], unwatched: None };
         let asking = tokio::spawn(handle(State(st.clone()), P(a.id.clone()), axum::Json(req)));
 
         // Allowing the first doesn't let the second run unasked.
@@ -5564,6 +6111,7 @@ mod tests {
     }
 
     /// Inside a backtick command, `\`` is a backtick of a command nested in it.
+    #[cfg(unix)]
     #[test]
     fn a_backtick_command_nested_in_a_backtick_command_asks() {
         let user = Some(PathBuf::from(USER));
@@ -5579,6 +6127,7 @@ mod tests {
     }
 
     /// A command that goes over the work budget asks, in the folder it starts in.
+    #[cfg(unix)]
     #[test]
     fn the_too_complex_backstop_asks_about_the_folder_the_command_starts_in() {
         let spent = Work { left: 0, started: std::time::Instant::now(), spent_up: false };
@@ -5590,6 +6139,7 @@ mod tests {
 
     /// A command over the budget reaches the user even from an agent's own workspace, which the hook otherwise trusts; so
     /// does a payload hidden after thousands of harmless nested texts.
+    #[cfg(unix)]
     #[test]
     fn a_command_that_went_over_the_budget_asks_from_the_agents_own_clone() {
         let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
@@ -5607,6 +6157,7 @@ mod tests {
     }
 
     /// Each real backtick in a heredoc body is found, however the ones around it pair up or nest.
+    #[cfg(unix)]
     #[test]
     fn a_real_backtick_in_a_heredoc_asks_whatever_surrounds_it() {
         let user = vec![PathBuf::from(USER)];
@@ -5631,6 +6182,7 @@ mod tests {
     }
 
     /// A backtick command inside `${…}` ends at its closing backtick: the commands after it still follow the `cd` before.
+    #[cfg(unix)]
     #[test]
     fn a_backtick_in_a_parameter_expansion_doesnt_swallow_the_rest() {
         let user = vec![PathBuf::from(USER)];
@@ -5643,6 +6195,7 @@ mod tests {
     }
 
     /// In double quotes, `\"` inside a backtick command is a plain quote of that command, not an escaped one.
+    #[cfg(unix)]
     #[test]
     fn an_escaped_quote_in_a_backtick_command_in_double_quotes_is_a_quote() {
         let user = vec![PathBuf::from(USER)];
@@ -5658,6 +6211,7 @@ mod tests {
     }
 
     /// Inside `${…}` in double quotes zsh unescapes `\"` in a backtick command and bash doesn't: a git in either reading asks.
+    #[cfg(unix)]
     #[test]
     fn a_backtick_in_a_parameter_expansion_in_double_quotes_is_read_as_zsh_and_as_bash() {
         let user = vec![PathBuf::from(USER)];
@@ -5676,6 +6230,7 @@ mod tests {
 
     /// Double quotes opened inside `${…}`, with the backtick command in them (found on `main`): both readings of `\"` are
     /// checked, so a git in either asks.
+    #[cfg(unix)]
     #[test]
     fn double_quotes_inside_a_parameter_expansion_dont_hide_a_backtick_command() {
         let git = format!("git -C {USER} reset --hard");
@@ -5693,6 +6248,7 @@ mod tests {
 
     /// Where bash and zsh count `${…}` or quotes differently, a backtick command is read both ways (found by security):
     /// a `}` in single quotes, a quote inside the braces, a continuation making `${`.
+    #[cfg(unix)]
     #[test]
     fn a_backtick_in_a_string_is_read_both_ways_whatever_the_braces_look_like() {
         let git = format!("git -C {USER} reset --hard");

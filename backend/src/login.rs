@@ -5,7 +5,12 @@ use serde_json::{json, Value};
 
 use crate::api::{bad, ApiResult};
 
-pub const STEPS: &str = "Log in from a terminal on the Mac: run `claude auth login` and finish in the browser, or press Open Terminal in Settings › Claude login.";
+/// How to log in. Open Terminal is a Mac-only feature, so elsewhere only the command is offered.
+pub const STEPS: &str = if crate::api::ON_MAC {
+    "Log in from a terminal on the Mac: run `claude auth login` and finish in the browser, or press Open Terminal in Settings › Claude login."
+} else {
+    "Log in from a terminal on this machine: run `claude auth login` and finish in the browser."
+};
 
 /// On a hosted machine: its own Terminal tab, where the login stays in the user's home folder. Loft never
 /// takes the login itself (no form, no stored code), as Anthropic's terms for hosted Claude Code require.
@@ -66,7 +71,13 @@ pub async fn text() -> String {
     if s["logged_in"] == true {
         let who = s["account"].as_str().map_or(String::new(), |a| format!(" as {a}"));
         let plan = s["plan"].as_str().map_or(String::new(), |p| format!(" ({p} plan)"));
-        let switch = if crate::hosted::on() { "in the Terminal tab: run `claude auth login`" } else { "from a terminal on the Mac: run `claude auth login`, or press Open Terminal in Settings › Claude login" };
+        let switch = if crate::hosted::on() {
+            "in the Terminal tab: run `claude auth login`"
+        } else if crate::api::ON_MAC {
+            "from a terminal on the Mac: run `claude auth login`, or press Open Terminal in Settings › Claude login"
+        } else {
+            "from a terminal on this machine: run `claude auth login`"
+        };
         format!("Claude is logged in{who}{plan}. To switch accounts, log in again {switch}.")
     } else {
         format!("Claude is not logged in. {}", steps())
@@ -81,7 +92,7 @@ pub async fn open_terminal() -> ApiResult<Value> {
     if !cfg!(target_os = "macos") {
         return Err(bad("Open Terminal works on the Mac only. Run `claude auth login` in a terminal."));
     }
-    let out = tokio::process::Command::new("osascript")
+    let out = crate::sys::async_command("osascript")
         .args(["-e", "tell application \"Terminal\" to do script \"claude auth login\"", "-e", "tell application \"Terminal\" to activate"])
         .output()
         .await

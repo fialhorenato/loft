@@ -10,9 +10,9 @@ use anyhow::{Context, Result};
 use chrono::{Local, TimeZone};
 use serde::Serialize;
 use serde_json::Value;
-use tokio::process::Command;
 
 use crate::state::AppState;
+use crate::sys::Canonical;
 
 const ACTIVITY_DAYS: i64 = 182;
 const GIT_TTL: Duration = Duration::from_secs(120);
@@ -152,7 +152,7 @@ pub(crate) const SAFE_GIT: [&str; 4] = ["-c", "core.fsmonitor=false", "-c", "cor
 /// Runs git in `dir` with [`SAFE_GIT`]; its output, or what git said.
 pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let _slot = GIT_SLOTS.acquire().await?;
-    let out = Command::new("git")
+    let out = crate::sys::async_command("git")
         .arg("-C")
         .arg(dir)
         .args(crate::repos::SAFE_GIT)
@@ -191,9 +191,9 @@ pub fn project_name(raw: &str) -> Result<String, String> {
 /// can make a repo there with any origin.
 pub fn project_dir(state: &AppState, project: &str) -> Option<std::path::PathBuf> {
     let name = project_name(project).ok().filter(|n| !n.is_empty())?;
-    let root = state.settings.boot().projects_dir.canonicalize().ok()?;
-    let dir = root.join(&name).canonicalize().ok()?;
-    let workspaces = state.cfg.storage_dir.canonicalize().unwrap_or_else(|_| state.cfg.storage_dir.clone());
+    let root = state.settings.boot().projects_dir.canonical().ok()?;
+    let dir = root.join(&name).canonical().ok()?;
+    let workspaces = state.cfg.storage_dir.canonical().unwrap_or_else(|_| state.cfg.storage_dir.clone());
     (dir.starts_with(&root) && !dir.starts_with(&workspaces)).then_some(dir)
 }
 
@@ -481,7 +481,7 @@ fn discover(root: &Path) -> Vec<(String, PathBuf)> {
                 continue;
             }
             if p.join(".git").is_dir() {
-                let name = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                let name = crate::sys::forward_slashes(p.strip_prefix(root).unwrap());
                 out.push((name, p));
             } else if depth < MAX_DEPTH {
                 walk(root, &p, depth + 1, out);
@@ -740,6 +740,7 @@ mod tests {
         assert_eq!(super::strip_userinfo("git@gitlab.com:o/r.git"), "git@gitlab.com:o/r.git");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_project_outside_the_projects_folder_reaches_no_repo_and_no_github() {
         use serde_json::json;
@@ -748,7 +749,7 @@ mod tests {
         // A repo outside the projects folder, with a GitHub origin, reachable by `..`, an absolute path or a symlink.
         let outside = st.settings.boot().projects_dir.parent().unwrap().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
-        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&outside).args(args).output().unwrap().status.success());
+        let git = |args: &[&str]| assert!(crate::sys::command("git").arg("-C").arg(&outside).args(args).output().unwrap().status.success());
         git(&["init", "-q"]);
         git(&["remote", "add", "origin", "https://github.com/victim/private"]);
         std::os::unix::fs::symlink(&outside, st.settings.boot().projects_dir.join("link")).unwrap();
@@ -773,6 +774,7 @@ mod tests {
     }
 
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_project_cant_borrow_another_repos_origin_from_inside_the_projects_folder() {
         let st = crate::mirror::tests::state();
@@ -781,7 +783,7 @@ mod tests {
         let cfg = crate::state::Config { port: 0, storage_dir: projects.join("loft").join("agent-local-storage"), xcrun: "no-xcrun".into(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone() };
         let st = crate::state::AppState { cfg: std::sync::Arc::new(cfg), ..st };
         let fake = crate::github::tests::own_fake(&st);
-        let git_in = |d: &std::path::Path, args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(d).args(args).output().unwrap().status.success());
+        let git_in = |d: &std::path::Path, args: &[&str]| assert!(crate::sys::command("git").arg("-C").arg(d).args(args).output().unwrap().status.success());
         // A repo outside the projects folder, with a GitHub origin.
         let outside = projects.parent().unwrap().join("outside2");
         std::fs::create_dir_all(&outside).unwrap();
@@ -830,7 +832,7 @@ mod tests {
         for n in 0..40 {
             let d = root.join(format!("r{n}"));
             std::fs::create_dir_all(&d).unwrap();
-            let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&d).args(args).output().unwrap().status.success());
+            let git = |args: &[&str]| assert!(crate::sys::command("git").arg("-C").arg(&d).args(args).output().unwrap().status.success());
             git(&["init", "-q"]);
             git(&["remote", "add", "origin", &format!("git@github.com:octo/r{n}.git")]);
         }

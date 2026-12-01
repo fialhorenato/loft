@@ -8,7 +8,7 @@ import { ErrorLine } from "../components/Callout";
 import { errorText, useAction } from "../lib/useAction";
 import { cx } from "../lib/format";
 import { fmtDateTime, relTime } from "../lib/time";
-import { monthName, quotaPercent, quotaTone } from "../lib/actionsQuota";
+import { monthName, percentText, planLabel, usageLine, usagePercent, usageTone } from "../lib/includedUsage";
 
 /** A project's own settings, opened from its repo panel: each starts at Loft's default, and shows who changed it and when. */
 export default function ProjectSettingsPage() {
@@ -47,7 +47,7 @@ export default function ProjectSettingsPage() {
   );
 }
 
-/** Read only: the repo's GitHub Actions minutes this month, and how far its owner is into the quota set in Settings. */
+/** Read only: the repo's GitHub Actions minutes this month, and how far its Billing account is into its Included usage. */
 function ActionsMinutes({ project }: { project: string }) {
   const [a, setA] = useState<ProjectActions | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -56,7 +56,7 @@ function ActionsMinutes({ project }: { project: string }) {
     setErr(null);
     api.projectActions(project).then(setA).catch((e) => setErr(errorText(e)));
   }, [project]);
-  const quotaLink = (
+  const settingsLink = (
     <Link to="/settings#github" className="text-accent hover:underline">
       Settings → GitHub API
     </Link>
@@ -64,9 +64,15 @@ function ActionsMinutes({ project }: { project: string }) {
   let body: React.ReactNode = null;
   if (a && a.repo === null) body = <p className="text-[12.5px] text-fg-3">{a.why}</p>;
   else if (a && a.repo !== null) {
-    const o = a.owner;
-    const pct = quotaPercent(o.minutes, o.quota);
-    const share = quotaPercent(a.minutes, o.quota);
+    const o = a.account;
+    const pct = usagePercent(o.minutes, o.included.minutes);
+    const share = usagePercent(a.minutes, o.included.minutes);
+    const plan =
+      o.included.source === "presumed"
+        ? "the Free plan, presumed"
+        : o.included.plan === "other"
+          ? "a plan of other minutes"
+          : `the ${planLabel(o.included.plan)} plan${o.included.source === "github" ? " on GitHub" : ""}`;
     body = (
       <div className="space-y-2.5">
         {!a.read ? (
@@ -77,24 +83,18 @@ function ActionsMinutes({ project }: { project: string }) {
           <div className="flex flex-wrap items-baseline justify-between gap-x-3 text-[13px]">
             <span className="text-fg [overflow-wrap:anywhere]">{a.repo}</span>
             <span className="font-mono text-[12.5px] tabular-nums">
-              {a.minutes.toLocaleString()} min{share !== null && <span className="text-fg-3"> · {share < 1 && share > 0 ? "<1" : Math.round(share)}% of the quota</span>}
+              {a.minutes.toLocaleString()} min<span className="text-fg-3"> · {percentText(share)}% of the Included usage</span>
             </span>
           </div>
         )}
-        {o.quota === null ? (
-          <p className="text-[11.5px] text-fg-3">
-            {o.owner} has used {o.minutes.toLocaleString()} min this month, with no quota set. Set one in {quotaLink}.
-          </p>
-        ) : (
-          <div className="space-y-1">
-            <div className="h-1.5 overflow-hidden rounded-full bg-ink-700">
-              <div className={cx("h-full rounded-full", quotaTone(pct ?? 0))} style={{ width: `${Math.min(100, pct ?? 0)}%` }} />
-            </div>
-            <p className="text-[11.5px] text-fg-3">
-              {o.owner}: {o.minutes.toLocaleString()} of {o.quota.toLocaleString()} min ({Math.round(pct ?? 0)}%){o.source === "billing" ? ", as GitHub bills the org" : ""}. The quota is set in {quotaLink}.
-            </p>
+        <div className="space-y-1">
+          <div className="h-1.5 overflow-hidden rounded-full bg-ink-700">
+            <div className={cx("h-full rounded-full", usageTone(pct))} style={{ width: `${Math.min(100, pct)}%` }} />
           </div>
-        )}
+          <p className="text-[11.5px] text-fg-3">
+            {o.account}: {usageLine(o.minutes, o.dollars, o.included)}, {percentText(pct)}% of its Included usage{o.source === "billing" ? " as GitHub bills the org" : ""}, from {plan}{o.estimate ? " (an estimate)" : ""}. {o.included.source === "github" ? "Details" : "The plan is picked"} in {settingsLink}.
+          </p>
+        </div>
       </div>
     );
   }
