@@ -80,6 +80,12 @@ public struct CleanItem: Codable, Hashable, Identifiable {
     }
     /// It gets a Check button: a clone or worktree (only top-level items are).
     public var canCheck: Bool { kind == "clone" || kind == "worktree" }
+    /// The list comes without git (#784): Clean checks this one as soon as it shows, showing "Checking git…" meanwhile.
+    public var checksOnOpen: Bool { canCheck && !status.locked }
+    /// Whether it may be ticked, given its check so far: a clone or worktree only once its check said safe.
+    public func tickable(after check: GitCheck?) -> Bool {
+        !status.locked && (!canCheck || check?.state == "safe")
+    }
 }
 
 /// `POST /api/workspaces/clean/check`: whether a clone or worktree is safe to delete. `state` is "safe" (clean and

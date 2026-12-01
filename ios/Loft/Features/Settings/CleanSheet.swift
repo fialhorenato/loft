@@ -31,7 +31,8 @@ struct CleanSheet: View {
     @State private var log: CleanLog?
     @State private var error: APIError?
     @State private var copied = false
-    /// Check results by path; nil while checking. Git runs only when the user taps, and nothing gets ticked.
+    /// Check results by path; nil while checking. Each clone and worktree is checked once the list shows, 4 at a time,
+    /// and is ticked only when its check says safe.
     @State private var checks: [String: GitCheck?] = [:]
     @State private var sort: CleanSort = .size
     /// What idle agents left running, by agent id, and the agent whose Stop them is working.
@@ -65,6 +66,7 @@ struct CleanSheet: View {
             case .check: await load()
             }
         }
+        .task(id: items) { await checkOnOpen() }
     }
 
     /// Lists every agent's items; nothing is ticked.
@@ -190,7 +192,7 @@ struct CleanSheet: View {
                 Image(systemName: on ? "checkmark.square.fill" : "square").font(.title3)
             }
             .buttonStyle(.borderless)
-            .disabled(i.status.locked)
+            .disabled(!i.tickable(after: checks[i.path] ?? nil))
             .accessibilityLabel("Select \(i.rel)")
             .accessibilityValue(on ? "ticked" : "not ticked")
             VStack(alignment: .leading, spacing: 2) {
@@ -201,7 +203,8 @@ struct CleanSheet: View {
                 }
                 Text("\(depth == 0 ? name(i.agent) + " · " : "")\(i.typeText) · changed \(i.changed.formatted(.relative(presentation: .named)))")
                     .font(.caption).foregroundStyle(.secondary)
-                Text(i.status.text).font(.caption).foregroundStyle(i.status.locked ? Theme.attentionInk : Color.green)
+                let status = statusText(i)
+                Text(status.text).font(.caption).foregroundStyle(status.color)
                     .accessibilityIdentifier("status-\(i.rel)")
                 if !i.status.locked && !i.label.isEmpty { Text(i.label).font(.caption).foregroundStyle(.secondary) }
                 if on && !i.warning.isEmpty && checks[i.path] == nil { Text(i.warning).font(.caption).foregroundStyle(Theme.attentionInk) }
@@ -239,6 +242,25 @@ struct CleanSheet: View {
         .accessibilityIdentifier("checkButton-\(i.rel)")
     }
 
+    /// The Status line; a clone or worktree is deletable only once its check said safe.
+    private func statusText(_ i: CleanItem) -> (text: String, color: Color) {
+        if i.status.locked { return (i.status.text, Theme.attentionInk) }
+        if !i.canCheck { return (i.status.text, .green) }
+        return i.tickable(after: checks[i.path] ?? nil) ? ("Deletable · checked", .green) : ("Check git first", .secondary)
+    }
+
+    /// The list comes without git: checks each clone and worktree it shows, 4 at a time, each row filling in as its result arrives.
+    private func checkOnOpen() async {
+        let todo = (items ?? []).filter(\.checksOnOpen)
+        for i in todo { checks[i.path] = .some(nil) }
+        await withTaskGroup(of: Void.self) { g in
+            for (n, i) in todo.enumerated() {
+                if n >= 4 { await g.next() }
+                g.addTask { await runCheck(i) }
+            }
+        }
+    }
+
     private func check(_ i: CleanItem) {
         Task { await runCheck(i) }
     }
@@ -247,9 +269,12 @@ struct CleanSheet: View {
         checks[i.path] = .some(nil)
         let c: GitCheck
         do { c = try await store.cleanCheck(agentId: i.agent, rel: i.rel) } catch {
+            if Task.isCancelled { return }
             c = GitCheck(state: "unknown", lines: ["Can't check: \(APIError.from(error).localizedDescription)"])
         }
         checks[i.path] = .some(c)
+        // A safe check ticks the row; any other result unticks it.
+        tick(i.path, c.state == "safe")
     }
 
     private func open(_ i: CleanItem) {
