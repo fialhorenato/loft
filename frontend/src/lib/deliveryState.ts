@@ -80,10 +80,14 @@ const LEADS = ["Done, but ", "Running. ", "Running.", "Stalled: ", "Paused: ", "
 
 /** A started Delivery card's header: the tone, its title ("CI queued, not started" keeps its own) and the reason
  *  under it, which is the state line without its leading label, sentence-cased. Waiting for CI has none: its time
- *  goes beside the title and the rows say which tickets. */
+ *  goes beside the title and the rows say which tickets (on the ready spec PR it says so). */
 export function deliveryHeader(line: { tone: DeliveryTone; text: string }): { title: string; reason: string } {
   const title = line.tone === "ci" && line.text.startsWith("CI queued, not started") ? "CI queued, not started" : TONE_TITLE[line.tone];
-  if (line.tone === "ci") return { title, reason: "" };
+  if (line.tone === "ci") {
+    // Waiting on the ready spec PR says so; waiting on tickets doesn't (the rows name them).
+    const ready = line.text.match(/ on the ready [^·]*/);
+    return { title, reason: ready ? `On${ready[0].slice(3).trimEnd()}` : "" };
+  }
   const lead = LEADS.find((l) => line.text.startsWith(l));
   const rest = lead ? line.text.slice(lead.length).trim() : line.text;
   return { title, reason: rest.charAt(0).toUpperCase() + rest.slice(1) };
@@ -97,8 +101,12 @@ export function ciWait(d: Pick<IssueDelivery, "ci_since"> | null, now = Date.now
 
 /** An action's answer split at its first sentence: the card shows that, and the rest behind More. */
 export function firstSentence(text: string): { head: string; rest: string } {
-  const at = text.search(/[.!?]\s/);
-  return at < 0 ? { head: text, rest: "" } : { head: text.slice(0, at + 1), rest: text.slice(at + 2).trim() };
+  const end = /[.!?]\s/g;
+  for (let m = end.exec(text); m; m = end.exec(text)) {
+    if (/\b(e\.g|i\.e|etc|vs|approx)$/i.test(text.slice(0, m.index))) continue;
+    return { head: text.slice(0, m.index + 1), rest: text.slice(m.index + 2).trim() };
+  }
+  return { head: text, rest: "" };
 }
 
 type Ticket = NonNullable<IssueDelivery["tickets"]>[number];

@@ -289,7 +289,7 @@ function SpecProgress({ d, repo, agentById }: { d: IssueDelivery; repo?: string;
         <div className="flex flex-wrap justify-between gap-x-3 gap-y-0.5 text-[12.5px] text-fg-2">
           <span>
             <b className="font-medium text-fg">{done} of {tickets.length}</b> tickets done
-            {elsewhere.length > 0 && <span className="text-fg-3" title={elsewhere.map((x) => `#${x.number} ${x.skipped}: it counts as done when it closes.`).join("\n")}> · {elsewhere.length} built elsewhere</span>}
+            {elsewhere.length > 0 && <span className="text-fg-3"> · {elsewhere.length} built elsewhere</span>}
           </span>
           <span className="inline-flex flex-wrap gap-x-1.5 text-fg-3">
             {d.pr && <PrLink repo={repo} pr={d.pr}>Spec PR #{d.pr}</PrLink>}
@@ -298,6 +298,7 @@ function SpecProgress({ d, repo, agentById }: { d: IssueDelivery; repo?: string;
           </span>
         </div>
       </div>
+      {elsewhere.map((x) => <div key={x.number} className="-mt-1.5 text-[12px] text-fg-3">#{x.number} {x.skipped}: it counts as done when it closes.</div>)}
       {rows.length > 0 && (
         <ul className="grid border-t border-line">
           {rows.map(({ ticket: x, who, lead }) => {
@@ -307,7 +308,7 @@ function SpecProgress({ d, repo, agentById }: { d: IssueDelivery; repo?: string;
                 <span className="font-mono text-[12px] text-fg-3">#{x.number}</span>
                 <span className="col-span-2 truncate @min-[440px]:col-span-1">{x.title}</span>
                 <span className={cx("col-start-2 justify-self-start rounded-full px-2 py-px text-[11.5px] whitespace-nowrap @min-[440px]:col-start-auto", CHIP[still && st.tone === "accent" ? "muted" : x.waiting_for_ci ? "ci" : st.tone])}>{st.text}</span>
-                <span className="min-w-0 justify-self-end @min-[440px]:justify-self-start">
+                <span className="col-span-2 col-start-2 flex min-w-0 items-center justify-self-start @min-[300px]:col-span-1 @min-[300px]:col-start-auto @min-[300px]:justify-self-end @min-[440px]:justify-self-start">
                   {who?.kind === "agent" && <AgentLink id={who.id} name={who.name} agentById={agentById} />}
                   {who?.kind === "ci" && (d.checks_url ? <a href={d.checks_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12.5px] whitespace-nowrap text-fg-3 hover:text-fg hover:underline">GitHub checks <ExternalLink className="size-3" /></a> : <span className="text-[12.5px] text-fg-3">GitHub checks</span>)}
                   {who?.kind === "you" && <span className="text-[12.5px] text-warn">You</span>}
@@ -400,6 +401,7 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
   if (d?.started) {
     const minutes = actionsMinutes(d);
     const parts = [
+      !d.agent_id && <span key="gone">The agent building it is gone</span>,
       d.agent_id && <span key="who" className="inline-flex items-center gap-1.5">with <AgentLink id={d.agent_id} name={d.agent_name ?? "An agent"} agentById={agentById} /></span>,
       d.pr && <PrLink key="pr" repo={t.github?.repo} pr={d.pr}>PR #{d.pr}</PrLink>,
       minutes && <span key="min" title={minutes.title} data-delivery-minutes>{minutes.text}</span>,
@@ -411,6 +413,7 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
             {parts.flatMap((x, i) => (i ? [<span key={`dot${i}`}>·</span>, x] : [x]))}
           </div>
         )}
+        {!n && <div className="text-[12.5px] text-fg-3">Done when you merge it from Loft.</div>}
       </StartedCard>
     );
   }
