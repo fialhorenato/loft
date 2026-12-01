@@ -618,6 +618,8 @@ export type CleanItem = {
   ticked: boolean;
   blocked: string;
   opens: boolean;
+  /** Locked ("Checking git…") until `cleanCheck` says safe; the table asks for it. */
+  to_check?: boolean;
 };
 /** Clean's Check of a clone or worktree: "safe" (clean and pushed), "unsafe" (unpushed commits or uncommitted
  * changes) or "unknown" (Loft wouldn't run git there), and what to say. */
