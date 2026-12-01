@@ -3662,6 +3662,21 @@ mod tests {
             "functions[zz]=: functions[kill]='/bin/kill \"$@\"'; kill 1234",
             "zz[1]=a functions[kill]='/bin/kill \"$@\"'; kill 1234",
             "A=1 aliases[kill]=/bin/kill",
+            // After a keyword, a function body, a modifier, or a short `if`'s test (security round 2, R1).
+            "{ functions[kill]='/bin/kill \"$@\"'; }; kill 1234",
+            "if true; then functions[kill]='/bin/kill \"$@\"'; fi; kill 1234",
+            "! functions[kill]='/bin/kill \"$@\"'; kill 1234",
+            "f() { functions[kill]='/bin/kill \"$@\"'; }; f; kill 1234",
+            "for i in 1; do functions[kill]='/bin/kill \"$@\"'; done; kill 1234",
+            "repeat 1 functions[kill]='/bin/kill \"$@\"'; kill 1234",
+            "nocorrect functions[kill]='/bin/kill \"$@\"'; kill 1234",
+            "if [[ a == a ]] functions[kill]='/bin/kill \"$@\"'; kill 1234",
+            "() { functions[kill]='/bin/kill \"$@\"'; }; kill 1234",
+            "{ : } always { functions[kill]='/bin/kill \"$@\"'; }; kill 1234",
+            "while true; do aliases[kill]=/bin/kill; break; done",
+            // `]=` inside a `+=` value (R2).
+            "functions[kill]+='; /bin/kill \"$@\"; : a]=b'; kill 1234",
+            "aliases[pkill]+='x]=y'",
         ] {
             assert!(unscoped(cmd), "should refuse: {cmd}");
         }
