@@ -2560,18 +2560,38 @@ fn writes_kill_function(words: &[String]) -> bool {
                 || (w.contains("${") && ["=", ":=", "::="].iter().any(|o| w.contains(&format!("{p}{o}"))))
                 || (names(w, p, false) && i > 0 && words[i - 1].starts_with(['-', '+']) && words[i - 1].contains('A'))
                 || (names(w, p, true) && names_written(&words[..i]))
+                || expansion_named(words, i)
         })
     })
 }
 
 /// Whether word `w` names parameter `p`: through braces (`{functions,x}`; too many to read may), and up to `read`'s
 /// prompt (`functions?prompt`). With `left`, a name-shaped word (up to its `?`) with a brace `expand_braces` leaves
-/// (`function{s..s}`, `{f-f}unctions`) or an expansion (`function$x`) may too; not for any command, where
-/// `grep -A3 '{'` or `git add -A src/{a}` would ask.
+/// may too (`function{s..s}`, `{f-f}unctions`); not for any command, where `grep -A3 '{'` or `git add -A src/{a}`
+/// would ask.
 fn names(w: &str, p: &str, left: bool) -> bool {
-    let shaped = |w: &str| w.chars().all(|c| c.is_ascii_alphanumeric() || "_{}.,-$".contains(c));
-    let may = |w: &str| left && shaped(w) && (brace_left(w) || w.contains('$'));
+    let may = |w: &str| left && name_shaped(w) && brace_left(w);
     expand_braces(w, &mut 64).map_or(true, |ws| ws.iter().map(|w| w.split('?').next().unwrap_or_default()).any(|w| may(w) || w == p))
+}
+
+/// Letters, digits and `_{}.,-$`: a word that may spell a name through braces or an expansion.
+fn name_shaped(w: &str) -> bool {
+    w.chars().all(|c| c.is_ascii_alphanumeric() || "_{}.,-$".contains(c))
+}
+
+/// Whether word `i` is a name built by an expansion (`functions$x`, `"$var"`, up to `read`'s `?prompt`) that `read`,
+/// `set`, `zstyle`, `zformat` or `zparseopts` writes, as the command word (past keywords, assignments and `builtin`,
+/// `command`, `noglob`, `nocorrect`, `exec`, `-`). Not an option's value (`read -t $timeout`, `-u $fd`), nor in a
+/// command that only names one (`echo read $x`).
+fn expansion_named(words: &[String], i: usize) -> bool {
+    let w = words[i].split('?').next().unwrap_or_default();
+    if i == 0 || !w.contains('$') || !name_shaped(w) {
+        return false;
+    }
+    let wrapper = |w: &String| KEYWORDS.contains(&w.as_str()) || assignment(w).is_some() || matches!(w.as_str(), "builtin" | "command" | "noglob" | "nocorrect" | "exec" | "-");
+    let Some(at) = words.iter().position(|w| !wrapper(w)) else { return false };
+    let value = words[i - 1].starts_with('-') && words[i - 1].ends_with(['t', 'k', 'u', 'd', 'p', 'n', 'N', 'i']);
+    at < i && matches!(words[at].as_str(), "read" | "set" | "zstyle" | "zformat" | "zparseopts") && !value && names_written(&words[..i])
 }
 
 /// Whether a word still has a brace after `expand_braces`, which may make other words (`setopt braceccl`'s `k{i}ll`, a
@@ -3853,6 +3873,9 @@ mod tests {
                 format!("read -A {param}{{s..s}}'?a b: c' <<< 'kill true'"),
                 format!("set +A {param}{{s..s}}$nope kill true"),
                 format!("set +A {param}$nope kill true"),
+                format!("builtin read -A {param}$nope <<< 'kill true'"),
+                format!("while read -A {param}$nope; do :; done"),
+                format!("read -r \"$var\""),
                 format!("zstyle -a ':x' y {param}"),
             ] {
                 assert!(unscoped(&cmd), "should refuse: {cmd}");
@@ -3882,6 +3905,19 @@ mod tests {
             "unset -m 'TMP_*'",
             "read -r line <<< \"$x\"",
             "while read -r f; do echo \"$f\"; done < list",
+            // Security round 1 on #794, N1: `read` isn't the command, or `$` is an option's value.
+            "echo read $x",
+            "$cmd read",
+            "$x",
+            "git log --grep read -- $path",
+            "npm run read -- $x",
+            "./read $f",
+            "read -r -t $timeout line",
+            "read -t ${TIMEOUT} line",
+            "read -k $n key",
+            "read -u $fd line",
+            "read -r -u \"$fd\" line",
+            "read -rd $d line",
         ] {
             assert!(!unscoped(cmd), "should run: {cmd}");
         }
