@@ -341,7 +341,7 @@ async fn git_checked(state: &AppState, items: Vec<Item>, defer: bool) -> Vec<Ite
             // `ticketed` then ticks it by its ticket, as any other scratch entry.
             (i.blocked, i.note, i.ticked) = (String::new(), c.lines.join(" · "), true);
         } else if c.state == "safe" {
-            i.note = c.lines.join(" · ");
+            (i.label, i.note) = (String::new(), c.lines.join(" · "));
         } else {
             (i.blocked, i.note, i.ticked) = (c.lines.join(" · "), String::new(), false);
         }
@@ -3087,7 +3087,7 @@ mod tests {
         let items = preview_of(&st, Some(&a.id)).await;
         let by = |n: &str| items.iter().find(|i| i.name == n).unwrap();
         let main = by("loft");
-        assert_eq!((main.label.as_str(), main.blocked.as_str(), main.opens), ("main clone of loft", "", true), "{main:?}");
+        assert_eq!((main.label.as_str(), main.blocked.as_str(), main.opens), ("", "", true), "{main:?}");
         assert_eq!(main.note, "Clean, all pushed: safe to delete · the agent clones it again on its next ticket");
         assert_eq!(by("dirty").blocked, "Uncommitted changes (1 file)");
         assert_eq!(by("ahead").blocked, "1 commit not pushed (main)");
@@ -3119,7 +3119,7 @@ mod tests {
         let loft = pushed_clone(&ws, &origin, "loft");
         let items = preview_of(&st, Some(&a.id)).await;
         let main = items.iter().find(|i| i.name == "loft").unwrap();
-        assert!(main.blocked.is_empty() && main.label == "main clone of loft");
+        assert!(main.blocked.is_empty() && main.label.is_empty());
         commit_in(&loft, "new.txt");
         let l = clean_paths(&st, Some(&a.id), vec![main.path.clone()]).await;
         assert_eq!((l.removed, l.skipped.len()), (0, 1), "{l:?}");
