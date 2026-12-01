@@ -16,10 +16,11 @@
 //! remove it: a local-path url in storage (or one that's gone) goes with it. Unpushed tags, and ignored files that
 //! aren't build output (`.DS_Store` aside), keep the folder too; a repo with a submodule is refused ("has
 //! submodules"). When the remotes' tips this clone has don't hold a ref's commits, a GitHub remote is asked (see
-//! [`on_github`]): a tip GitHub holds on a branch, or as or under a pull request's last commit (open, merged or
-//! closed), counts as pushed, with what's under it. When GitHub can't be asked (no `gh`, logged out, offline), or a
-//! remote that isn't GitHub has branches the clone hasn't fetched, those commits are "Can't confirm" (state
-//! "unknown"), not "not pushed". Check fetches nothing and writes nothing. With hooks and fsmonitor off, no lazy fetch and no optional locks
+//! [`on_github`]): a tip GitHub holds on a branch or a tag, or as or under a pull request's last commit (open,
+//! merged or closed), counts as pushed, with what's under it. A tip GitHub can't be asked about (no `gh`, logged out,
+//! offline, too many) or couldn't finish comparing, and every tip when a remote that isn't GitHub has branches or tags
+//! the clone hasn't fetched, is "Can't confirm" (state "unknown"), not "not pushed"; one GitHub doesn't have at all
+//! stays "not pushed". Check fetches nothing and writes nothing. With hooks and fsmonitor off, no lazy fetch and no optional locks
 //! (status doesn't refresh the index), and only https, ssh, git and file urls followed, never asking for a password. The config
 //! files are read again after git: changed meanwhile, the answer is "unknown". Not while the agent runs.
 
@@ -40,7 +41,7 @@ const MAX_TIPS: usize = 1000;
 /// Past this many git repos in a `scratch/` entry, its check answers "unknown".
 const MAX_REPOS: usize = 20;
 /// Past this many ref tips to ask GitHub about they are "Can't confirm"; so are those still unproven after this many
-/// calls of at most this many (tip, branch) comparisons each.
+/// calls of at most this many (tip, branch or tag) comparisons each.
 const MAX_ASK: usize = 20;
 const MAX_COMPARE: usize = 100;
 const MAX_COMPARE_CALLS: usize = 4;
@@ -238,8 +239,8 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path) -> GitCheck {
             known.push(t.to_string());
         }
     }
-    // Each remote's branches whose tip this clone doesn't have.
-    let fetched_not: Vec<(&str, &str)> = named.iter().filter(|n| n.1.starts_with("refs/heads/") && !known.contains(&n.2)).map(|n| (n.0.as_str(), &n.1["refs/heads/".len()..])).collect();
+    // Each remote's branches and tags whose tip this clone doesn't have, as (remote, full ref).
+    let fetched_not: Vec<(&str, &str)> = named.iter().filter(|n| !known.contains(&n.2)).map(|n| (n.0.as_str(), n.1.as_str())).collect();
     let mut not = vec!["--not".to_string()];
     not.extend(known);
     // The refs with commits the remotes' tips this clone has don't hold: (name, how many, tip).
@@ -263,27 +264,32 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path) -> GitCheck {
         let placed = on_github(repo, &dirs, &remotes, &fetched_not, &open).await;
         // What GitHub holds of a ref isn't lost with it: only commits under no proven tip count.
         not.extend(placed.proven.iter().cloned());
+        // A ref surely not pushed counts only the commits under no tip in doubt: those are said on their own line.
+        let mut sure_not = not.clone();
+        sure_not.extend(placed.doubt.iter().filter(|d| !placed.proven.contains(d)).cloned());
         let mut doubt = false;
         for (name, n, tip) in &open {
             if placed.proven.contains(tip) {
                 continue;
             }
-            let n = &if placed.proven.is_empty() {
+            let doubted = placed.doubt.contains(tip);
+            let n = &if placed.proven.is_empty() && (doubted || placed.doubt.is_empty()) {
                 *n
             } else {
-                let args: Vec<&str> = ["rev-list", "--count", tip.as_str()].into_iter().chain(not.iter().map(String::as_str)).collect();
+                let args: Vec<&str> = ["rev-list", "--count", tip.as_str()].into_iter().chain(if doubted { &not } else { &sure_not }.iter().map(String::as_str)).collect();
                 match git(repo, &dirs, &args).await.and_then(|c| c.trim().parse::<usize>().ok()) {
+                    Some(0) => continue,
                     Some(c) => c,
                     None => return unknown("git failed"),
                 }
             };
             let s = if *n == 1 { "" } else { "s" };
-            if placed.why.is_empty() {
-                sure = true;
-                lines.push(format!("{n} commit{s} not pushed ({name})"));
-            } else {
+            if doubted {
                 doubt = true;
                 lines.push(format!("Can't confirm {n} commit{s} {} pushed ({name})", if *n == 1 { "is" } else { "are" }));
+            } else {
+                sure = true;
+                lines.push(format!("{n} commit{s} not pushed ({name})"));
             }
         }
         if doubt {
@@ -360,36 +366,43 @@ async fn has_commit(repo: &Path, dirs: &GitDirs, sha: &str) -> bool {
 /// What GitHub said about the tips of refs whose commits the clone alone can't show are pushed.
 #[derive(Default)]
 struct Placed {
-    /// The tips GitHub holds on a branch, or as (or under) a pull request's last commit, its state whatever it is.
+    /// The tips GitHub holds on a branch or a tag, or as (or under) a pull request's last commit, its state whatever
+    /// it is.
     proven: Vec<String>,
-    /// Why a tip it didn't prove may be pushed anyway, one line each (GitHub couldn't be asked, a remote that isn't
-    /// GitHub has commits the clone hasn't fetched); empty when what isn't proven surely isn't pushed.
+    /// The tips it didn't prove that may be pushed anyway: GitHub couldn't be asked about them or couldn't finish
+    /// comparing them, or a remote that isn't GitHub has refs the clone hasn't fetched. Any other unproven tip surely
+    /// isn't pushed: every GitHub repo answered it doesn't have it, or that none of its refs holds it.
+    doubt: Vec<String>,
+    /// Why, one line each.
     why: Vec<String>,
 }
 
 /// Asks GitHub about `open` (name, commits, tip), a few `gh api graphql` calls per GitHub repo of the remotes that
 /// stay: the pull requests holding each tip (search finds them in any state) and, for a tip GitHub has, whether a
-/// branch whose tip this clone hasn't fetched (`fetched_not`, as (remote, branch)) holds it, the default branch first.
+/// branch or tag whose tip this clone hasn't fetched (`fetched_not`, as (remote, full ref)) holds it, the default
+/// branch first.
 async fn on_github(repo: &Path, dirs: &GitDirs, remotes: &[(String, Remote)], fetched_not: &[(&str, &str)], open: &[(String, usize, String)]) -> Placed {
     let mut placed = Placed::default();
     let staying = |n: &str| remotes.iter().any(|r| r.0 == n && r.1 == Remote::Elsewhere);
     let mut slugs: Vec<(String, String)> = dirs.remote_urls().filter(|(n, _)| staying(n)).filter_map(|(n, u)| Some((github_slug(&u)?, n))).collect();
     slugs.sort();
     slugs.dedup();
-    // A remote elsewhere that isn't on GitHub, with branches this clone hasn't fetched: they may hold any commit.
-    let mut others: Vec<&str> = fetched_not.iter().map(|f| f.0).filter(|n| !slugs.iter().any(|s| s.1 == *n)).collect();
-    others.dedup();
-    for n in others {
-        placed.why.push(format!("Remote {n} isn't GitHub and has branches this clone hasn't fetched"));
-    }
     let mut tips: Vec<String> = open.iter().map(|o| o.2.clone()).collect();
     tips.sort();
     tips.dedup();
+    // A remote elsewhere that isn't on GitHub, with branches or tags this clone hasn't fetched: they may hold any commit.
+    let mut others: Vec<&str> = fetched_not.iter().map(|f| f.0).filter(|n| !slugs.iter().any(|s| s.1 == *n)).collect();
+    others.dedup();
+    for n in others {
+        placed.why.push(format!("Remote {n} isn't GitHub and has branches or tags this clone hasn't fetched"));
+        placed.doubt = tips.clone();
+    }
     if slugs.is_empty() {
         return placed;
     }
     if tips.len() > MAX_ASK {
         placed.why.push("Too many commits to ask GitHub about".into());
+        placed.doubt = tips;
         return placed;
     }
     let mut asked: Vec<&str> = vec![];
@@ -403,6 +416,7 @@ async fn on_github(repo: &Path, dirs: &GitDirs, remotes: &[(String, Remote)], fe
             Ok(d) => d,
             Err(why) => {
                 placed.why.push(why.into());
+                placed.doubt.extend(todo);
                 continue;
             }
         };
@@ -422,54 +436,67 @@ async fn on_github(repo: &Path, dirs: &GitDirs, remotes: &[(String, Remote)], fe
             }
         }
         prove_under(repo, dirs, &todo, &mut placed.proven).await;
-        // A tip GitHub doesn't have at all is on none of its branches; of the others, only those no other one holds
-        // are compared: a proven tip proves what's under it.
-        let held: Vec<&String> = todo.iter().zip(&on).filter(|(t, on)| **on && !placed.proven.contains(t)).map(|x| x.0).collect();
-        let mut left = vec![];
-        for t in &held {
-            let mut under = false;
-            for u in &held {
-                if t != u && git(repo, dirs, &["merge-base", "--is-ancestor", t, u]).await.is_some() {
-                    under = true;
-                    break;
-                }
-            }
-            if !under {
-                left.push((*t).clone());
-            }
-        }
+        // A tip GitHub doesn't have at all is on none of its refs. The others are compared with each ref, the tips no
+        // other one holds first: a proven tip proves what's under it, and the tips under one no ref holds go next.
+        let mut held: Vec<String> = todo.iter().zip(&on).filter(|(t, on)| **on && !placed.proven.contains(t)).map(|x| x.0.clone()).collect();
         // GitHub's default branch first, alone: it holds most of what was merged.
-        let mut branches: Vec<&str> = fetched_not.iter().filter(|f| f.0 == remote).map(|f| f.1).collect();
-        branches.sort();
-        branches.dedup();
-        let first = branches.iter().position(|b| *b == default).map(|n| branches.remove(n));
-        let mut queue: std::collections::VecDeque<&str> = first.into_iter().chain(branches).collect();
+        let mut refs: Vec<&str> = fetched_not.iter().filter(|f| f.0 == remote).map(|f| f.1).collect();
+        refs.sort();
+        refs.dedup();
+        let default = format!("refs/heads/{default}");
+        let first = refs.iter().position(|r| *r == default).map(|n| refs.remove(n));
         let mut calls = 0;
-        while !queue.is_empty() && !left.is_empty() {
-            if calls == MAX_COMPARE_CALLS {
-                placed.why.push(format!("Too many GitHub branches to compare: fetch {remote}, then check again"));
-                break;
-            }
-            let take = if calls == 0 && first.is_some() { 1 } else { (MAX_COMPARE / left.len()).max(1) };
-            let batch: Vec<&str> = queue.drain(..take.min(queue.len())).collect();
-            let pairs: Vec<(String, String)> = left.iter().flat_map(|t| batch.iter().map(move |b| (t.clone(), b.to_string()))).collect();
-            calls += 1;
-            match github(slug, &compare_query(slug, &pairs)).await {
-                Ok(d) => {
-                    for (t, held) in pairs.iter().map(|p| &p.0).zip(read_compare(&d, pairs.len())) {
-                        if held && !placed.proven.contains(t) {
-                            placed.proven.push(t.clone());
-                        }
+        let mut stopped = false;
+        while !held.is_empty() && !stopped {
+            let mut left = vec![];
+            for t in &held {
+                let mut under = false;
+                for u in &held {
+                    if t != u && git(repo, dirs, &["merge-base", "--is-ancestor", t, u]).await.is_some() {
+                        under = true;
+                        break;
                     }
                 }
-                Err(why) => {
-                    placed.why.push(why.into());
-                    break;
+                if !under {
+                    left.push(t.clone());
                 }
             }
-            left.retain(|t| !placed.proven.contains(t));
+            let compared = left.clone();
+            let mut queue: std::collections::VecDeque<&str> = first.into_iter().chain(refs.iter().copied()).collect();
+            while !queue.is_empty() && !left.is_empty() {
+                if calls == MAX_COMPARE_CALLS {
+                    placed.why.push(format!("Too many GitHub branches and tags to compare: fetch {remote}, then check again"));
+                    stopped = true;
+                    break;
+                }
+                let take = if calls == 0 && first.is_some() { 1 } else { (MAX_COMPARE / left.len()).max(1) };
+                let batch: Vec<&str> = queue.drain(..take.min(queue.len())).collect();
+                let pairs: Vec<(String, String)> = left.iter().flat_map(|t| batch.iter().map(move |r| (t.clone(), r.to_string()))).collect();
+                calls += 1;
+                match github(slug, &compare_query(slug, &pairs)).await {
+                    Ok(d) => {
+                        for (t, held) in pairs.iter().map(|p| &p.0).zip(read_compare(&d, pairs.len())) {
+                            if held && !placed.proven.contains(t) {
+                                placed.proven.push(t.clone());
+                            }
+                        }
+                    }
+                    Err(why) => {
+                        placed.why.push(why.into());
+                        stopped = true;
+                        break;
+                    }
+                }
+                left.retain(|t| !placed.proven.contains(t));
+            }
+            prove_under(repo, dirs, &todo, &mut placed.proven).await;
+            // Compared with every ref: what's still unproven is on none of them.
+            if !stopped {
+                held.retain(|t| !placed.proven.contains(t) && !compared.contains(t));
+            }
         }
-        prove_under(repo, dirs, &todo, &mut placed.proven).await;
+        // What couldn't be compared to the end may be on a ref not compared yet.
+        placed.doubt.extend(held.into_iter().filter(|t| !placed.proven.contains(t)));
     }
     placed.why.dedup();
     placed
@@ -521,17 +548,17 @@ fn read_prs(d: &serde_json::Value, tips: &[String]) -> (Vec<bool>, Vec<Vec<Strin
     (on, heads)
 }
 
-/// Whether each branch holds each tip, as (tip, branch): `c<n>`, the branch compared to the tip.
+/// Whether each ref holds each tip, as (tip, full ref name): `c<n>`, the ref compared to the tip.
 fn compare_query(slug: &str, pairs: &[(String, String)]) -> String {
     let mut q = format!("query {{ {} {{", repository(slug));
     for (n, (t, b)) in pairs.iter().enumerate() {
-        q += &format!(" c{n}: ref(qualifiedName: {}) {{ compare(headRef: {}) {{ aheadBy }} }}", gql(&format!("refs/heads/{b}")), gql(t));
+        q += &format!(" c{n}: ref(qualifiedName: {}) {{ compare(headRef: {}) {{ aheadBy }} }}", gql(b), gql(t));
     }
     q + " } }"
 }
 
-/// For each pair, whether the branch holds the tip: the tip has no commit the branch hasn't. A branch gone meanwhile
-/// holds nothing.
+/// For each pair, whether the ref holds the tip: the tip has no commit the ref hasn't. A ref gone meanwhile holds
+/// nothing.
 fn read_compare(d: &serde_json::Value, n: usize) -> Vec<bool> {
     (0..n).map(|i| d["repository"][format!("c{i}")]["compare"]["aheadBy"].as_u64() == Some(0)).collect()
 }
@@ -1306,13 +1333,25 @@ node_modules
             let (oid, _) = lit(query, &format!(" o{n}: object(oid: ")).unwrap();
             d["repository"][format!("o{n}")] = if ok(&["cat-file", "-e", &format!("{oid}^{{commit}}")]) { serde_json::json!({ "oid": oid }) } else { serde_json::Value::Null };
         }
+        // Each ref's commit (a tag peeled), and each (tip, commit) answer once: tests compare hundreds of refs.
+        let refs: std::collections::HashMap<String, String> = out(&["for-each-ref", "--format=%(refname) %(objectname) %(*objectname)"])
+            .lines()
+            .filter_map(|l| {
+                let mut w = l.split(' ');
+                let (r, o, peeled) = (w.next()?, w.next()?, w.next().unwrap_or(""));
+                Some((r.to_string(), if peeled.is_empty() { o } else { peeled }.to_string()))
+            })
+            .collect();
+        let mut held = std::collections::HashMap::new();
         for n in 0.. {
             let Some((r, at)) = lit(query, &format!(" c{n}: ref(qualifiedName: ")) else { break };
             let (tip, _) = lit(&query[at..], "compare(headRef: ").unwrap();
-            d["repository"][format!("c{n}")] = if ok(&["rev-parse", "--verify", "-q", &r]) {
-                serde_json::json!({ "compare": { "aheadBy": if ok(&["merge-base", "--is-ancestor", &tip, &r]) { 0 } else { 1 } } })
-            } else {
-                serde_json::Value::Null
+            d["repository"][format!("c{n}")] = match refs.get(&r) {
+                Some(c) => {
+                    let h = *held.entry((tip.clone(), c.clone())).or_insert_with(|| ok(&["merge-base", "--is-ancestor", &tip, c]));
+                    serde_json::json!({ "compare": { "aheadBy": if h { 0 } else { 1 } } })
+                }
+                None => serde_json::Value::Null,
             };
         }
         d
@@ -1444,6 +1483,97 @@ node_modules
         assert_eq!(run(&storage, "a", "loft", &[]).await.lines, ["1 commit not pushed (detached HEAD)"]);
     }
 
+    /// Another clone of the fake GitHub repo `remote`, to push what this clone never fetches.
+    fn pusher(storage: &Path, remote: &Path, name: &str) -> PathBuf {
+        let other = storage.parent().unwrap().join(name);
+        sh(storage.parent().unwrap(), &["clone", "-q", remote.to_str().unwrap(), other.to_str().unwrap()]);
+        sh(&other, &["config", "user.name", "T"]);
+        sh(&other, &["config", "user.email", "t@example.com"]);
+        other
+    }
+
+    /// `n` more branches in the bare repo `bare`, all at `tip`.
+    fn many_branches(bare: &Path, n: usize, tip: &str) {
+        use std::io::Write;
+        let mut c = crate::sys::command("git").arg("--git-dir").arg(bare).args(["update-ref", "--stdin"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let input: String = (0..n).map(|i| format!("create refs/heads/b{i:03} {tip}\n")).collect();
+        c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        assert!(c.wait().unwrap().success());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_commit_github_holds_only_under_a_tag_the_clone_hasn_t_fetched_is_safe() {
+        let (storage, loft, remote) = github_clone("tag1", true);
+        sh(&loft, &["switch", "-q", "--detach"]);
+        commit(&loft, "x.txt");
+        sh(&loft, &["push", "-q", "origin", "HEAD:refs/heads/tmp"]);
+        // Someone tags a commit on top of it, and the branch goes: only the tag holds it.
+        let other = pusher(&storage, &remote, "other-tag1");
+        sh(&other, &["switch", "-q", "--detach", "origin/tmp"]);
+        commit(&other, "y.txt");
+        sh(&other, &["tag", "-a", "v9", "-m", "v9"]);
+        sh(&other, &["push", "-q", "origin", "v9", ":refs/heads/tmp"]);
+        sh(&loft, &["update-ref", "-d", "refs/remotes/origin/tmp"]);
+        assert_eq!(run(&storage, "a", "loft", &[]).await, GitCheck { state: "safe", lines: vec!["Clean, all pushed: safe to delete".into()], ignored: vec![] });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tip_under_one_no_ref_holds_is_compared_on_its_own() {
+        let (storage, loft, remote) = github_clone("under1", true);
+        // `low` is on GitHub's develop, which moved on since; HEAD, on top of it, GitHub has on no ref.
+        sh(&loft, &["switch", "-q", "-c", "low"]);
+        commit(&loft, "t.txt");
+        sh(&loft, &["push", "-q", "origin", "low:develop"]);
+        sh(&loft, &["switch", "-q", "--detach"]);
+        commit(&loft, "u.txt");
+        sh(&loft, &["push", "-q", "origin", "HEAD:refs/heads/tmp"]);
+        sh(&loft, &["push", "-q", "origin", "--delete", "tmp"]);
+        let other = pusher(&storage, &remote, "other-under1");
+        sh(&other, &["switch", "-q", "develop"]);
+        commit(&other, "d.txt");
+        sh(&other, &["push", "-q", "origin", "develop"]);
+        assert_eq!(run(&storage, "a", "loft", &[]).await, GitCheck { state: "unsafe", lines: vec!["1 commit not pushed (detached HEAD)".into()], ignored: vec![] });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tip_github_couldn_t_finish_comparing_is_can_t_confirm_and_one_it_lacks_stays_not_pushed() {
+        let (storage, loft, remote) = github_clone("cap1", true);
+        // Pushed, then its branch deleted: GitHub has it, on no ref.
+        sh(&loft, &["switch", "-q", "-c", "gone"]);
+        commit(&loft, "g.txt");
+        sh(&loft, &["push", "-q", "origin", "gone"]);
+        sh(&loft, &["push", "-q", "origin", "--delete", "gone"]);
+        // More unfetched branches than four calls of 100 comparisons cover.
+        let other = pusher(&storage, &remote, "other-cap1");
+        commit(&other, "elsewhere.txt");
+        sh(&other, &["push", "-q", "origin", "HEAD:refs/heads/aaa"]);
+        many_branches(&remote, MAX_COMPARE * MAX_COMPARE_CALLS, &sha(&other, "HEAD"));
+        let why = "Too many GitHub branches and tags to compare: fetch origin, then check again";
+        assert_eq!(run(&storage, "a", "loft", &[]).await, GitCheck { state: "unknown", lines: vec!["Can't confirm 1 commit is pushed (gone)".into(), why.into()], ignored: vec![] });
+        // A commit GitHub doesn't have at all is surely not pushed, whatever else it couldn't finish.
+        sh(&loft, &["switch", "-q", "-c", "newer", "main"]);
+        commit(&loft, "n.txt");
+        assert_eq!(run(&storage, "a", "loft", &[]).await, GitCheck { state: "unsafe", lines: vec!["Can't confirm 1 commit is pushed (gone)".into(), "1 commit not pushed (newer)".into(), why.into()], ignored: vec![] });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn past_too_many_tips_to_ask_github_about_each_is_can_t_confirm() {
+        let (storage, loft, _) = github_clone("ask1", true);
+        for i in 0..=MAX_ASK {
+            sh(&loft, &["switch", "-q", "-c", &format!("b{i:02}"), "main"]);
+            commit(&loft, &format!("b{i}.txt"));
+        }
+        let c = run(&storage, "a", "loft", &[]).await;
+        assert_eq!(c.state, "unknown");
+        let mut lines: Vec<String> = (0..=MAX_ASK).map(|i| format!("Can't confirm 1 commit is pushed (b{i:02})")).collect();
+        lines.push("Too many commits to ask GitHub about".into());
+        assert_eq!(c.lines, lines);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_squash_merged_pr_s_last_commit_only_github_has_is_safe() {
@@ -1486,7 +1616,7 @@ node_modules
         sh(&other, &["config", "user.email", "t@example.com"]);
         commit(&other, "o.txt");
         sh(&other, &["push", "-q", "origin", "HEAD:refs/heads/theirs"]);
-        assert_eq!(run(&storage, "a", "loft", &[]).await, GitCheck { state: "unknown", lines: vec!["Can't confirm 1 commit is pushed (main)".into(), "Remote origin isn't GitHub and has branches this clone hasn't fetched".into()], ignored: vec![] });
+        assert_eq!(run(&storage, "a", "loft", &[]).await, GitCheck { state: "unknown", lines: vec!["Can't confirm 1 commit is pushed (main)".into(), "Remote origin isn't GitHub and has branches or tags this clone hasn't fetched".into()], ignored: vec![] });
     }
 
     #[tokio::test]
@@ -1538,9 +1668,9 @@ node_modules
         // As GitHub answered: no pull request and no commit for one, a pull request for the other.
         let d = serde_json::json!({ "p0": { "nodes": [] }, "p1": { "nodes": [{ "headRefOid": y }, {}] }, "repository": { "o0": null, "o1": { "oid": y } } });
         assert_eq!(read_prs(&d, &[x.clone(), y.clone()]), (vec![false, true], vec![vec![], vec![y.clone()]]));
-        // A branch name is a string literal, whatever it holds.
-        let q = compare_query("octo/loft", &[(x.clone(), "feat/\"a\"".into()), (x.clone(), "develop".into())]);
-        assert!(q.contains(&format!("c0: ref(qualifiedName: \"refs/heads/feat/\\\"a\\\"\") {{ compare(headRef: \"{x}\") {{ aheadBy }} }}")), "{q}");
+        // A ref name is a string literal, whatever it holds.
+        let q = compare_query("octo/loft", &[(x.clone(), "refs/heads/feat/\"a\"".into()), (x.clone(), "refs/tags/v1".into())]);
+        assert!(q.contains(&format!("c0: ref(qualifiedName: \"refs/heads/feat/\\\"a\\\"\") {{ compare(headRef: \"{x}\") {{ aheadBy }} }}")) && q.contains("c1: ref(qualifiedName: \"refs/tags/v1\")"), "{q}");
         let d = serde_json::json!({ "repository": { "c0": null, "c1": { "compare": { "status": "BEHIND", "aheadBy": 0, "behindBy": 132 } } } });
         assert_eq!(read_compare(&d, 2), [false, true]);
     }
