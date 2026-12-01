@@ -98,28 +98,42 @@ export function cleanLineText(l: CleanLog["lines"][number]): string {
 /** Clean's table: what the Status column says about an item ("Working", "Kept: main clone of loft", "Deletable"),
  * and whether it is locked (can't be ticked). */
 export function cleanStatus(i: CleanItem, depth: number): { text: string; locked: boolean } {
+  if (i.blocked && i.doubt) return { text: `❔ ${i.blocked}`, locked: true };
   if (i.blocked) return { text: i.blocked === "Working" ? "Working" : `Locked: ${i.blocked}`, locked: true };
   if (!canTick(i, depth)) return { text: `Kept: ${i.label}`, locked: true };
   return { text: "Deletable", locked: false };
 }
 
-/** Clean's Status once git is known: a clone or worktree is "Deletable · checked" only after a clean Check, and says
- * "Check git first" until then. Locked items and plain folders keep `cleanStatus`. */
+/** Whether git found a clone safe: its row's own Check when it ran (null while it runs), else the listing's. */
+export function checkedSafe(i: CleanItem, check?: GitCheck | null): boolean {
+  return check === undefined ? i.checked : check?.state === "safe";
+}
+
+/** Clean's Status once git is known: a clone or worktree is "Deletable · checked" only after a clean Check (its own,
+ * or the listing's), and says "Check git first" until then. Locked items and plain folders keep `cleanStatus`. */
 export function cleanState(i: CleanItem, depth: number, check?: GitCheck | null): { text: string; locked: boolean } {
   const s = cleanStatus(i, depth);
   if (s.locked || !canCheck(i, depth)) return s;
-  return { text: check?.state === "safe" ? "Deletable · checked" : "Check git first", locked: false };
+  return { text: checkedSafe(i, check) ? "Deletable · checked" : "Check git first", locked: false };
 }
 
 /** Clean's select all: the visible rows that may be ticked (not locked, and a clone only once checked safe). */
 export function selectable(items: CleanItem[], checks: Map<string, GitCheck | null>): CleanItem[] {
-  return items.filter((i) => !cleanStatus(i, 0).locked && (!canCheck(i, 0) || checks.get(i.path)?.state === "safe"));
+  return items.filter((i) => !cleanStatus(i, 0).locked && (!canCheck(i, 0) || checkedSafe(i, checks.get(i.path))));
 }
 
 /** Clean's starting ticks: what the API marks ticked (test output, closed scratch) and the table may tick. A clone
- * isn't, whatever the API says, until a Check git finds it safe. */
+ * is ticked only when the listing's git check found it safe, whatever else the API says. */
 export function initialTicks(items: CleanItem[]): Set<string> {
-  return new Set(items.filter((i) => i.ticked && !cleanStatus(i, 0).locked && !canCheck(i, 0)).map((i) => i.path));
+  return new Set(items.filter((i) => !cleanStatus(i, 0).locked && (canCheck(i, 0) ? i.checked : i.ticked)).map((i) => i.path));
+}
+
+/** Clean's Delete anyway: the ignored files that alone keep a clone or worktree (per its row's Check when that ran,
+ * else the listing's), which the confirmation lists; empty when anything else keeps it, or nothing does. */
+export function anywayFiles(i: CleanItem, depth: number, check?: GitCheck | null): string[] {
+  if (!canCheck(i, depth) || i.blocked === "Working" || check === null) return [];
+  if (check) return check.state === "safe" ? [] : (check.ignored ?? []);
+  return i.blocked ? i.ignored : [];
 }
 
 /** Whether a finished Check leaves the row ticked: only "safe" does, so a re-check that finds unpushed work, or can't

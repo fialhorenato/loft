@@ -1,11 +1,12 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { ArrowDown, ArrowUp, ChevronRight, Loader2, TriangleAlert } from "lucide-react";
-import { api, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type WorkspaceSizes } from "../lib/api";
+import { api, type CleanAnyway, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type WorkspaceSizes } from "../lib/api";
 import { fmtDuration } from "../lib/time";
-import { canCheck, cleanState, cleanType, cx, filterClean, fmtBytes, chosenRows, gitCheckText, inBatches, initialTicks, reasonLines, selectable, sortClean, ticksAfter, type CleanFilter, type CleanSort } from "../lib/format";
+import { anywayFiles, canCheck, checkedSafe, cleanState, cleanType, cx, filterClean, fmtBytes, chosenRows, gitCheckText, inBatches, initialTicks, reasonLines, selectable, sortClean, ticksAfter, type CleanFilter, type CleanSort } from "../lib/format";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
+import { ConfirmDialog } from "../components/Dialog";
 import { errorText, useAction } from "../lib/useAction";
 import { relTime } from "../lib/time";
 import { CleanLogView, CopyCommands, EQUIVALENT } from "./Settings";
@@ -48,11 +49,11 @@ export default function CleanPage() {
       await checkSpace();
     });
   };
-  const confirm = async (paths: string[]) => {
+  const confirm = async (paths: string[], anyway: CleanAnyway[] = []) => {
     if (!table) return;
     setShown({ at: null, what: "", title: "Cleaning…", running: true, lines: [], skipped: [], freed_bytes: 0, removed: 0, failed: 0 });
     try {
-      const l = await api.clean(undefined, paths);
+      const l = await api.clean(undefined, paths, anyway);
       setShown(l);
       // The table shows what is left.
       setTable(null);
@@ -102,7 +103,7 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
   busy: boolean;
   onTick: (paths: string[], on: boolean) => void;
   onStop: (agent: string) => void;
-  onConfirm: (paths: string[]) => void;
+  onConfirm: (paths: string[], anyway?: CleanAnyway[]) => void;
 }) {
   // Folders listed inside opened items, by path; null while loading.
   const [inside, setInside] = useState<Map<string, CleanItem[] | null>>(new Map());
@@ -113,6 +114,8 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
   const [filter, setFilter] = useState<CleanFilter>({ agent: "", type: "", deletable: false });
   // Locked reasons opened to their full list, by path.
   const [more, setMore] = useState<Set<string>>(new Set());
+  // The clone Delete anyway asks about, and the ignored files that go with it.
+  const [anyway, setAnyway] = useState<{ item: CleanItem; files: string[] } | null>(null);
   const { items, ticked } = table;
   const toggle = (path: string, on: boolean) => onTick([path], on);
   // Progress of Check git on all: done of total, null when idle.
@@ -146,7 +149,7 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
     onTick([i.path], ticksAfter(c));
   };
   const checkAll = async () => {
-    const todo = shown.filter((i) => canCheck(i, 0) && !cleanState(i, 0).locked && checks.get(i.path)?.state !== "safe");
+    const todo = shown.filter((i) => canCheck(i, 0) && !cleanState(i, 0).locked && !checkedSafe(i, checks.get(i.path)));
     setBatch({ done: 0, total: todo.length });
     await inBatches(todo, 3, check, (done) => setBatch({ done, total: todo.length }));
     setBatch(null);
@@ -171,6 +174,7 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
     const checked = checks.get(i.path);
     const on = ticked.has(i.path);
     const status = cleanState(i, depth, checked);
+    const ignored = anywayFiles(i, depth, checked);
     return (
       <Fragment key={i.path}>
         <tr className="border-t border-line align-top max-sm:mx-2 max-sm:my-2 max-sm:block max-sm:rounded-xl max-sm:border max-sm:p-1">
@@ -196,7 +200,12 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
                 {checked && <span className={cx("block text-[11.5px]", checked.state === "safe" ? "text-good" : checked.state === "unsafe" ? "text-warn" : "text-fg-3")}>{gitCheckText(checked)}</span>}
                 {canCheck(i, depth) && checked !== null && (
                   <button type="button" className="text-[11.5px] text-accent hover:underline" onClick={() => check(i)}>
-                    {checked ? "Check again" : "Check git"}
+                    {checked || i.checked ? "Check again" : "Check git"}
+                  </button>
+                )}
+                {ignored.length > 0 && (
+                  <button type="button" className="ml-3 text-[11.5px] text-bad hover:underline disabled:opacity-50" disabled={busy} onClick={() => setAnyway({ item: i, files: ignored })}>
+                    Delete anyway
                   </button>
                 )}
                 {i.note && <span className="block text-[11.5px] text-fg-2">{i.note}</span>}
@@ -329,6 +338,27 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
         </>
       )}
       {items.length > 0 && <p className="text-[12px] text-fg-3">{EQUIVALENT}</p>}
+      {anyway && (
+        <ConfirmDialog
+          title={`Delete ${anyway.item.name} anyway?`}
+          danger
+          confirmLabel="Delete anyway"
+          body={
+            <>
+              <p>Nothing in it is unpushed, uncommitted or stashed, but these ignored files aren't build output and go with it:</p>
+              <ul className="mt-2 max-h-48 space-y-0.5 overflow-auto rounded-lg border border-line p-2 font-mono text-[12px] text-fg">
+                {anyway.files.map((f) => <li key={f} className="break-all">{f}</li>)}
+              </ul>
+            </>
+          }
+          onClose={() => setAnyway(null)}
+          onConfirm={() => {
+            const { item, files } = anyway;
+            setAnyway(null);
+            onConfirm([item.path], [{ path: item.path, ignored: files }]);
+          }}
+        />
+      )}
       <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line pt-2">
         <span className="w-full min-w-0 text-[13px] text-fg-2 sm:w-auto sm:flex-1">
           {chosen.length === 0 ? "Nothing selected" : `${chosen.length} selected · ${fmtBytes(total)}`}
@@ -353,7 +383,7 @@ function Reason({ status, blocked, open, onToggle }: { status: { text: string; l
         <ul className="list-disc space-y-0.5 pl-4">{all.map((l, n) => <li key={n} className="break-words">{l}</li>)}</ul>
       ) : (
         <span className="block max-w-[34ch] truncate" title={status.text}>
-          {status.locked && !all[0].startsWith("Locked") ? "Locked: " : ""}{all[0]}
+          {status.text.startsWith("❔") ? "❔ " : status.locked && !all[0].startsWith("Locked") ? "Locked: " : ""}{all[0]}
         </span>
       )}
       <button type="button" className="text-[11.5px] text-accent hover:underline" aria-expanded={open} onClick={onToggle}>

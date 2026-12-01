@@ -1,11 +1,11 @@
 // Run with `pnpm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chosenRows, ticksAfter, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, cleanLineText, gitCheckText, oneLine, shownCommand } from "../src/lib/format.ts";
+import { anywayFiles, chosenRows, ticksAfter, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, cleanLineText, gitCheckText, oneLine, shownCommand } from "../src/lib/format.ts";
 
-const item = (o: Partial<{ label: string; blocked: string; opens: boolean }> = {}) => ({
+const item = (o: Partial<{ label: string; blocked: string; opens: boolean; checked: boolean; doubt: boolean; ignored: string[] }> = {}) => ({
   agent: "a", path: "/s/a/loft", rel: "loft", name: "loft", kind: "clone" as const, bytes: 1, changed: "", command: "rm -rf /s/a/loft",
-  label: "", note: "", warning: "", ticked: false, blocked: "", opens: false, ...o,
+  label: "", note: "", warning: "", ticked: false, blocked: "", opens: false, checked: false, doubt: false, ignored: [] as string[], ...o,
 });
 
 test("log lines read past tense, like their header", () => {
@@ -54,6 +54,9 @@ test("status says Working, why a row is locked, or Deletable", async () => {
   assert.deepEqual(cleanStatus(item({ opens: true, note: "Clean, all pushed: safe to delete" }), 0), { text: "Deletable", locked: false }, "a main clone git says is safe");
   assert.deepEqual(cleanStatus(item({ opens: true, blocked: "1 commit not pushed (main)" }), 0), { text: "Locked: 1 commit not pushed (main)", locked: true });
   assert.deepEqual(cleanStatus(item({ label: "main clone of loft", opens: true }), 0), { text: "Kept: main clone of loft", locked: true });
+  const doubt = "Can't confirm 1 commit is pushed (detached HEAD) · Couldn't ask GitHub: run gh auth login";
+  assert.deepEqual(cleanStatus(item({ blocked: doubt, doubt: true }), 0), { text: `❔ ${doubt}`, locked: true }, "a doubt, not a loss");
+  assert.deepEqual(cleanStatus(item({ blocked: `${doubt} · 1 tag not pushed (v1)` }), 0), { text: `Locked: ${doubt} · 1 tag not pushed (v1)`, locked: true }, "with work it is sure of, locked");
   assert.deepEqual(cleanStatus(item(), 0), { text: "Deletable", locked: false });
   assert.equal(cleanType(item()), "git clone");
   assert.equal(cleanType({ ...item(), kind: "build" }), "build output");
@@ -109,6 +112,33 @@ test("a clone is Deletable only after a clean check; select all skips unchecked 
   // Only what the filters show is offered.
   const shown = filterClean([clone, folder, { ...folder, path: "/s/z", agent: "z" }], { agent: "a", type: "", deletable: false });
   assert.equal(selectable(shown, checks).length, 2);
+});
+
+test("a clone the listing's git check found safe shows as checked and starts ticked, until its own Check says otherwise", () => {
+  const clone = item({ checked: true, note: "Clean, all pushed: safe to delete" });
+  assert.equal(cleanState(clone, 0).text, "Deletable · checked");
+  assert.deepEqual(selectable([clone], new Map()).map((i) => i.path), ["/s/a/loft"]);
+  assert.deepEqual([...initialTicks([clone, item({ ticked: true })])], ["/s/a/loft"], "an unchecked clone isn't ticked, whatever the API says");
+  assert.equal(cleanState(clone, 0, null).text, "Check git first", "while its own Check runs");
+  assert.equal(cleanState(clone, 0, { state: "unsafe", lines: [] }).text, "Check git first");
+  assert.deepEqual(selectable([clone], new Map([[clone.path, { state: "unsafe", lines: [] }]])), []);
+});
+
+test("Delete anyway is offered only for a clone kept by nothing but ignored files", () => {
+  const files = [".env", ".loft/"];
+  const env = item({ blocked: "Ignored files that aren't build output (.env, .loft/)", ignored: files });
+  assert.deepEqual(anywayFiles(env, 0), files);
+  assert.deepEqual(anywayFiles(item({ blocked: "1 commit not pushed (main) · Ignored files that aren't build output (.env)" }), 0), [], "commits too");
+  assert.deepEqual(anywayFiles(item({ blocked: "Can't confirm 1 commit is pushed (main)" }), 0), []);
+  assert.deepEqual(anywayFiles(item({ blocked: "Working", ignored: files }), 0), []);
+  assert.deepEqual(anywayFiles({ ...env, kind: "folder" as const }, 0), [], "only a clone or worktree");
+  assert.deepEqual(anywayFiles(env, 1), []);
+  // Its own Check, once it ran, decides.
+  assert.deepEqual(anywayFiles(env, 0, null), [], "while it runs");
+  assert.deepEqual(anywayFiles(env, 0, { state: "unsafe", lines: [], ignored: [".env"] }), [".env"]);
+  assert.deepEqual(anywayFiles(env, 0, { state: "unsafe", lines: ["Stashed changes"] }), []);
+  assert.deepEqual(anywayFiles(env, 0, { state: "safe", lines: [] }), []);
+  assert.deepEqual(anywayFiles(item(), 0, { state: "unsafe", lines: [], ignored: [".env"] }), [".env"], "found by a row's Check");
 });
 
 test("inBatches runs at most `limit` at once and reports progress", async () => {
