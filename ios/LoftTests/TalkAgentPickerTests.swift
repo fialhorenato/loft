@@ -63,12 +63,13 @@ final class TalkAgentPickerTests: XCTestCase {
 
     /// The role label table follows the backend's roles; no role (an older server) reads as Custom, an unknown one as it is.
     func testRoleLabels() {
-        XCTAssertEqual(Agent.roles.map(\.id), ["lead", "dev", "code_reviewer", "qa", "security", "custom"])
-        XCTAssertEqual(Agent.roles.map(\.label), ["Lead", "Dev", "Code reviewer", "QA", "Security", "Custom"])
+        XCTAssertEqual(Agent.roles.map(\.id), ["lead", "dev", "code_reviewer", "qa", "security", "designer", "custom"])
+        XCTAssertEqual(Agent.roles.map(\.label), ["Lead", "Dev", "Code reviewer", "QA", "Security", "Designer", "Custom"])
         XCTAssertEqual(agent("A", role: "code_reviewer").roleLabel, "Code reviewer")
         XCTAssertEqual(agent("A", role: "custom").roleLabel, "Custom")
         XCTAssertEqual(agent("A").roleLabel, "Custom")
         XCTAssertEqual(agent("A", role: "").roleLabel, "Custom")
-        XCTAssertEqual(agent("A", role: "designer").roleLabel, "designer")
+        XCTAssertEqual(agent("A", role: "designer").roleLabel, "Designer")
+        XCTAssertEqual(agent("A", role: "mystery").roleLabel, "mystery", "an unknown role still decodes and reads as it is")
     }
 }

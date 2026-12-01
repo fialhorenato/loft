@@ -116,7 +116,7 @@ public struct Agent: Codable, Identifiable, Hashable {
 
     /// Every role and how the user sees it, in the backend's order (`planning::ROLES`).
     public static let roles: [(id: String, label: String)] = [("lead", "Lead"), ("dev", "Dev"), ("code_reviewer", "Code reviewer"),
-                                                       ("qa", "QA"), ("security", "Security"), ("custom", "Custom")]
+                                                       ("qa", "QA"), ("security", "Security"), ("designer", "Designer"), ("custom", "Custom")]
 
     /// The label a role goes by: "Code reviewer", "Custom". No role (an older server) reads as Custom; an unknown one as it is.
     public static func roleLabel(_ role: String?) -> String {

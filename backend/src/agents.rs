@@ -2559,6 +2559,8 @@ pub(crate) mod tests {
         let mut a = crate::tasks::tests::agent(&st, "Checker");
         a.role = "code_reviewer".into();
         assert!(system_prompt(&st, &a).contains("# Identity\nYou are **Checker** (Code reviewer), an autonomous agent"));
+        a.role = "designer".into();
+        assert!(system_prompt(&st, &a).contains("You are **Checker** (Designer), an autonomous agent"));
         a.role = "custom".into();
         assert!(system_prompt(&st, &a).contains("You are **Checker** (Custom), an autonomous agent"));
         a.role = String::new();
