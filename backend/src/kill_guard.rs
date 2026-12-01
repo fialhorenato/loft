@@ -2501,10 +2501,10 @@ fn subscript(w: &str) -> Option<&str> {
     FUNC_PARAMS.contains(&param).then(|| key.trim_matches(['"', '\'', '\\']))
 }
 
-/// Whether zsh pattern `pat` may match `name`: `*` and `?` are read, and any other pattern character (`[`, `(`, `#`,
+/// Whether zsh pattern `pat` may match `name`: `*` and `?` are read, and any other pattern character (`[`, `{`, `(`, `#`,
 /// `^`, `~`, `<`, `|`, `\`) or an expansion may match anything.
 fn may_match(pat: &str, name: &str) -> bool {
-    if pat.contains(['[', '(', '#', '^', '~', '<', '|', '\\', '$', '`']) {
+    if pat.contains(['[', '{', '(', '#', '^', '~', '<', '|', '\\', '$', '`']) {
         return true;
     }
     match pat.chars().next() {
@@ -2561,14 +2561,24 @@ fn writes_kill_function(words: &[String]) -> bool {
 
 /// Whether the word after `before` is a name `read`, `set -A` or `zstyle` writes: for `read` and `zstyle`, any of
 /// their bare words (`read -A -r functions`, `zstyle -a ctx style functions`); for `set`, the first word after its
-/// options when one has `A` (`set +A functions ...`, but not `set -A arr functions`).
+/// options when one has `A` (`set +A functions ...`, `set -A -o noglob functions ...`, but not `set -A arr
+/// functions`). An option with `o` takes the next word (`-o noglob`).
 fn names_written(before: &[String]) -> bool {
     let Some(at) = before.iter().rposition(|w| matches!(base(w), "read" | "set" | "zstyle")) else { return false };
     if base(&before[at]) != "set" {
         return true;
     }
-    let opts = &before[at + 1..];
-    opts.iter().all(|o| o.starts_with(['-', '+'])) && opts.iter().any(|o| o != "--" && o.contains('A'))
+    let (mut array, mut words) = (false, before[at + 1..].iter());
+    while let Some(o) = words.next() {
+        if !o.starts_with(['-', '+']) {
+            return false;
+        }
+        array |= o != "--" && o.contains('A');
+        if o != "--" && o.contains('o') && words.next().is_none() {
+            return false;
+        }
+    }
+    array
 }
 
 /// The name a `NAME=value` (or `NAME+=value`) word assigns.
@@ -3801,6 +3811,9 @@ mod tests {
                 format!("builtin read -A -r {param} <<< 'kill /bin/kill'"),
                 format!("set +A {param} kill '/bin/kill \"$@\"'"),
                 format!("set -A -- {param} kill /bin/kill"),
+                format!("set -A -o noglob {param} kill /bin/kill"),
+                format!("set +o nomatch +A {param} kill x"),
+                format!("set -o noglob -A {param} kill /bin/kill"),
                 format!("zstyle -a ':x' y {param}"),
             ] {
                 assert!(unscoped(&cmd), "should refuse: {cmd}");
@@ -3813,7 +3826,7 @@ mod tests {
         ] {
             assert!(unscoped(cmd), "should refuse: {cmd}");
         }
-        for cmd in ["set -A arr functions", "set -o functions", "read -r line", "zstyle -a ':x' y arr", "emulate zsh -co extendedglob 'echo hi'"] {
+        for cmd in ["set -A arr functions", "set -o functions", "set -A -o noglob arr functions", "set -o noglob -A arr functions", "read -r line", "zstyle -a ':x' y arr", "emulate zsh -co extendedglob 'echo hi'"] {
             assert!(!unscoped(cmd), "should run: {cmd}");
         }
     }
@@ -3824,7 +3837,7 @@ mod tests {
         for cmd in ["unset -m 'TMP_*'", "unset -m 'GIT_?EIL*'", "unhash -m 'xyz*'", "disable -fm 'git*'", "unfunction -m 'nvm_*'"] {
             assert!(!unscoped(cmd), "should run: {cmd}");
         }
-        for cmd in ["unset -m 'func*'", "unset -m '*'", "unset -m 'gali?ses'", "unset -m '[a-z]*'", "unset -m \"$P\"", "unfunction -m 'kil*'", "unfunction -m '*ll'", "disable -fm 'k(i|x)ll'", "unhash -fm 'pk*'"] {
+        for cmd in ["unset -m 'func*'", "unset -m '*'", "unset -m 'gali?ses'", "unset -m '[a-z]*'", "unset -m \"$P\"", "unfunction -m 'kil*'", "unfunction -m '*ll'", "disable -fm 'k(i|x)ll'", "unhash -fm 'pk*'", "unset -m '{k}ill'"] {
             assert!(unscoped(cmd), "should refuse: {cmd}");
         }
     }
