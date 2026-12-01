@@ -2565,11 +2565,13 @@ fn writes_kill_function(words: &[String]) -> bool {
 }
 
 /// Whether word `w` names parameter `p`: through braces (`{functions,x}`; too many to read may), and up to `read`'s
-/// prompt (`functions?prompt`). With `left`, a name-shaped word with a brace `expand_braces` leaves may too
-/// (`function{s..s}`); not for any command, where `grep -A3 '{'` or `git add -A src/{a}` would ask.
+/// prompt (`functions?prompt`). With `left`, a name-shaped word (up to its `?`) with a brace `expand_braces` leaves
+/// (`function{s..s}`, `{f-f}unctions`) or an expansion (`function$x`) may too; not for any command, where
+/// `grep -A3 '{'` or `git add -A src/{a}` would ask.
 fn names(w: &str, p: &str, left: bool) -> bool {
-    let shaped = |w: &str| w.chars().all(|c| c.is_ascii_alphanumeric() || "_{}.,?".contains(c));
-    expand_braces(w, &mut 64).map_or(true, |ws| ws.iter().any(|w| (left && shaped(w) && brace_left(w)) || w.split('?').next() == Some(p)))
+    let shaped = |w: &str| w.chars().all(|c| c.is_ascii_alphanumeric() || "_{}.,-$".contains(c));
+    let may = |w: &str| left && shaped(w) && (brace_left(w) || w.contains('$'));
+    expand_braces(w, &mut 64).map_or(true, |ws| ws.iter().map(|w| w.split('?').next().unwrap_or_default()).any(|w| may(w) || w == p))
 }
 
 /// Whether a word still has a brace after `expand_braces`, which may make other words (`setopt braceccl`'s `k{i}ll`, a
@@ -3845,6 +3847,12 @@ mod tests {
                 format!("set +A {param}{{s..s}} kill true"),
                 format!("set +A {{f}}{param} kill true"),
                 format!("read -A {param}{{s}} <<< 'kill true'"),
+                // Security round 4 on #789, L4 (#792).
+                format!("set +A {{f-f}}{param} kill true"),
+                format!("read -A {param}{{s..s}}'?a-b' <<< 'kill true'"),
+                format!("read -A {param}{{s..s}}'?a b: c' <<< 'kill true'"),
+                format!("set +A {param}{{s..s}}$nope kill true"),
+                format!("set +A {param}$nope kill true"),
                 format!("zstyle -a ':x' y {param}"),
             ] {
                 assert!(unscoped(&cmd), "should refuse: {cmd}");
@@ -3871,6 +3879,9 @@ mod tests {
             "git add -A src/{a}",
             "zstyle ':completion:*' format '%F{green}%d%f'",
             "local -A opts{1}",
+            "unset -m 'TMP_*'",
+            "read -r line <<< \"$x\"",
+            "while read -r f; do echo \"$f\"; done < list",
         ] {
             assert!(!unscoped(cmd), "should run: {cmd}");
         }
