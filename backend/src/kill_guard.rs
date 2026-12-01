@@ -2116,6 +2116,13 @@ fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
             }
         };
         let Some((name, args)) = words.split_first() else { continue };
+        // zsh's `functions[kill]='/bin/kill "$@"'` redefines Loft's kill, and `aliases[kill]=...` points the name
+        // elsewhere. Read before the name as a program: the value's last part can look like any (`...; : /zsh`).
+        let key = name.split_once('=').and_then(|(k, _)| subscript(k.strip_suffix('+').unwrap_or(k)));
+        if key.is_some_and(|k| KILLS.contains(&k)) {
+            f.unscoped = true;
+            continue;
+        }
         let prog = program(name);
         if let Some(p) = unwatched_program(name) {
             f.asks = f.asks.or(Some(p));
@@ -2182,11 +2189,7 @@ fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
                 f.path |= name == "unset" && args.iter().any(|a| a == "PATH" || a == "path");
             }
             "export" | "typeset" | "declare" | "local" | "readonly" => f.path |= args.iter().any(|a| sets_path(a)),
-            // zsh's `functions[kill]='/bin/kill "$@"'` redefines Loft's kill.
-            _ => {
-                let key = name.split_once('=').and_then(|(k, _)| subscript(k.strip_suffix('+').unwrap_or(k)));
-                f.unscoped |= key.is_some_and(|k| KILLS.contains(&k));
-            }
+            _ => {}
         }
     }
     f
@@ -3593,6 +3596,19 @@ mod tests {
             "function kill { command kill \"$@\"; }",
         ] {
             assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+    }
+
+    /// The value's last part can read as any program (a shell, cmd, a kill tool, PowerShell): the element it sets is
+    /// what counts (#778).
+    #[test]
+    fn redefining_kill_through_a_subscript_is_refused_whatever_the_value_ends_with() {
+        for param in ["functions", "aliases", "dis_functions", "galiases"] {
+            for end in ["/zsh", "/bash", "/sh", "/cmd", "x:zsh", "x\\\\zsh", "/kill", "/pwsh", "/start", "/find", "/eval"] {
+                for cmd in [format!("{param}[kill]='/bin/kill \"$@\"; : {end}'; kill 1234"), format!("{param}[pkill]+='; : {end}'")] {
+                    assert!(unscoped(&cmd), "should refuse: {cmd}");
+                }
+            }
         }
     }
 
