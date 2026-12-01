@@ -304,9 +304,6 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
     axum::Json(Listing { items: ticketed(&state, git_checked(&state, items, defer).await).await })
 }
 
-/// How many git checks run at once.
-const CHECKS_AT_ONCE: usize = 4;
-
 /// `items` with the git check run on each clone and worktree of an agent that isn't working, and on each `scratch/`
 /// entry that holds git repos: a safe one can be ticked, any other is locked with what the check found. With `defer`,
 /// a clone or worktree isn't checked here, as there may be dozens and a check takes seconds: it comes back locked
@@ -315,7 +312,7 @@ const CHECKS_AT_ONCE: usize = 4;
 async fn git_checked(state: &AppState, items: Vec<Item>, defer: bool) -> Vec<Item> {
     let projects = projects(state);
     let storage = state.cfg.storage_dir.clone();
-    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE));
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(crate::git_check::CHECKS_AT_ONCE));
     let mut set = tokio::task::JoinSet::new();
     let mut items = items;
     for (n, i) in items.iter_mut().enumerate() {

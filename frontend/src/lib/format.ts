@@ -119,6 +119,12 @@ export function cleanState(i: CleanItem, depth: number, check?: GitCheck | null)
   return { text: check.state === "safe" ? "Deletable · checked" : check.lines.join(" · "), locked: false };
 }
 
+/** A clone a Check found safe is deletable, even a main clone: its "main clone of X" label, which keeps it from being
+ * ticked, goes (the agent clones it again). The API does the same for a client that doesn't defer the check. */
+export function afterCheck(i: CleanItem, check?: GitCheck | null): CleanItem {
+  return canCheck(i, 0) && check?.state === "safe" && i.label ? { ...i, label: "" } : i;
+}
+
 /** Clean's select all: the visible rows that may be ticked (not locked, and a clone only once checked safe). */
 export function selectable(items: CleanItem[], checks: Map<string, GitCheck | null>): CleanItem[] {
   return items.filter((i) => !cleanStatus(i, 0).locked && tickable(i, checks.get(i.path)));
