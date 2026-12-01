@@ -854,7 +854,7 @@ fn item(agent: &str, rel: String, path: PathBuf) -> Item {
         Some(m) if m.is_dir() => match path.join(".git").symlink_metadata() {
             Ok(g) if g.is_dir() => "clone",
             Ok(_) => "worktree",
-            Err(_) if is_build(&path) => "build",
+            Err(_) if is_build(&path, true) => "build",
             Err(_) => "folder",
         },
         _ => "file",
@@ -1234,14 +1234,14 @@ fn find_clones(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         return;
     }
     for (_, path) in subdirs(dir) {
-        if !is_build(&path) {
+        if !is_build(&path, true) {
             find_clones(&path, depth - 1, out);
         }
     }
 }
 
 /// One kind of build output: a `folder` (a name, or a path like `ios/build`; a name with a `*`, like `*.tsbuildinfo`,
-/// is files too) and the `markers` that must sit
+/// names files instead, never a folder) and the `markers` that must sit
 /// beside it, in the folder's parent (a `*` matches any run of characters: `*.csproj`, `requirements*.txt`). A folder is build output
 /// only when one marker is there, so a `build/` or `bin/` that is somebody's real files stays. No markers means
 /// the name never holds anything but rebuildable files.
@@ -1299,8 +1299,12 @@ const RULES: &[Rule] = &[
 ];
 
 impl Rule {
-    /// Whether `path` is the folder this rule names, with a marker beside it.
-    fn matches(&self, path: &Path) -> bool {
+    /// Whether `path` is the folder (`dir`) or the file this rule names, with a marker beside it. A plain name is
+    /// only ever a folder, so a file called `dist` or `target` is somebody's file.
+    fn matches(&self, path: &Path, dir: bool) -> bool {
+        if self.folder.contains('*') == dir {
+            return false;
+        }
         let Some(base) = path.ancestors().nth(self.folder.split('/').count()) else { return false };
         let named = if self.folder.contains('*') { path.file_name().is_some_and(|n| glob(self.folder, &n.to_string_lossy())) } else { path.ends_with(self.folder) };
         named && (self.markers.is_empty() || self.markers.iter().any(|m| has_marker(base, m)))
@@ -1323,9 +1327,9 @@ fn has_marker(dir: &Path, marker: &str) -> bool {
     }
 }
 
-/// Whether `path` is build output.
-pub(crate) fn is_build(path: &Path) -> bool {
-    RULES.iter().any(|r| r.matches(path))
+/// Whether `path`, a folder (`dir`) or a file, is build output.
+pub(crate) fn is_build(path: &Path, dir: bool) -> bool {
+    RULES.iter().any(|r| r.matches(path, dir))
 }
 
 /// Collects the clone's build folders (and build files, like `*.tsbuildinfo`) and the symlinked ones it leaves,
@@ -1336,7 +1340,8 @@ fn walk(dir: &Path, builds: &mut Vec<PathBuf>, links: &mut Vec<PathBuf>) {
         // Not followed: a symlink's own metadata.
         let Ok(meta) = e.metadata() else { continue };
         let path = e.path();
-        let build = is_build(&path);
+        // A symlink is judged as a folder: one named like a build folder is reported, never followed.
+        let build = is_build(&path, !meta.is_file());
         if meta.is_symlink() && build {
             links.push(path.clone());
         }
@@ -1819,6 +1824,29 @@ mod tests {
         assert!(clone.join("web/tsconfig.tsbuildinfo").exists());
         assert!(log.skipped.contains(&skip("agent", "app/web/tsconfig.tsbuildinfo", "tracked by git")), "{:?}", log.skipped);
         assert_eq!(log.removed_paths(), [clone.join("web/old.tsbuildinfo")]);
+    }
+
+    #[test]
+    fn a_file_named_like_a_folder_rule_is_kept() {
+        for (folder, marker) in CASES.iter().filter(|(f, _)| !f.contains('*')) {
+            let storage = temp();
+            let clone = storage.join("agent/app");
+            git(&clone, &["init", "-q"]);
+            file(&clone.join(folder));
+            if let Some(m) = marker {
+                file(&clone.join(folder).ancestors().nth(folder.split('/').count()).unwrap().join(m));
+            }
+            let log = sweep(&storage, None, &|_| false, later(), IDLE);
+            assert!(clone.join(folder).is_file(), "a file named {folder} beside {marker:?} should stay");
+            assert!(log.removed_paths().is_empty(), "{folder}: {:?}", log.removed_paths());
+        }
+        // And a folder named like a file rule is somebody's folder.
+        let storage = temp();
+        let clone = storage.join("agent/app");
+        git(&clone, &["init", "-q"]);
+        file(&clone.join("web/old.tsbuildinfo/notes.txt"));
+        sweep(&storage, None, &|_| false, later(), IDLE);
+        assert!(clone.join("web/old.tsbuildinfo/notes.txt").exists());
     }
 
     #[test]

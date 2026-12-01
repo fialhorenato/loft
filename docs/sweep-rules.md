@@ -13,9 +13,9 @@ rule("dist", &["package.json"]),
 rule("*.tsbuildinfo", &[]),
 ```
 
-- **folder**: a folder name, or a path from its parent, like `ios/build` or `Carthage/Build`. A name with a `*`
-  (`*.tsbuildinfo`) matches files too: TypeScript writes its incremental build state as one file beside each
-  `tsconfig.json`.
+- **folder**: a folder name, or a path from its parent, like `ios/build` or `Carthage/Build`. It matches folders
+  only: a file called `dist` or `target` is somebody's file. A name with a `*` (`*.tsbuildinfo`) matches files
+  instead: TypeScript writes its incremental build state as one file beside each `tsconfig.json`.
 - **markers**: files that must sit in the folder's parent. The folder is build output only when at least one is
   there. A `*` matches any run of characters: `*.csproj` is any file ending in `.csproj`, `requirements*.txt`
   matches `requirements.txt` and `requirements-dev.txt`.

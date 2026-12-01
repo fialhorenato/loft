@@ -325,7 +325,12 @@ async fn check_repo(within: &Path, storage: &Path, repo: &Path) -> GitCheck {
         .iter()
         .copied()
         .filter(|f| !(f.ends_with('/') && listed.iter().any(|o| o.len() > f.len() && o.starts_with(f))))
-        .filter(|f| !f.ends_with(".DS_Store") && !crate::sweep::is_build(&repo.join(f.trim_end_matches('/'))))
+        .filter(|f| {
+            let path = repo.join(f.trim_end_matches('/'));
+            // Judged like the sweep does: a file named like a build folder is somebody's file.
+            let dir = !path.symlink_metadata().is_ok_and(|m| m.is_file());
+            !f.ends_with(".DS_Store") && !crate::sweep::is_build(&path, dir)
+        })
         .collect();
     // Only these keep it: Clean may offer to delete it anyway, naming each one.
     let anyway = lines.is_empty() && changed == 0 && unreachable.is_none() && !ignored.is_empty() && ignored.len() <= MAX_ANYWAY;
@@ -1487,7 +1492,7 @@ node_modules
     #[tokio::test]
     async fn only_ignored_files_offer_delete_anyway_naming_them_and_build_output_doesn_t_count() {
         let (storage, loft) = setup();
-        fs::write(loft.join(".gitignore"), ".env\n.loft/\ndist/\n*.tsbuildinfo\n").unwrap();
+        fs::write(loft.join(".gitignore"), ".env\n.loft/\ndist\n*.tsbuildinfo\n").unwrap();
         sh(&loft, &["add", ".gitignore"]);
         sh(&loft, &["commit", "-q", "-m", "ignore"]);
         sh(&loft, &["push", "-q", "origin", "main"]);
@@ -1496,7 +1501,9 @@ node_modules
         fs::write(loft.join("web/dist/app.js"), "a").unwrap();
         fs::write(loft.join("web/tsconfig.tsbuildinfo"), "{}").unwrap();
         fs::write(loft.join("web/package.json"), "{}").unwrap();
-        sh(&loft, &["add", "web/package.json"]);
+        fs::create_dir_all(loft.join("site")).unwrap();
+        fs::write(loft.join("site/package.json"), "{}").unwrap();
+        sh(&loft, &["add", "web/package.json", "site/package.json"]);
         sh(&loft, &["commit", "-q", "-m", "web"]);
         sh(&loft, &["push", "-q", "origin", "main"]);
         assert_eq!(run(&storage, "a", "loft", &[]).await.state, "safe");
@@ -1506,10 +1513,12 @@ node_modules
         fs::write(loft.join(".env"), "SECRET=1").unwrap();
         fs::create_dir_all(loft.join(".loft")).unwrap();
         fs::write(loft.join(".loft/loft.db"), "a").unwrap();
+        // A file named `dist`, even beside a `package.json`, is someone's file.
+        fs::write(loft.join("site/dist"), "notes").unwrap();
         let c = run(&storage, "a", "loft", &[]).await;
         assert_eq!(c.state, "unsafe");
-        assert_eq!(c.lines, ["Ignored files that aren't build output (.env, .loft/, docs/dist/)"]);
-        assert_eq!(c.ignored, [".env", ".loft/", "docs/dist/"]);
+        assert_eq!(c.lines, ["Ignored files that aren't build output (.env, .loft/, docs/dist/, site/dist)"]);
+        assert_eq!(c.ignored, [".env", ".loft/", "docs/dist/", "site/dist"]);
         // Anything else keeping it takes Delete anyway away.
         commit(&loft, "b.txt");
         assert!(run(&storage, "a", "loft", &[]).await.ignored.is_empty(), "a commit not pushed");
