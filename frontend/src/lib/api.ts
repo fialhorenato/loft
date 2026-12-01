@@ -85,6 +85,7 @@ export const ROLES: { value: string; label: string; hint: string }[] = [
   { value: "code_reviewer", label: "Code reviewer", hint: "reviews the code" },
   { value: "qa", label: "QA", hint: "tests the work" },
   { value: "security", label: "Security", hint: "checks for security problems" },
+  { value: "designer", label: "Designer", hint: "designs the UI and writes the specs" },
   { value: "custom", label: "Custom", hint: "follows only its own instructions" },
 ];
 

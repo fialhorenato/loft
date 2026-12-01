@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { arrange, badgeText, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, runningText, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
+import { arrange, badgeText, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
 import type { Task } from "../src/lib/api.ts";
 import { specProgress } from "../src/lib/issueOrder.ts";
 
@@ -226,18 +226,8 @@ test("a ready ticket the Lead hasn't assigned yet waits for the Lead", () => {
   assert.deepEqual(ticketsOf(s, d, [s]).map((t) => t.waiting_for_lead), [true, false]);
 });
 
-test("the Delivery card's running row prints a Dev's wait in full, else the shared label", () => {
-  assert.equal(runningText({ state: "started", waiting: "waiting on #12: needs the API endpoint." }), "waiting on #12: needs the API endpoint.");
-  assert.equal(runningText({ state: "started" }), "building");
-  assert.equal(runningText({ state: "changes", waiting: null }), "fixing");
-  assert.equal(runningText({ state: "review", waiting_for_ci: true }), "waiting for CI");
-  assert.equal(runningText({ state: "open", waiting_on: ["o/r#7"] }), "waiting on o/r#7");
-  assert.notEqual(runningText({ state: "started", waiting: "waiting on Api Dev: which field name?" }), "waiting", "never the bare word");
-});
-
-test("the Delivery card's running rows print runningText, not ticketState's bare \"waiting\"", () => {
+test("the Delivery card's rows show the Dev's own wait in full under its chip", () => {
   const src = readFileSync(new URL("../src/pages/TaskActions.tsx", import.meta.url), "utf8");
-  const row = src.slice(src.indexOf("running.map("), src.indexOf("</ul>", src.indexOf("running.map(")));
-  assert.match(row, /runningText\(x\)/);
-  assert.doesNotMatch(row, /ticketState\(x\)\.text/);
+  const row = src.slice(src.indexOf("rows.map("), src.indexOf("</ul>", src.indexOf("rows.map(")));
+  assert.match(row, /\{x\.waiting && <span[^>]*>\{x\.waiting\}<\/span>\}/);
 });

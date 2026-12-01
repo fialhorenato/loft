@@ -157,7 +157,7 @@ fn base_tools() -> Value {
         },
         {
             "name": "list_agents",
-            "description": "List the other Loft agents: id, name, group, projects (main first), role (Lead, Dev, Code reviewer, QA, Security or Custom), and what each is doing now.",
+            "description": "List the other Loft agents: id, name, group, projects (main first), role (Lead, Dev, Code reviewer, QA, Security, Designer or Custom), and what each is doing now.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {

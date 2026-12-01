@@ -56,10 +56,10 @@ export const BLANK_CUSTOM: RolePick = {
 };
 
 /** The team's roles, in the picker's order. */
-const TEAM_ROLES = ["lead", "dev", "code_reviewer", "qa", "security"];
+const TEAM_ROLES = ["lead", "dev", "code_reviewer", "qa", "security", "designer"];
 
 /**
- * The role picker's two sections: the team (Lead, Dev, Code reviewer, QA, Security), named by `labelOf(role)`, and the agents
+ * The role picker's two sections: the team (Lead, Dev, Code reviewer, QA, Security, Designer), named by `labelOf(role)`, and the agents
  * that work on their own (blank Custom, then the Custom templates in the server's order), named after their template.
  */
 export function rolePicks(templates: AgentTemplate[], labelOf: (role: string) => string): { team: RolePick[]; solo: RolePick[] } {

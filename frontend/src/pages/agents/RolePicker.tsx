@@ -1,7 +1,7 @@
 // The New agent dialog's Role field: a button showing the chosen role, and the command-palette panel it opens (#494).
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
-import { BookOpen, ChevronDown, Crown, FlaskConical, Hammer, Inbox, Lock, Package, ScanEye, ShieldCheck, Sparkles, Workflow, type LucideIcon } from "lucide-react";
+import { BookOpen, ChevronDown, Crown, FlaskConical, Hammer, Inbox, Lock, Package, Palette, ScanEye, ShieldCheck, Sparkles, Workflow, type LucideIcon } from "lucide-react";
 import { cx } from "../../lib/format";
 import { pickLocked, pickNumber, pickerFooter, pickerKey, type NewAgentForm, type RolePick } from "../../lib/newAgent";
 import { Dialog } from "../../components/Dialog";
@@ -13,6 +13,7 @@ const ICONS: Record<string, LucideIcon> = {
   reviewer: ScanEye,
   tests: FlaskConical,
   security: ShieldCheck,
+  designer: Palette,
   custom: Sparkles,
   deps: Package,
   docs: BookOpen,

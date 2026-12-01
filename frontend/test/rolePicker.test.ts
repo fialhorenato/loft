@@ -31,7 +31,7 @@ after(() => vite.close());
 
 const template = (key: string, role: string, about: string) => ({ key, name: key, role, summary: `${key} line`, about, personality: "", prompt: `${key} prompt`, model: "sonnet", interval_minutes: 0 });
 const TEMPLATES = [
-  ...["lead", "dev", "code_reviewer", "qa", "security"].map((r) => template(r, r, `What ${r} does.`)),
+  ...["lead", "dev", "code_reviewer", "qa", "security", "designer"].map((r) => template(r, r, `What ${r} does.`)),
   template("deps", "custom", "Upgrades dependencies in small, safe steps, after reading the changelogs, and flags known vulnerabilities. ".repeat(3)),
   ...["docs", "triage", "ci"].map((k) => template(k, "custom", `What ${k} does.`)),
 ];
@@ -53,25 +53,25 @@ const press = (key: string) =>
 test("hovering a line highlights it without scrolling the list; the keys scroll the line they highlight", () => {
   scrolled.length = 0;
   const { panel, rows, unmount } = open();
-  assert.equal(rows.length, 10);
+  assert.equal(rows.length, 11);
   // Opening shows the current line, blank Custom.
-  assert.equal(lit(panel), "5");
-  assert.deepEqual(scrolled, ["5"]);
+  assert.equal(lit(panel), "6");
+  assert.deepEqual(scrolled, ["6"]);
   scrolled.length = 0;
 
-  for (const i of [6, 9, 8, 9, 6]) {
+  for (const i of [7, 10, 9, 10, 7]) {
     hover(rows[i]);
     assert.equal(lit(panel), String(i));
   }
   assert.deepEqual(scrolled, [], "the mouse never scrolls");
 
   press("ArrowDown");
-  assert.equal(lit(panel), "7");
+  assert.equal(lit(panel), "8");
   press("0");
   assert.equal(lit(panel), "9");
   press("1");
   assert.equal(lit(panel), "0");
-  assert.deepEqual(scrolled, ["7", "9", "0"]);
+  assert.deepEqual(scrolled, ["8", "9", "0"]);
   unmount();
 });
 
@@ -83,8 +83,8 @@ test("the footer sits below the list, outside it, a fixed height whatever the li
   assert.ok(!list.contains(footer) && list.nextElementSibling === footer);
   assert.doesNotMatch(footer.className, /\bsticky\b/);
   const about = footer.querySelector("p")!;
-  // Deps (the long one) and Docs: lines 6 and 7, after the 5 team lines and blank Custom.
-  for (const i of [6, 7]) {
+  // Deps (the long one) and Docs: lines 7 and 8, after the 6 team lines and blank Custom.
+  for (const i of [7, 8]) {
     hover(rows[i]);
     assert.equal(about.textContent, TEMPLATES[i - 1].about);
     assert.equal(about.title, TEMPLATES[i - 1].about, "whatever the clamp cuts can still be read");
