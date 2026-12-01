@@ -15,7 +15,6 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 use crate::api::{ApiError, bad};
 use crate::state::AppState;
@@ -200,7 +199,8 @@ async fn run(state: &AppState, text: &str, prompt: &str, effort: Option<&str>, t
     let name = std::path::Path::new("loft-voice").join(format!("{}.md", uuid::Uuid::new_v4()));
     let file = TempFile(dir.join(&name));
     crate::agents::write_private(&file.0, prompt)?;
-    let mut cmd = Command::new(state.settings.get().claude_bin);
+    // Found the way agents find it: also in Homebrew's and `~/.local/bin` when the service's PATH is short.
+    let mut cmd = crate::sys::async_command(crate::sys::program(&state.settings.get().claude_bin));
     // No tools, no MCP, none of the user's settings: a single text-in, text-out turn.
     cmd.current_dir(&dir)
         .args(["-p", "--model", "haiku", "--output-format", "text"])
@@ -237,7 +237,7 @@ async fn run(state: &AppState, text: &str, prompt: &str, effort: Option<&str>, t
 /// `text` cleaned by Apple's on-device model. None, for Haiku to clean it, when fm is missing, fails, times out, or
 /// does more than a cleanup: adds words the speaker didn't say (a translation, an answer). The dictation goes on stdin.
 async fn clean_on_device(text: &str) -> Option<String> {
-    let mut child = Command::new(fm_bin())
+    let mut child = crate::sys::async_command(fm_bin())
         .args(["respond", "--no-stream", "--greedy", "--instructions", FM_PROMPT])
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
@@ -277,14 +277,17 @@ fn only_removes(input: &str, output: &str) -> bool {
     words(output).iter().all(|w| said.contains(w))
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// A voice session's audio: 16 kHz mono 16-bit PCM, so about 19 MB for ten minutes.
 const MAX_AUDIO_BYTES: u64 = 10 * 60 * 16_000 * 2;
 
+#[cfg(any(target_os = "macos", test))]
 /// How long transcribing a session of `bytes` may take: each chunk transcribes all the audio so far, so the limit
 /// grows with it, 30 s plus the audio's own length.
 fn transcribe_timeout(bytes: u64) -> Duration {
     Duration::from_secs(30 + bytes / (16_000 * 2))
 }
+#[cfg(target_os = "macos")]
 /// A session nobody finished (the page closed mid-talk) is deleted after this long.
 const ABANDONED: Duration = Duration::from_secs(3600);
 
@@ -312,11 +315,17 @@ pub async fn transcribe(State(state): State<AppState>, Query(q): Query<Transcrib
     if !audio.len().is_multiple_of(2) {
         return Err(bad("audio must be 16-bit PCM: an even number of bytes"));
     }
+    // Windows and Linux transcribe with Whisper, on this machine (whisper.rs).
+    #[cfg(not(target_os = "macos"))]
+    return crate::whisper::transcribe(&state, q.session, audio, q.last).await;
+    #[cfg(target_os = "macos")]
+    transcribe_on_mac(&state, q, audio).await
+}
+
+#[cfg(target_os = "macos")]
+async fn transcribe_on_mac(state: &AppState, q: TranscribeQuery, audio: Bytes) -> Result<Json<Value>, ApiError> {
     let unavailable = |reason: &str| ApiError(StatusCode::SERVICE_UNAVAILABLE, reason.to_string());
-    if !cfg!(target_os = "macos") {
-        return Err(unavailable("Voice is transcribed on a Mac, and this Loft doesn't run on one."));
-    }
-    let helper = helper(&state);
+    let helper = helper(state);
     if !helper.is_file() {
         return Err(unavailable("This Mac hasn't built Loft's transcriber yet: run ./setup.sh, or let Loft update."));
     }
@@ -334,7 +343,7 @@ pub async fn transcribe(State(state): State<AppState>, Query(q): Query<Transcrib
         }
         return Ok(Json(json!({ "text": "", "final": q.last })));
     }
-    let out = Command::new(&helper).arg(&file.0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).output();
+    let out = crate::sys::async_command(&helper).arg(&file.0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).output();
     let out = tokio::time::timeout(transcribe_timeout(size), out).await.map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "Transcribing timed out.".into()))?;
     let out = out.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("Couldn't start the transcriber: {e}")))?;
     let reason = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -363,6 +372,20 @@ const STATUS_REUSE: Duration = Duration::from_secs(3);
 
 /// The status, or the last one when it is younger than `reuse`. Kept per helper path: one in Loft, one per test.
 async fn status_within(state: &AppState, reuse: Duration) -> Value {
+    let mut v = cached_status(state, reuse).await;
+    // Windows and Linux: the Whisper model's state changes with every download, cancel and choice, and costs no
+    // process to read, so it is never from the cache.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let w = crate::whisper::status(&crate::whisper::dir(state));
+        let (ready, text) = crate::whisper::summary(&w);
+        v["speech"] = json!({ "ready": ready, "text": text });
+        v["whisper"] = w;
+    }
+    v
+}
+
+async fn cached_status(state: &AppState, reuse: Duration) -> Value {
     type Last = std::collections::HashMap<std::path::PathBuf, (std::time::Instant, Value)>;
     static LAST: std::sync::LazyLock<tokio::sync::Mutex<Last>> = std::sync::LazyLock::new(Default::default);
     let mut last = LAST.lock().await;
@@ -385,7 +408,7 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A quick check's stdout on exit 0, or the first line it wrote on failure (at most 200 characters; empty if none).
 async fn check(bin: &std::path::Path, args: &[&str]) -> Result<String, (Option<i32>, String)> {
-    let out = Command::new(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).output();
+    let out = crate::sys::async_command(bin).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).output();
     match tokio::time::timeout(CHECK_TIMEOUT, out).await {
         Err(_) => Err((None, "the check timed out".into())),
         Ok(Err(e)) => Err((None, e.to_string())),
@@ -403,7 +426,8 @@ async fn check(bin: &std::path::Path, args: &[&str]) -> Result<String, (Option<i
 /// The transcribe helper's own status ("Ready"), or why it can't run here and what to do.
 async fn speech_status(state: &AppState) -> Result<String, String> {
     if !cfg!(target_os = "macos") {
-        return Err("Voice is transcribed on a Mac, and this Loft doesn't run on one.".into());
+        let (ready, text) = crate::whisper::summary(&crate::whisper::status(&crate::whisper::dir(state)));
+        return if ready { Ok(text) } else { Err(text) };
     }
     let helper = helper(state);
     if !helper.is_file() {
@@ -446,11 +470,11 @@ fn model_status(reason: &str) -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
 /// Adds `audio` to the session's file, readable only by this user; returns its size.
 fn append(file: &std::path::Path, audio: &[u8]) -> Result<u64, ApiError> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let open = || std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(file);
+    let open = || crate::owner_only::options().create(true).append(true).open(file);
     let mut f = open().or_else(|_| {
         std::fs::create_dir_all(file.parent().unwrap())?;
         open()
@@ -460,6 +484,7 @@ fn append(file: &std::path::Path, audio: &[u8]) -> Result<u64, ApiError> {
 }
 
 /// Deletes sessions' audio untouched for `ABANDONED`.
+#[cfg(target_os = "macos")]
 fn forget_abandoned(dir: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
@@ -477,6 +502,8 @@ fn plausible(input: &str, output: &str) -> bool {
 }
 
 #[cfg(test)]
+// Most of these fake commands with shell scripts, which run on Unix only.
+#[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 mod tests {
     use super::*;
     #[cfg(target_os = "macos")]
@@ -526,6 +553,7 @@ case "$input" in
 esac
 "#;
 
+    #[cfg(unix)]
     fn fake_state() -> AppState {
         let mut st = crate::tasks::tests::state();
         let dir = st.cfg.root.as_path().to_path_buf();
@@ -548,6 +576,7 @@ esac
         format!("{tag} so the cart total is wrong after a split payment and {}", "we really need to look at it again ".repeat(12))
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn briefs_long_dictations_and_keeps_the_original_otherwise() {
         let st = fake_state();
@@ -591,6 +620,7 @@ esac
     }
 
     /// A stand-in `fm` with `body` as its script; it logs its arguments.
+    #[cfg(unix)]
     fn fake_fm(st: &AppState, body: &str) {
         let bin = st.cfg.root.as_path().join("fake-fm");
         std::fs::write(&bin, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.args\"\n{body}\n")).unwrap();
@@ -602,6 +632,7 @@ esac
         clean(State(st.clone()), Json(CleanBody { text: text.into() })).await.ok().unwrap().0
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn cleanup_runs_on_the_device_model_and_falls_back_to_haiku() {
         let st = fake_state();
@@ -622,6 +653,7 @@ esac
         }
     }
 
+    #[cfg(target_os = "macos")]
     async fn status_call(st: &AppState) -> Value {
         status_within(st, Duration::ZERO).await
     }
@@ -684,6 +716,7 @@ esac
     }
 
     /// A stand-in `loft-transcribe` with `body` as its script, where the backend looks for the helper.
+    #[cfg(unix)]
     fn fake_helper(st: &AppState, body: &str) {
         let bin = helper(st);
         std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
@@ -740,6 +773,7 @@ esac
         assert!(!std::env::temp_dir().join("loft-voice").join(format!("{id}.pcm")).exists(), "the final chunk ends the session");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn refuses_a_session_id_that_isnt_a_plain_name_and_odd_audio() {
         let st = crate::tasks::tests::state();
@@ -748,5 +782,19 @@ esac
             assert_eq!(talk(&st, bad_id, &[0, 0], false).await.unwrap_err().0, StatusCode::BAD_REQUEST, "{bad_id}");
         }
         assert_eq!(talk(&st, "ok-1", &[0, 0, 0], false).await.unwrap_err().0, StatusCode::BAD_REQUEST, "half a sample");
+    }
+
+    /// The Whisper state is read fresh: a choice shows at once, not after the status cache's few seconds.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn the_whisper_state_is_never_from_the_cache() {
+        // Not fake_state: its fake Claude is a shell script, and this runs on Windows too.
+        let st = crate::tasks::tests::state();
+        let first = status_within(&st, Duration::from_secs(60)).await;
+        assert_eq!((first["whisper"]["model"].as_str(), first["speech"]["ready"].as_bool()), (Some("large-v3-turbo"), Some(false)));
+        std::fs::create_dir_all(crate::whisper::dir(&st)).unwrap();
+        std::fs::write(crate::whisper::dir(&st).join("model"), "small").unwrap();
+        let second = status_within(&st, Duration::from_secs(60)).await;
+        assert_eq!(second["whisper"]["model"], "small");
     }
 }

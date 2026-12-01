@@ -1,10 +1,29 @@
 //! This machine's Tailscale name, so agents can hand out dev-server links that work from the user's other devices.
 
-use std::process::Command;
 use std::sync::OnceLock;
 
-/// The CLI may not be on a background service's PATH; the Mac app bundles its own copy.
-const BINS: &[&str] = &["tailscale", "/usr/local/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"];
+/// What `pick` finds in what `tailscale <args>` prints, from the first copy of the CLI whose answer has it. It may not be
+/// on a background service's PATH, so its usual install folders are tried too: the Mac app bundles its own copy, and on
+/// Windows it is `C:\Program Files\Tailscale\tailscale.exe`. A copy that answers without it (the CLI on PATH that
+/// can't reach the Mac app) passes to the next.
+fn tailscale<T>(args: &[&str], pick: impl Fn(serde_json::Value) -> Option<T>) -> Option<T> {
+    let answers = crate::sys::find_tools("tailscale").into_iter().map(|bin| {
+        let out = crate::sys::command(bin).args(args).output().ok().filter(|o| o.status.success())?;
+        serde_json::from_slice(&out.stdout).ok()
+    });
+    first(answers, pick)
+}
+
+/// The first of `answers` (each a copy's, None when it didn't answer) where `pick` finds something. Runs no copy after it.
+fn first<T>(answers: impl IntoIterator<Item = Option<serde_json::Value>>, pick: impl Fn(serde_json::Value) -> Option<T>) -> Option<T> {
+    answers.into_iter().find_map(|a| a.and_then(&pick))
+}
+
+/// The MagicDNS name in `tailscale status --json`, without its final dot; None when it's empty.
+fn dns_name(status: serde_json::Value) -> Option<String> {
+    let h = status["Self"]["DNSName"].as_str()?.trim_end_matches('.');
+    (!h.is_empty()).then(|| h.to_string())
+}
 
 /// MagicDNS name, e.g. `my-mac.tail1234.ts.net`. None when Tailscale isn't installed or running; retried until found.
 pub fn host() -> Option<String> {
@@ -12,12 +31,7 @@ pub fn host() -> Option<String> {
     if let Some(h) = HOST.get() {
         return Some(h.clone());
     }
-    let h = BINS.iter().find_map(|bin| {
-        let out = Command::new(bin).args(["status", "--json"]).output().ok().filter(|o| o.status.success())?;
-        let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-        let name = v["Self"]["DNSName"].as_str()?.trim_end_matches('.');
-        (!name.is_empty()).then(|| name.to_string())
-    })?;
+    let h = tailscale(&["status", "--json"], dns_name)?;
     Some(HOST.get_or_init(|| h).clone())
 }
 
@@ -28,11 +42,7 @@ static HTTPS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// Asks Tailscale whether it serves Loft over https, and keeps the answer for `web_url`. When Tailscale doesn't
 /// answer (tailscaled restarting), the last answer stays. Runs a process: call it off the async threads.
 pub fn check_https(port: u16) -> Option<String> {
-    let status = BINS.iter().find_map(|bin| {
-        let out = Command::new(bin).args(["serve", "status", "--json"]).output().ok().filter(|o| o.status.success())?;
-        serde_json::from_slice::<serde_json::Value>(&out.stdout).ok()
-    });
-    keep(&HTTPS, status, port)
+    keep(&HTTPS, tailscale(&["serve", "status", "--json"], Some), port)
 }
 
 /// Stores the https address read from `status` in `slot`; no status (Tailscale didn't answer) keeps what's there.
@@ -81,6 +91,20 @@ mod tests {
         // Another app served there, or nothing served.
         assert_eq!(serve_url(&web("mac.tail1.ts.net:443", "http://127.0.0.1:3000"), 7420), None);
         assert_eq!(serve_url(&json!({}), 7420), None);
+    }
+
+    #[test]
+    fn the_name_comes_from_the_first_copy_that_knows_it() {
+        let status = |name: &str| Some(json!({ "Self": { "DNSName": name } }));
+        // The CLI on PATH fails or answers with no name (it can't reach the Mac app): the next copy is asked.
+        let answers = [None, status(""), status("mac.tail1.ts.net."), status("other.tail1.ts.net.")];
+        assert_eq!(first(answers, dns_name).as_deref(), Some("mac.tail1.ts.net"));
+        assert_eq!(first([status(""), Some(json!({}))], dns_name), None);
+        // No copy runs after the one that knows it.
+        let mut asked = 0;
+        let lazy = [status("mac.tail1.ts.net"), status("other")].into_iter().inspect(|_| asked += 1);
+        assert_eq!(first(lazy, dns_name).as_deref(), Some("mac.tail1.ts.net"));
+        assert_eq!(asked, 1);
     }
 
     #[test]

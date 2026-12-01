@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# loft installer:  curl -fsSL https://seelowen-maito.github.io/loft/install.sh | bash
+# loft installer:  curl -fsSL https://get-loft.com/install.sh | bash
 # Downloads loft as a git checkout (so auto-update keeps working), then hands off to setup.sh.
 # Safe to re-run: an existing install is updated in place.
 #
@@ -11,7 +11,7 @@
 # Everything runs inside main, so a partially downloaded script does nothing.
 set -uo pipefail
 
-INSTALL_CMD="curl -fsSL https://seelowen-maito.github.io/loft/install.sh | bash"
+INSTALL_CMD="curl -fsSL https://get-loft.com/install.sh | bash"
 
 main() {
   local dir=${LOFT_DIR:-$HOME/loft} repo=${LOFT_REPO:-https://github.com/seelowen-maito/loft.git} branch=${LOFT_BRANCH:-main}
@@ -26,7 +26,9 @@ main() {
   case "$(uname -s)" in
     Darwin) ok "macOS $(sw_vers -productVersion 2>/dev/null)" ;;
     Linux) ok "Linux ${D}($(uname -m))${N}" ;;
-    *) fail "loft runs on macOS and Linux"; tip "On Windows, install WSL (wsl --install) and run this in an Ubuntu shell."; exit 1 ;;
+    MINGW*|MSYS*) ok "Windows ${D}(Git Bash, $(uname -m))${N}" ;;
+    CYGWIN*) fail "loft runs in Git Bash on Windows, not Cygwin"; tip "Install Git for Windows (winget install -e --id Git.Git), then run this in Git Bash."; exit 1 ;;
+    *) fail "loft runs on macOS, Linux and Windows (Git Bash)"; exit 1 ;;
   esac
   if command -v git >/dev/null; then ok "git $(git --version | cut -d' ' -f3)"
   else
@@ -47,7 +49,7 @@ main() {
     fi
   elif [ -e "$dir" ]; then
     fail "$(pretty "$dir") already exists and isn't a loft checkout"
-    tip "Install somewhere else:  curl -fsSL https://seelowen-maito.github.io/loft/install.sh | LOFT_DIR=~/somewhere/loft bash"
+    tip "Install somewhere else:  curl -fsSL https://get-loft.com/install.sh | LOFT_DIR=~/somewhere/loft bash"
     exit 1
   elif spin "Downloading loft" git clone --quiet --branch "$branch" "$repo" "$dir"; then
     ok "downloaded to $(pretty "$dir") ${D}($(git -C "$dir" rev-parse --short HEAD))${N}"
@@ -86,8 +88,9 @@ tip() { printf '    %s%s%s\n' "$D" "$1" "$N"; }
 pretty() { case $1 in "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;; *) printf '%s' "$1" ;; esac; }
 retry() { printf '\n  %sFix the above, then run the installer again:%s\n    %s\n\n' "$R" "$N" "$INSTALL_CMD"; exit 1; }
 
-# How to install a package here: Homebrew, the distro's package manager, or a fallback (e.g. xcode-select).
+# How to install a package here: Homebrew, winget, the distro's package manager, or a fallback (e.g. xcode-select).
 install_hint() {
+  case "$(uname -s)" in MINGW*|MSYS*) echo "Install Git for Windows (winget install -e --id Git.Git), then run this in Git Bash."; return ;; esac
   if [ "$(uname -s)" = Darwin ]; then
     if [ "${2:-}" = xcode-select ]; then echo "Run: xcode-select --install   (Apple's command line tools, includes git)"
     elif command -v brew >/dev/null; then echo "Run: brew install $1"

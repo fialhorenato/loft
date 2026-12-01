@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { RotateCw, TriangleAlert } from "lucide-react";
-import { api, type AgentDevice, type AgentsSummary, type ApprovalMode, type BackupStatus, type CleanLog, type CleanSkip, type GithubBudget, type WorkspaceSizes, type Settings, type SettingsView } from "../lib/api";
+import { api, type ActionsAccount, type ActionsAccounts, type AgentDevice, type AgentsSummary, type BackupStatus, type CleanLog, type CleanSkip, type GithubBudget, type WorkspaceSizes, type Settings, type SettingsView } from "../lib/api";
+import { ESTIMATE_COMMAND, limitLine, monthName, parseMinutes, planLabel, percentText, resetLine, usageLine, usagePercent, usageTone, type PlanName } from "../lib/includedUsage";
 import { exactDollars } from "../lib/usage";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { PushSettings } from "./PushSettings";
 import { MacAccess } from "./MacAccess";
+import { FolderField } from "./FolderField";
 import { HttpsAccess } from "./HttpsAccess";
 import { VoiceOnThisMac } from "./VoiceOnThisMac";
 import { SettingsCard } from "../components/SettingsCard";
+import { SettingsField as Field } from "../components/SettingsField";
+import { cardInView, keepPin, type Pin } from "../lib/settingsSpy";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { errorText, useAction } from "../lib/useAction";
@@ -19,27 +23,20 @@ import { HerdrSetup } from "./HerdrSetup";
 import { LeadDeliveryOption } from "./LeadDeliveryOption";
 import { cleanLineText, cx, fmtBytes, oneLine } from "../lib/format";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
-import { comboFromEvent, FIXED, formatCombo, isReserved, loadCombos, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
+import { comboFromEvent, fixedShortcuts, formatCombo, isReserved, loadCombos, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
 import { Keys } from "../components/Shortcuts";
 import { usePoll } from "../hooks/usePoll";
+import { useMachine, useOffered } from "../hooks/useOffered";
+import type { MacOnly } from "../lib/platform";
+import { useWhisper } from "../hooks/voice";
+import { sectionTitle } from "../lib/voiceSetup";
+import { useOrg, type RiskLimit } from "../lib/org";
+import { RiskSlider } from "../components/RiskSlider";
 
 const LABELS: Record<string, string> = { projects_dir: "Projects folder" };
 
 /** Window event fired after a save, with the saved Settings as detail, so the navbar can follow. */
 export const SETTINGS_SAVED = "loft:settings-saved";
-
-function Field({ label, hint, restart, children }: { label: string; hint?: string; restart?: boolean; children: React.ReactNode }) {
-  return (
-    <label className="block space-y-1.5">
-      <span className="flex items-center gap-2">
-        <span className="eyebrow">{label}</span>
-        {restart && <span className="chip text-[10px]">restart</span>}
-      </span>
-      {children}
-      {hint && <span className="block text-[11.5px] text-fg-3">{hint}</span>}
-    </label>
-  );
-}
 
 export function Toggle({ on, onChange, label, hint }: { on: boolean; onChange: (v: boolean) => void; label: string; hint?: string }) {
   return (
@@ -55,17 +52,20 @@ export function Toggle({ on, onChange, label, hint }: { on: boolean; onChange: (
   );
 }
 
-const MODES: { value: ApprovalMode; label: string }[] = [
-  { value: "ask", label: "Ask for every comment" },
-  { value: "own", label: "Auto-approve my own comments" },
-  { value: "all", label: "Auto-approve everything" },
-];
-
-function ModeSelect({ value, onChange }: { value: ApprovalMode; onChange: (m: ApprovalMode) => void }) {
+/**
+ * Hosted, in an org: how much a teammate's copy of a shared agent may run on this loft without asking. Each hand-off
+ * is rated low, medium or high risk by a short Sonnet call on your own Claude login; riskier ones wait in Needs you.
+ */
+function Handoffs({ value, onChange }: { value: RiskLimit; onChange: (v: RiskLimit) => void }) {
+  const org = useOrg();
+  if (!org.on) return null;
   return (
-    <select value={value} onChange={(e) => onChange(e.target.value as ApprovalMode)} className="input">
-      {MODES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-    </select>
+    <SettingsCard title="Hand-offs from teammates">
+      <p className="text-[12.5px] leading-relaxed text-fg-2">
+        A shared agent can ask its copy in your loft to do something only your login can, like deploying with your keys. Choose how far it may go without asking you.
+      </p>
+      <RiskSlider value={value} onChange={onChange} />
+    </SettingsCard>
   );
 }
 
@@ -76,17 +76,19 @@ const SOURCE_LABELS: Record<string, string> = {
   inbox: "GitHub inbox",
   user: "Your clicks",
   agent: "Agents' Loft tools",
+  actions: "Actions minutes",
   other: "Other",
 };
 
-/** What's left of GitHub's hourly limit (shared with the agents' own `gh`), and where Loft's requests went. */
+/** What's left of GitHub's hourly limit (shared with the agents' own `gh`), where Loft's requests went, and each
+ *  Billing account's Actions minutes this month against its Included usage. */
 function GithubUsage() {
   const [b, setB] = useState<GithubBudget | null>(null);
   usePoll(() => api.githubBudget().then(setB).catch(() => {}), 15_000);
   const at = (s: number) => fmtClock(s);
   const rows = Object.entries(b?.by_source ?? {}).sort((x, y) => y[1].requests - x[1].requests);
   return (
-    <SettingsCard title="GitHub API">
+    <SettingsCard id="github" title="GitHub API">
       {!b || Object.keys(b.resources).length === 0 ? (
         <p className="text-[12.5px] text-fg-3">No answer from GitHub yet since Loft started.</p>
       ) : (
@@ -103,6 +105,7 @@ function GithubUsage() {
             </div>
           ))}
           <p className="text-[11.5px] text-fg-3">The limit is per GitHub account, so the agents' own <code className="font-mono">gh</code> commands use it too.</p>
+          <WorkflowScope scopes={b.scopes} />
           {rows.length > 0 && (
             <table className="w-full text-[12.5px]">
               <thead>
@@ -125,7 +128,151 @@ function GithubUsage() {
           )}
         </div>
       )}
+      <IncludedUsages />
     </SettingsCard>
+  );
+}
+
+/** Whether Loft's own GitHub token can push changes to `.github/workflows/` (the `workflow` scope), which run with a
+ *  repo's secrets once pushed to one of its branches. Git pushing over SSH or another credential isn't limited by it. */
+function WorkflowScope({ scopes }: { scopes?: string[] | null }) {
+  if (scopes === undefined) return null;
+  const code = (s: string) => <code className="font-mono">{s}</code>;
+  return (
+    <p className="text-[12.5px] text-fg-2">
+      {scopes === null ? (
+        <>Workflows: GitHub lists no scopes for Loft's token (fine-grained or app), so check its Workflows permission on GitHub.</>
+      ) : scopes.includes("workflow") ? (
+        <>Workflows: Loft's token has the {code("workflow")} scope, so it can push changes to {code(".github/workflows/")}.</>
+      ) : (
+        <>Workflows: Loft's token has no {code("workflow")} scope, so it can't push changes to {code(".github/workflows/")} itself.</>
+      )}{" "}
+      Git pushes over SSH or with another credential aren't limited by it. Loft flags a PR that changes workflows or actions.
+    </p>
+  );
+}
+
+/** Each Billing account's GitHub Actions minutes this month against its Included usage, with its plan to pick: Needs
+ *  you warns at 70%, 90% and 100% of it, picked or presumed. */
+function IncludedUsages() {
+  const [v, setV] = useState<ActionsAccounts | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  usePoll(
+    () =>
+      api
+        .actionsAccounts()
+        .then((v) => (setV(v), setErr(null)))
+        .catch((e) => setErr(errorText(e))),
+    60_000,
+  );
+  return (
+    <div className="space-y-3 border-t border-line pt-4">
+      <div className="eyebrow">Actions minutes{v ? ` · ${monthName(v.month)}` : ""}</div>
+      {err && !v && <ErrorLine error={err} />}
+      {!v && !err && <div className="skeleton h-12 rounded-xl" />}
+      {v && v.accounts.length === 0 && <p className="text-[12.5px] text-fg-3">No repo on GitHub read yet: Loft reads each project's repo every 15 minutes.</p>}
+      {v?.accounts.map((a) => <AccountUsage key={a.account} a={a} plans={v.plans ?? []} onSaved={setV} />)}
+      <p className="text-[11.5px] text-fg-3">
+        Per Billing account (the org or account that owns the repos), in minutes of GitHub's Linux runner{v?.linux_dollars_per_minute ? ` ($${v.linux_dollars_per_minute} each)` : ""}: the sum of its private repos Loft knows, each job rounded up to the minute (public repos are free) and weighted as GitHub uses up Included usage, by each runner's price over Linux's ({v?.weights ? `${v.weights}; ` : ""}self-hosted and skipped jobs none), or the org's own billed minutes when the token has <code className="font-mono">admin:org</code>.
+        The Included usage comes from the plan GitHub says when the token may read it (<code className="font-mono">admin:org</code> on an org you own, <code className="font-mono">read:user</code> for your own account), else the plan you pick, Free until you do, and resets at 00:00 UTC on the 1st. At 70%, 90% and 100% of it, Needs you tells you, once a month each, with a link to the Billing account's billing on GitHub. When the token may read an org's budgets (an org admin or billing manager), its Actions budget says what happens once it's used up: the CI stops, or GitHub charges up to the budget.
+      </p>
+    </div>
+  );
+}
+
+function AccountUsage({ a, plans, onSaved }: { a: ActionsAccount; plans: NonNullable<ActionsAccounts["plans"]>; onSaved: (v: ActionsAccounts) => void }) {
+  const inc = a.included;
+  const saved: PlanName | "" = inc.source === "chosen" ? inc.plan : "";
+  const savedMinutes = inc.plan === "other" && inc.source === "chosen" ? String(inc.minutes) : "";
+  // `other` picked but its minutes not saved yet.
+  const [otherDraft, setOtherDraft] = useState<string | null>(null);
+  useEffect(() => setOtherDraft(null), [saved, savedMinutes]);
+  const save = useAction();
+  const showOther = otherDraft !== null || saved === "other";
+  const pick = (plan: string) => {
+    // Left empty: clicking away without typing keeps the plan as it was.
+    if (plan === "other") return setOtherDraft(savedMinutes);
+    setOtherDraft(null);
+    save.run(async () => onSaved(await api.setActionsPlan(a.account, plan === "" ? null : { plan: plan as Exclude<PlanName, "other"> })));
+  };
+  const draft = otherDraft ?? savedMinutes;
+  const commit = () => {
+    const minutes = parseMinutes(draft);
+    if (minutes === undefined || (saved === "other" && String(minutes) === savedMinutes)) return setOtherDraft(null);
+    save.run(async () => onSaved(await api.setActionsPlan(a.account, { plan: "other", minutes })));
+  };
+  const pct = usagePercent(a.minutes, inc.minutes);
+  const priv = a.repos.filter((r) => r.private).sort((x, y) => y.minutes - x.minutes);
+  const where =
+    a.source === "billing"
+      ? "As GitHub bills the org"
+      : priv.length === 0
+        ? "No private repo Loft knows"
+        : `${priv.length} private repo${priv.length === 1 ? "" : "s"}: ${priv
+            .slice(0, 3)
+            .map((r) => `${r.repo.split("/")[1]} ${r.minutes.toLocaleString()} min`)
+            .join(", ")}${priv.length > 3 ? ", …" : ""}`;
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-[13px]">
+        <span className="min-w-0 [overflow-wrap:anywhere]">
+          <span className="text-fg">{a.account}</span>
+          {a.kind && <span className="ml-1.5 text-[11.5px] text-fg-3">{a.kind === "Organization" ? "org" : "account"}</span>}
+        </span>
+        <span className="font-mono text-[12.5px] tabular-nums">
+          {usageLine(a.minutes, a.dollars, inc)}
+          <span className="text-fg-3"> · {percentText(pct)}%</span>
+        </span>
+      </div>
+      <div className="h-1.5 overflow-hidden rounded-full bg-ink-700">
+        <div className={cx("h-full rounded-full", usageTone(pct))} style={{ width: `${Math.min(100, pct)}%` }} />
+      </div>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[11.5px] text-fg-3">
+        {inc.source === "github" ? (
+          <span className="chip text-[11px]">plan on GitHub: {planLabel(inc.plan)}</span>
+        ) : (
+          <select
+            className="input w-auto py-1 text-[12px]"
+            aria-label={`GitHub plan of ${a.account}`}
+            value={otherDraft !== null ? "other" : saved}
+            disabled={save.busy}
+            onChange={(e) => pick(e.target.value)}
+          >
+            <option value="">Plan not picked</option>
+            {plans.map((p) => (
+              <option key={p.plan} value={p.plan}>
+                {planLabel(p.plan)} ({p.minutes.toLocaleString()} min / ${p.dollars})
+              </option>
+            ))}
+            <option value="other">Other minutes</option>
+          </select>
+        )}
+        {showOther && inc.source !== "github" && (
+          <input
+            className="input w-24 py-1 text-right font-mono text-[12px] tabular-nums"
+            inputMode="numeric"
+            placeholder="minutes"
+            aria-label={`Included usage of ${a.account}, in minutes`}
+            value={draft}
+            disabled={save.busy}
+            autoFocus={otherDraft !== null}
+            onChange={(e) => setOtherDraft(e.target.value)}
+            onBlur={commit}
+            onKeyDown={(e) => e.key === "Enter" && commit()}
+          />
+        )}
+        {inc.source === "presumed" && <span className="chip text-[11px]">presumed plan: Free</span>}
+        <span>{resetLine(a.resets_at)}</span>
+        {limitLine(a.budget) && <span title="The org's Actions budget on GitHub">{limitLine(a.budget)}</span>}
+      </div>
+      <p className="text-[11.5px] text-fg-3 [overflow-wrap:anywhere]">{where}</p>
+      {a.estimate && (
+        <p className="text-[11.5px] text-fg-3 [overflow-wrap:anywhere]">
+          Estimate. To see the real number and plan: <code className="font-mono text-fg-2">{ESTIMATE_COMMAND}</code>
+        </p>
+      )}
+      {save.error && <ErrorLine error={save.error} />}
+    </div>
   );
 }
 
@@ -133,6 +280,7 @@ const chip = (on: boolean) => cx("chip text-[12px]", on && "border-accent/40 tex
 
 /** Backups of Loft's database: the folder (saved with the other settings), the last backup, its error, and Back up now. */
 function Backups({ folder, onFolder, folderErr }: { folder: string; onFolder: (v: string) => void; folderErr: string | null }) {
+  const mac = useMachine();
   const [s, setS] = useState<BackupStatus | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const backUp = useAction();
@@ -174,16 +322,16 @@ function Backups({ folder, onFolder, folderErr }: { folder: string; onFolder: (v
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <button type="button" className={chip(folder === "")} aria-pressed={folder === ""} onClick={() => onFolder("")}>This Mac</button>
+          <button type="button" className={chip(folder === "")} aria-pressed={folder === ""} onClick={() => onFolder("")}>This {mac}</button>
           {s?.icloud && <button type="button" className={chip(folder === s.icloud)} aria-pressed={folder === s.icloud} onClick={() => onFolder(s.icloud!)}>iCloud Drive</button>}
         </div>
         {s?.icloud && folder === s.icloud && (
           <Callout tone="warn" icon={<TriangleAlert />}>
-            Backups in iCloud Drive leave this Mac: all your chats and your GitHub token are then stored by Apple. Save to use it.
+            Backups in iCloud Drive leave this {mac}: all your chats and your GitHub token are then stored by Apple. Save to use it.
           </Callout>
         )}
-        <Field label="Backups folder" hint="Loft backs up its database and settings once a day, owner-only, and keeps 7 daily and 4 weekly backups. Point it at an external disk to survive this Mac's disk. A cloud folder like iCloud Drive sends your chats and GitHub token off this Mac. To restore, see docs/backups.md.">
-          <input className="input font-mono" placeholder={s?.dir ?? "~/Library/Application Support/Loft/backups"} value={folder} onChange={(e) => onFolder(e.target.value)} />
+        <Field label="Backups folder" hint="Loft backs up its database and settings once a day." help={`Backups are owner-only; Loft keeps 7 daily and 4 weekly ones. Point the folder at an external disk to survive this ${mac}'s disk. A cloud folder like iCloud Drive sends your chats and GitHub token off this ${mac}. To restore, see docs/backups.md.`}>
+          {(id) => <input id={id} className="input font-mono" placeholder={s?.dir ?? ""} value={folder} onChange={(e) => onFolder(e.target.value)} />}
         </Field>
         {folderErr && <p className="text-[12.5px] text-bad [overflow-wrap:anywhere]">{folderErr}</p>}
     </SettingsCard>
@@ -223,8 +371,8 @@ function Workspaces({ idleHours, onIdleHours }: { idleHours: number; onIdleHours
         {s && (
           <p className="text-[12.5px] text-fg-2">
             {s.sccache.installed
-              ? `Rust build cache (sccache, shared by agents): ${fmtBytes(s.sccache.bytes)} of ${fmtBytes(s.sccache.limit_bytes)}`
-              : "Rust build cache: sccache isn't installed. Install it with brew install sccache and agents share compiled Rust dependencies."}
+              ? `Rust build cache (sccache, shared by agents): ${fmtBytes(s.sccache.bytes)} of ${fmtBytes(s.sccache.limit_bytes)}. Off unless a project turns it on in its Project settings.`
+              : "Rust build cache: sccache isn't installed. Install it with brew install sccache, then turn it on in a project's Project settings."}
           </p>
         )}
         {err && <Callout tone="bad" icon={<TriangleAlert />}>{err}</Callout>}
@@ -253,14 +401,17 @@ function Workspaces({ idleHours, onIdleHours }: { idleHours: number; onIdleHours
             </ul>
           </div>
         )}
-        <Field label="Idle timeout (hours)" hint="After this long with no run, Loft stops the processes the agent left running (like a dev server) and shuts its Simulator device down. Devices left under an agent's old name, or of a deleted agent, are deleted. Your own devices are never touched.">
-          <input
-            className="input w-24"
-            type="number"
-            min={1}
-            value={idleHours}
-            onChange={(e) => onIdleHours(Math.max(1, Math.round(Number(e.target.value)) || 1))}
-          />
+        <Field label="Idle timeout (hours)" hint="After this long with no run, Loft stops what the agent left running." help="That means processes like a dev server, and the agent's Simulator device is shut down. Devices left under an agent's old name, or of a deleted agent, are deleted. Your own devices are never touched.">
+          {(id) => (
+            <input
+              id={id}
+              className="input w-24"
+              type="number"
+              min={1}
+              value={idleHours}
+              onChange={(e) => onIdleHours(Math.max(1, Math.round(Number(e.target.value)) || 1))}
+            />
+          )}
         </Field>
         <p className="text-[12px] text-fg-3">
           Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for 3 days, daily, a ticket's scratch folder once the ticket is closed, and other scratch and test output in notes after 7 days.
@@ -366,7 +517,7 @@ function Spend() {
     api.agentsSummary().then((r) => setAll(r.all_time)).catch(() => {});
   }, []);
   return (
-    <SettingsCard title="Spend">
+    <SettingsCard id="spend" title="Spend">
       <p className="text-[13px] text-fg" title="Every run since Loft started counting, deleted agents and cleared chats included">
         {all ? `All time: ${all.runs.toLocaleString("en-US")} runs · est. ${exactDollars(all.cost_usd)}` : " "}
       </p>
@@ -377,6 +528,7 @@ function Spend() {
 
 /** The keyboard shortcuts: ⌘K and ⌘J can be recorded anew or reset, kept in this browser and used at once (no Save needed); the rest are fixed. */
 function ShortcutSettings() {
+  const offers = useOffered();
   const [combos, setCombos] = useState(loadCombos);
   const [listening, setListening] = useState<Rebindable | null>(null);
   const [hint, setHint] = useState<string | null>(null);
@@ -431,7 +583,7 @@ function ShortcutSettings() {
         {hint ?? "These two work from any page, even while typing. Press Record, then the new keys; they need ⌘, Ctrl or Alt. Kept in this browser."}
       </span>
       <ul className="space-y-2 border-t border-line pt-3">
-        {FIXED.map((f) => (
+        {fixedShortcuts(offers).map((f) => (
           <li key={f.keys} className="flex items-center justify-between gap-3 text-[13px]">
             <span className="min-w-0 text-fg-2">{f.label}</span>
             <Keys keys={f.keys} />
@@ -443,7 +595,72 @@ function ShortcutSettings() {
   );
 }
 
+/** The cards, in page order: what "On this page" and "Jump to…" list. Each id is its card's (`/settings#push`). */
+const SECTIONS = [
+  ["general", "General"], ["backups", "Backups"], ["workspaces", "Disk"], ["github", "GitHub API"], ["spend", "Spend"],
+  ["updates", "Updates"], ["agents", "Agents"], ["navigation", "Navigation"], ["shortcuts", "Keyboard shortcuts"],
+  ["herdr", "Herdr UI"], ["push", "Push notifications"], ["https", "Https on the tailnet"], ["voice", "Voice on this Mac"],
+  ["claude-login", "Claude login"], ["mac-access", "Mac access"],
+] as const;
+
+/** The cards that are Mac-only features: listed only where the server offers the feature, like the cards themselves. */
+const MAC_ONLY_CARDS: Partial<Record<(typeof SECTIONS)[number][0], MacOnly>> = { navigation: "simulator", herdr: "herdr", voice: "voice", "mac-access": "mac_access" };
+
+const goTo = (id: string) => {
+  document.getElementById(id)?.scrollIntoView({ block: "start" });
+  history.replaceState(null, "", `#${id}`);
+};
+
+/** The card "On this page" highlights, from the page's scroll. The page's scroller isn't there yet while Settings loads,
+ * and scroll events don't bubble: listen on the document, in the capture phase. `ready`: the cards are on the page.
+ * A card clicked, or named by the URL's #hash, stays highlighted at the bottom of the page (where the last cards can't
+ * reach the top) until the user scrolls by hand. */
+function useCardInView(ready: boolean) {
+  const [current, setCurrent] = useState<string>(SECTIONS[0][0]);
+  // `top`: where the scroller was when a click pinned it; null for a #hash pin, which the page keeps scrolling to
+  // while the cards above it grow, so only the user's own input drops it.
+  const pinned = useRef<Pin | null>(null);
+  const scroller = () => document.querySelector<HTMLElement>("[data-settings-scroll]");
+  useEffect(() => {
+    if (!ready) return;
+    const hash = window.location.hash.slice(1);
+    if (SECTIONS.some(([id]) => id === hash)) pinned.current = { id: hash, top: null };
+    const update = () => {
+      const el = scroller();
+      if (!el) return;
+      const tops: Record<string, number> = {};
+      for (const [id] of SECTIONS) {
+        const card = document.getElementById(id);
+        if (card) tops[id] = card.getBoundingClientRect().top;
+      }
+      const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
+      pinned.current = keepPin(pinned.current, el.scrollTop);
+      setCurrent(cardInView(SECTIONS.map(([id]) => id), tops, el.getBoundingClientRect().top + 96, atBottom, pinned.current?.id ?? null));
+    };
+    const byHand = () => (pinned.current = null);
+    document.addEventListener("scroll", update, { capture: true, passive: true });
+    for (const e of ["wheel", "touchmove", "keydown", "pointerdown"]) document.addEventListener(e, byHand, { passive: true });
+    update();
+    return () => {
+      document.removeEventListener("scroll", update, { capture: true });
+      for (const e of ["wheel", "touchmove", "keydown", "pointerdown"]) document.removeEventListener(e, byHand);
+    };
+  }, [ready]);
+  /** Call after scrolling to the card: pins it at the scroller's new position. */
+  const pin = (id: string) => {
+    pinned.current = { id, top: scroller()?.scrollTop ?? null };
+    setCurrent(id);
+  };
+  return { current, pin };
+}
+
 export default function SettingsPage() {
+  const offers = useOffered();
+  const mac = useMachine();
+  const sections = SECTIONS.filter(([id]) => {
+    const feature = MAC_ONLY_CARDS[id];
+    return !feature || offers[feature];
+  });
   const [view, setView] = useState<SettingsView | null>(null);
   const [draft, setDraft] = useState<Settings | null>(null);
   // Write-only: undefined keeps the saved token, "" clears it.
@@ -468,6 +685,11 @@ export default function SettingsPage() {
       if (e.type === "agent_updated") load().catch(() => {});
     }, [load]),
   );
+
+  const { current: inView, pin } = useCardInView(!!view && !!draft);
+  // Windows and Linux transcribe voice on the machine, a Mac with Apple's model: the card is titled to match.
+  const onThisMachine = !!useWhisper().whisper;
+  const titled = sections.map(([id, title]) => [id, sectionTitle(id, title, onThisMachine)] as const);
 
   if (!view || !draft) {
     return <div className="mx-auto max-w-3xl px-5 py-8">{err ? <ErrorLine error={err} /> : <div className="skeleton h-96 rounded-2xl" />}</div>;
@@ -521,9 +743,37 @@ export default function SettingsPage() {
   const running = view.running_agents;
 
   return (
-    <div className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-3xl space-y-5 px-5 py-8 pb-28">
-        <h1 className="text-[22px] font-medium tracking-tight">Settings</h1>
+    <div className="h-full overflow-y-auto" data-settings-scroll>
+      <div className="mx-auto max-w-3xl px-5 py-8 pb-28 lg:grid lg:max-w-5xl lg:grid-cols-[200px_minmax(0,1fr)] lg:gap-8">
+        <nav aria-label="On this page" className="hidden lg:block">
+          <div className="sticky top-6 space-y-0.5">
+            <span className="eyebrow block px-2.5 pb-2">On this page</span>
+            {titled.map(([id, title]) => (
+              <a
+                key={id}
+                href={`#${id}`}
+                aria-current={inView === id ? "true" : undefined}
+                onClick={(e) => (e.preventDefault(), goTo(id), pin(id))}
+                className={cx("block rounded-lg px-2.5 py-1 text-[13px] transition-colors", inView === id ? "bg-ink-800 text-fg" : "text-fg-2 hover:text-fg")}
+              >
+                {title}
+              </a>
+            ))}
+          </div>
+        </nav>
+        <div className="min-w-0 space-y-5">
+        <div className="flex flex-wrap items-center gap-3">
+          <h1 className="text-[22px] font-medium tracking-tight">Settings</h1>
+          <select
+            aria-label="Jump to"
+            className="input ml-auto w-auto max-w-[60%] py-1.5 text-[13px] lg:hidden"
+            value=""
+            onChange={(e) => e.target.value && (goTo(e.target.value), pin(e.target.value))}
+          >
+            <option value="">Jump to…</option>
+            {titled.map(([id, title]) => <option key={id} value={id}>{title}</option>)}
+          </select>
+        </div>
 
         {(view.pending_restart.length > 0 || restarting) && (
           <Callout
@@ -546,43 +796,48 @@ export default function SettingsPage() {
           </Callout>
         )}
 
-        <SettingsCard title="General">
-          <Field label="Projects folder" hint="Where your git repos live." restart>
-            <input className="input font-mono" value={draft.projects_dir} onChange={(e) => set("projects_dir", e.target.value)} />
+        <SettingsCard id="general" title="General">
+          <Field label="Projects folder" hint="Where your git repos live. Type a path or a folder's name to see suggestions." restart>
+            {(id) => <FolderField id={id} value={draft.projects_dir} onChange={(v) => set("projects_dir", v)} />}
           </Field>
           <Field label="Claude command" hint="What agents run.">
-            <input className="input font-mono" value={draft.claude_bin} onChange={(e) => set("claude_bin", e.target.value)} />
+            {(id) => <input id={id} className="input font-mono" value={draft.claude_bin} onChange={(e) => set("claude_bin", e.target.value)} />}
           </Field>
-          <Field label="SSH host" hint="How other machines reach this one, e.g. loft. /code from them then opens VS Code over Remote-SSH (VS Code only). Leave empty if you only use loft on this machine.">
-            <input className="input font-mono" placeholder="none" value={draft.ssh_host} onChange={(e) => set("ssh_host", e.target.value)} />
+          <Field label="SSH host" hint={`Leave empty if you only use Loft on this ${mac}.`} help="How other machines reach this one, e.g. loft. /code from them then opens VS Code over Remote-SSH (VS Code only).">
+            {(id) => <input id={id} className="input font-mono" placeholder="none" value={draft.ssh_host} onChange={(e) => set("ssh_host", e.target.value)} />}
           </Field>
-          <Field label="GitHub token" hint={view.github_token_set ? "A token is saved. Type a new one to replace it." : "Needed for private repos and merging PRs. Without one, loft uses gh auth token."}>
-            <div className="flex gap-2">
-              <input
-                className="input font-mono"
-                type="password"
-                autoComplete="off"
-                placeholder={view.github_token_set && token === undefined ? "•••••••• saved" : "ghp_…"}
-                value={token ?? ""}
-                onChange={(e) => setToken(e.target.value)}
-              />
-              {view.github_token_set && (
-                <button type="button" className="btn shrink-0" onClick={() => setToken("")}>
-                  Remove
-                </button>
-              )}
-            </div>
+          <Field label="GitHub token" hint={view.github_token_set ? "A token is saved. Type a new one to replace it." : "Needed for private repos and merging PRs."} help={view.github_token_set ? undefined : "Without one, Loft uses gh auth token."}>
+            {(id) => (
+              <div className="flex gap-2">
+                <input
+                  id={id}
+                  className="input font-mono"
+                  type="password"
+                  autoComplete="off"
+                  placeholder={view.github_token_set && token === undefined ? "•••••••• saved" : "ghp_…"}
+                  value={token ?? ""}
+                  onChange={(e) => setToken(e.target.value)}
+                />
+                {view.github_token_set && (
+                  <button type="button" className="btn shrink-0" onClick={() => setToken("")}>
+                    Remove
+                  </button>
+                )}
+              </div>
+            )}
           </Field>
         </SettingsCard>
 
         <Backups folder={draft.backup_dir ?? ""} onFolder={(v) => set("backup_dir", v)} folderErr={folderErr} />
+
+        <Handoffs value={draft.handoff_auto_approve ?? "low"} onChange={(v) => set("handoff_auto_approve", v)} />
 
         <Workspaces idleHours={draft.idle_timeout_hours ?? 4} onIdleHours={(v) => set("idle_timeout_hours", v)} />
 
         <GithubUsage />
         <Spend />
 
-        <SettingsCard title="Updates">
+        <SettingsCard id="updates" title="Updates">
           <Toggle
             on={draft.auto_update}
             onChange={(v) => set("auto_update", v)}
@@ -591,7 +846,7 @@ export default function SettingsPage() {
           />
         </SettingsCard>
 
-        <SettingsCard title="Agents">
+        <SettingsCard id="agents" title="Agents">
           <Toggle
             on={draft.messaging_rules}
             onChange={(v) => set("messaging_rules", v)}
@@ -600,43 +855,33 @@ export default function SettingsPage() {
           />
         </SettingsCard>
 
-        <SettingsCard title="GitHub issues">
-          <Field label="Comments going to GitHub" hint="Every comment on a GitHub issue waits for your approval unless this says otherwise.">
-            <ModeSelect value={draft.comment_approval_default} onChange={(m) => set("comment_approval_default", m)} />
-          </Field>
-          <Toggle
-            on={draft.auto_publish_all}
-            onChange={(v) => set("auto_publish_all", v)}
-            label="Publish new Loft issues to GitHub automatically"
-            hint="Each new Loft issue in a project with a GitHub repo becomes a GitHub issue right away. Off: it stays in Loft until you press Publish to GitHub."
-          />
-        </SettingsCard>
+        {offers.simulator && (
+          <SettingsCard id="navigation" title="Navigation">
+            <Toggle
+              on={draft.show_simulator}
+              onChange={(v) => set("show_simulator", v)}
+              label="Show Simulator"
+              hint="Adds a tab to view and control a booted iOS Simulator on this Mac."
+            />
+          </SettingsCard>
+        )}
 
         <LeadDeliveryOption />
 
-        <SettingsCard title="Navigation">
-          <Toggle
-            on={draft.show_simulator}
-            onChange={(v) => set("show_simulator", v)}
-            label="Show Simulator"
-            hint="Adds a tab to view and control a booted iOS Simulator on this Mac."
-          />
-        </SettingsCard>
-
-        <SettingsCard title="Keyboard shortcuts">
+        <SettingsCard id="shortcuts" title="Keyboard shortcuts">
           <ShortcutSettings />
         </SettingsCard>
 
-        <HerdrSetup />
+        {offers.herdr && <HerdrSetup />}
 
         <PushSettings />
 
         <HttpsAccess />
-        <VoiceOnThisMac />
+        {offers.voice && <VoiceOnThisMac />}
 
         <ClaudeLoginSection />
 
-        <MacAccess />
+        {offers.mac_access && <MacAccess />}
 
         {(dirty || err || save.error || restartAsk.error) && (
           <FloatingBar at="bottom">
@@ -659,6 +904,7 @@ export default function SettingsPage() {
             )}
           </FloatingBar>
         )}
+        </div>
 
         {confirming && (
           <ConfirmDialog

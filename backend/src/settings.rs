@@ -1,11 +1,10 @@
 //! User settings, edited on the Settings page and stored in `.loft/settings.json`.
 //! Most apply immediately; `RESTART_FIELDS` take effect on the next start.
 
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -27,29 +26,33 @@ pub struct Settings {
     pub show_simulator: bool,
     /// Give every agent Loft's messaging rules (see `agents::MESSAGING_RULES`). On by default.
     pub messaging_rules: bool,
-    /// Publish new Loft issues to GitHub as they're made (only projects with a GitHub repo can). Off by default.
-    /// `None` until `migrate_github_settings` has turned the old per-project `auto_publish` list into this.
+    /// GitHub publishing as Settings kept it before it moved to each project's Project settings (#467): read from
+    /// `settings.json` and from older clients, but never written back, so it goes once
+    /// `project_settings::migrate_github_settings` has handed it to the projects. The global switch for new Loft
+    /// issues (`None`: never set, the older per-project `auto_publish` list then says).
+    #[serde(skip_serializing)]
     pub auto_publish_all: Option<bool>,
-    /// Old per-project list, no longer read. Kept so clients that still send it keep working.
+    /// The per-project list from before the global switch.
+    #[serde(skip_serializing)]
     pub auto_publish: Vec<String>,
-    /// Old per-project modes: folded into `comment_approval_default` by the migration, then empty and no longer read.
+    /// The per-project comment approval modes from before the global one.
+    #[serde(skip_serializing)]
     pub comment_approval: std::collections::HashMap<String, String>,
-    /// When comments on mirrored issues go to GitHub, for every project: `ask` (every one waits for approval),
-    /// `own` (yours go straight, agents' wait) or `all` (everything goes straight). Was the per-project fallback.
+    /// The comment approval mode for every project: `ask`, `own` or `all`; empty when never set.
+    #[serde(skip_serializing)]
     pub comment_approval_default: String,
     pub push: Push,
-    /// Where the daily backups go (see backup.rs). Empty: `~/Library/Application Support/Loft/backups`.
+    /// Where the daily backups go (see backup.rs). Empty: `Loft/backups` in the system's data folder
+    /// (`~/Library/Application Support` on a Mac, `%APPDATA%` on Windows).
     pub backup_dir: String,
     /// Hours with no run after which an agent counts as idle: Loft then shuts its Simulator device down.
     pub idle_timeout_hours: u32,
-}
-
-impl Settings {
-    /// The comment approval mode; anything unknown asks.
-    pub fn approval_mode(&self) -> &str {
-        let m = &self.comment_approval_default;
-        if matches!(m.as_str(), "own" | "all") { m } else { "ask" }
-    }
+    /// Hosted, in an org: the highest risk of a colleague's hand-off that runs without asking ("none", "low",
+    /// "medium" or "high"; org.rs). Riskier ones wait in Needs you.
+    pub handoff_auto_approve: String,
+    /// Windows and Linux: build Loft with voice (whisper.cpp, which needs CMake and LLVM). The user's choice, off until
+    /// setup.sh or Settings turns it on; the build scripts read it (scripts/voice-feature.sh). A Mac ignores it.
+    pub voice: bool,
 }
 
 /// APNs push. Not secret: the key itself is a file only the user can read (see apns.rs).
@@ -88,10 +91,12 @@ impl Default for Settings {
             messaging_rules: true,
             auto_publish: vec![],
             comment_approval: Default::default(),
-            comment_approval_default: "ask".into(),
+            comment_approval_default: String::new(),
             push: Push::default(),
             backup_dir: String::new(),
             idle_timeout_hours: 4,
+            handoff_auto_approve: "low".into(),
+            voice: false,
         }
     }
 }
@@ -104,15 +109,10 @@ struct OnDisk<'a> {
     github_token: &'a str,
 }
 
-/// Whether `bin` names a file to run: a full path to one, or a bare name found in an absolute PATH folder.
+/// Whether `bin` names a file to run: a full path to one, or a bare name found in an absolute PATH folder or where
+/// it is usually installed ([`crate::sys::find_tool`]; on Windows `claude` may be `claude.exe` or `claude.cmd`).
 pub fn runnable(bin: &str) -> bool {
-    let p = Path::new(bin);
-    if p.is_absolute() {
-        return p.is_file();
-    }
-    !bin.is_empty()
-        && !bin.contains('/')
-        && std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| d.is_absolute() && d.join(bin).is_file()))
+    crate::sys::find_tool(bin).is_some()
 }
 
 /// Settings read once at startup; changing them asks for a restart.
@@ -168,30 +168,13 @@ impl Store {
         let tmp = self.path.with_extension("json.tmp");
         let _ = std::fs::remove_file(&tmp);
         // Owner-only from the first byte: it holds the GitHub token.
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        let mut f = crate::owner_only::options().write(true).create_new(true).open(&tmp)?;
         std::io::Write::write_all(&mut f, serde_json::to_string_pretty(&OnDisk { settings: &s, github_token: &s.github_token })?.as_bytes())?;
         drop(f);
         std::fs::rename(&tmp, &self.path)?;
         owner_only(&self.path)?;
         *self.current.write().unwrap() = s;
         Ok(())
-    }
-
-    /// Turns the old per-project settings into the global ones, once (while `auto_publish_all` is unset).
-    /// Auto-publish is on only if it was on for every project in `with_repo` (those with a GitHub repo).
-    /// The comment mode becomes the strictest of the old default and every per-project override
-    /// (ask < own < all), and the overrides are cleared. So nothing goes public that didn't before.
-    pub fn migrate_github_settings(&self, with_repo: &[String]) -> Result<()> {
-        let mut s = self.get();
-        if s.auto_publish_all.is_some() {
-            return Ok(());
-        }
-        s.auto_publish_all = Some(!with_repo.is_empty() && with_repo.iter().all(|p| s.auto_publish.contains(p)));
-        let rank = |m: &str| ["ask", "own", "all"].iter().position(|x| *x == m).unwrap_or(0);
-        let strictest = s.comment_approval.values().chain([&s.comment_approval_default]).min_by_key(|m| rank(m)).unwrap();
-        s.comment_approval_default = ["ask", "own", "all"][rank(strictest)].into();
-        s.comment_approval.clear();
-        self.save(s)
     }
 
     /// Restart-only fields whose saved value differs from the running one.
@@ -205,14 +188,24 @@ impl Store {
     }
 }
 
+/// Loft's data folder, `.loft` in the checkout `root`: made owner-only before anything is written in it, so on Windows
+/// what Loft then makes there (the database first) gets only the user's ACE. One made before (an older install, a
+/// backup restored into it, a checkout outside the user's profile) gets the same, with everything already in it.
+pub fn data_dir(root: &Path) -> Result<PathBuf> {
+    let dir = root.join(".loft");
+    crate::owner_only::create_dir(&dir, true).with_context(|| format!("can't create {}", dir.display()))?;
+    crate::owner_only::tree(&dir).with_context(|| format!("couldn't make {} owner-only", dir.display()))?;
+    Ok(dir)
+}
+
 /// `.loft` 0700 and `settings.json` (when there is one) 0600: it holds the GitHub token. At start, for
 /// files made before, and on every save.
 fn owner_only(settings: &Path) -> Result<()> {
     if let Some(dir) = settings.parent().filter(|d| d.is_dir()) {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        crate::owner_only::dir(dir)?;
     }
     if settings.exists() {
-        std::fs::set_permissions(settings, std::fs::Permissions::from_mode(0o600))?;
+        crate::owner_only::file(settings)?;
     }
     Ok(())
 }
@@ -220,21 +213,19 @@ fn owner_only(settings: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn store(json: &str) -> Store {
         let dir = crate::testdir::for_this_test("settings");
         std::fs::create_dir_all(dir.join("projects")).unwrap();
-        let json = json.replace("PROJECTS", &dir.join("projects").to_string_lossy());
+        // Inside a JSON string: a Windows path's backslashes escaped.
+        let json = json.replace("PROJECTS", &dir.join("projects").to_string_lossy().replace('\\', "\\\\"));
         std::fs::write(dir.join("settings.json"), json).unwrap();
         Store::load(&dir).unwrap()
     }
 
-    fn migrated(old: &str, with_repo: &[&str]) -> Option<bool> {
-        let s = store(&format!(r#"{{ "projects_dir": "PROJECTS", {old} }}"#));
-        s.migrate_github_settings(&with_repo.iter().map(|p| p.to_string()).collect::<Vec<_>>()).unwrap();
-        s.get().auto_publish_all
-    }
-
+    #[cfg(unix)]
     #[test]
     fn settings_and_their_folder_are_owner_only_at_start_and_on_save() {
         use std::os::unix::fs::MetadataExt;
@@ -260,6 +251,62 @@ mod tests {
         assert_eq!((mode(&fresh), mode(&fresh.join("settings.json"))), (0o700, 0o600));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_data_folder_and_the_database_are_owner_only_from_the_first_start() {
+        use std::os::unix::fs::MetadataExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().mode() & 0o777;
+        let root = crate::testdir::for_this_test("data_dir");
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = data_dir(&root).unwrap();
+        assert_eq!((dir.clone(), mode(&dir)), (root.join(".loft"), 0o700), "a first start");
+        let _db = crate::db::Db::open(&dir.join("loft.db")).unwrap();
+        for f in ["loft.db", "loft.db-wal", "loft.db-shm"] {
+            assert_eq!(mode(&dir.join(f)), 0o600, "{f}");
+        }
+        // An existing install: the folder tightened again, the database on opening it.
+        let old = crate::testdir::for_this_test("data_dir");
+        std::fs::create_dir_all(old.join(".loft")).unwrap();
+        std::fs::set_permissions(old.join(".loft"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        drop(crate::db::Db::open(&old.join(".loft/loft.db")).unwrap());
+        std::fs::set_permissions(old.join(".loft/loft.db"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let dir = data_dir(&old).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        let _db = crate::db::Db::open(&dir.join("loft.db")).unwrap();
+        assert_eq!(mode(&dir.join("loft.db")), 0o600);
+    }
+
+    /// Windows: a folder's ACL doesn't reach the files already in it, so `.loft` must be owner-only before the database
+    /// is made, and an existing one gets every file in it tightened.
+    #[cfg(windows)]
+    #[test]
+    fn the_data_folder_and_the_database_are_owner_only_from_the_first_start() {
+        use crate::owner_only::tests::{dacl, only_the_user};
+        let root = crate::testdir::for_this_test("data_dir");
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = data_dir(&root).unwrap();
+        assert!(dacl(&dir).0 && only_the_user(&dir), "a first start: protected, the user's ACE only");
+        let db = crate::db::Db::open(&dir.join("loft.db")).unwrap();
+        for f in ["loft.db", "loft.db-wal", "loft.db-shm"] {
+            assert!(only_the_user(&dir.join(f)), "{f}: {:?}", dacl(&dir.join(f)));
+        }
+        drop(db);
+
+        // An existing install, or a backup restored before the first start: made with the parent's ACEs.
+        let old = crate::testdir::for_this_test("data_dir");
+        std::fs::create_dir_all(old.join(".loft/before-restore")).unwrap();
+        for f in ["loft.db", "loft.db-wal", "loft.db-shm", "settings.json", "service.env", "before-restore/loft.db"] {
+            std::fs::write(old.join(".loft").join(f), "x").unwrap();
+        }
+        assert!(!only_the_user(&old.join(".loft/service.env")), "the parent's ACEs reach a file made in a plain folder");
+        let dir = data_dir(&old).unwrap();
+        assert!(dacl(&dir).0 && only_the_user(&dir));
+        for f in ["loft.db", "loft.db-wal", "loft.db-shm", "settings.json", "service.env", "before-restore", "before-restore/loft.db"] {
+            let p = dir.join(f);
+            assert!(dacl(&p).0 && only_the_user(&p), "{f}: {:?}", dacl(&p));
+        }
+    }
+
     #[test]
     fn the_github_token_is_written_to_settings_json_and_never_serialized_otherwise() {
         let s = store(r#"{ "projects_dir": "PROJECTS", "github_token": "ghp_saved" }"#);
@@ -274,6 +321,7 @@ mod tests {
         assert_eq!(Store::load(s.dir()).unwrap().get().github_token, "ghp_new", "survives a restart");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_runnable_claude_command_is_a_full_path_to_a_file_or_a_name_on_path() {
         let dir = crate::testdir::for_this_test("settings");
@@ -288,6 +336,19 @@ mod tests {
         assert!(!runnable(""));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_claude_command_may_leave_out_its_extension() {
+        let dir = crate::testdir::for_this_test("settings-windows");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("claude.cmd"), "@echo off\r\n").unwrap();
+        assert!(runnable(&dir.join("claude").to_string_lossy()));
+        assert!(runnable(&dir.join("claude.cmd").to_string_lossy()));
+        assert!(!runnable(&dir.join("codex").to_string_lossy()));
+        assert!(runnable("cmd"), "cmd.exe, on PATH");
+        assert!(!runnable(r"bin\claude"), "relative");
+    }
+
     #[test]
     fn the_idle_timeout_defaults_to_4_hours_and_is_at_least_1() {
         let s = store(r#"{ "projects_dir": "PROJECTS" }"#);
@@ -298,42 +359,17 @@ mod tests {
     }
 
     #[test]
-    fn auto_publish_migrates_on_only_if_it_was_on_for_every_project_with_a_repo() {
-        let all = r#""auto_publish": ["a", "b", "no-repo"]"#;
-        assert_eq!(migrated(all, &["a", "b"]), Some(true));
-        assert_eq!(migrated(r#""auto_publish": ["a"]"#, &["a", "b"]), Some(false), "off for one: stays off");
-        assert_eq!(migrated(r#""auto_publish": ["no-repo"]"#, &["a"]), Some(false), "no-repo projects don't count");
-        assert_eq!(migrated(all, &[]), Some(false), "nothing to publish to");
-        assert_eq!(migrated(r#""x": 1"#, &["a"]), Some(false), "never set");
-    }
-
-    #[test]
-    fn the_migration_runs_once_and_the_old_mode_becomes_the_global_one() {
-        let s = store(r#"{ "projects_dir": "PROJECTS", "auto_publish": ["a"], "comment_approval_default": "own", "comment_approval": { "a": "all" } }"#);
-        s.migrate_github_settings(&["a".into()]).unwrap();
-        assert_eq!((s.get().auto_publish_all, s.get().approval_mode()), (Some(true), "own"));
-        let mut now = s.get();
-        now.auto_publish_all = Some(false);
-        s.save(now).unwrap();
-        s.migrate_github_settings(&["a".into()]).unwrap();
-        assert_eq!(s.get().auto_publish_all, Some(false), "a later choice isn't overwritten");
-    }
-
-    #[test]
-    fn the_comment_mode_becomes_the_strictest_of_the_old_default_and_every_override() {
-        let mode = |default: &str, overrides: &str| {
-            let s = store(&format!(r#"{{ "projects_dir": "PROJECTS", "comment_approval_default": "{default}", "comment_approval": {{ {overrides} }} }}"#));
-            s.migrate_github_settings(&[]).unwrap();
-            assert!(s.get().comment_approval.is_empty(), "the old overrides are cleared");
-            s.get().approval_mode().to_string()
-        };
-        assert_eq!(mode("all", r#""sensitive": "ask""#), "ask", "an ask override can't be widened by an all default");
-        assert_eq!(mode("own", r#""sensitive": "ask""#), "ask");
-        assert_eq!(mode("all", r#""a": "own", "b": "all""#), "own");
-        assert_eq!(mode("ask", r#""a": "all""#), "ask", "an all override doesn't widen an ask default");
-        assert_eq!(mode("own", ""), "own", "no overrides: unchanged");
-        assert_eq!(mode("all", ""), "all");
-        assert_eq!(mode("ask", ""), "ask");
-        assert_eq!(mode("all", r#""odd": "sometimes""#), "ask", "an unknown value asks");
+    fn the_github_publishing_settings_had_is_read_but_never_written_back() {
+        let s = store(r#"{ "projects_dir": "PROJECTS", "auto_publish_all": true, "auto_publish": ["a"], "comment_approval": { "a": "all" }, "comment_approval_default": "own" }"#);
+        let got = s.get();
+        assert_eq!((got.auto_publish_all, got.comment_approval_default.as_str(), got.comment_approval.len()), (Some(true), "own", 1), "read for the migration");
+        s.save(got).unwrap();
+        let file = std::fs::read_to_string(&s.path).unwrap();
+        for key in ["auto_publish", "comment_approval"] {
+            assert!(!file.contains(key), "{key} isn't written back: {file}");
+        }
+        let fresh = s.get();
+        assert_eq!(fresh.auto_publish_all, Some(true), "the running settings keep it until the migration clears it");
     }
 }
+

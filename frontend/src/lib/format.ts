@@ -23,8 +23,9 @@ export function fmtInterval(min: number): string {
 
 export const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
-/** "Mon–Fri", "Sat, Sun", "Mon, Wed–Fri". */
+/** "Mon–Fri", "Sat, Sun", "Mon, Wed–Fri"; "Every day" for all seven. */
 export function fmtDays(days: number[]): string {
+  if (new Set(days).size === 7) return "Every day";
   const parts: string[] = [];
   for (let i = 0; i < days.length; ) {
     let j = i;
@@ -35,20 +36,22 @@ export function fmtDays(days: number[]): string {
   return parts.join(", ");
 }
 
-/** "Mon–Fri 09:00–17:00; Sat, Sun all day". */
+/** "Works Mon–Fri 09:00–17:00; Sat, Sun all day", or "Never wakes on its own" when no window has a day. */
 export function fmtQuiet(windows: QuietWindow[]): string {
-  return windows.map((w) => `${fmtDays(w.days)} ${w.start === w.end ? "all day" : `${w.start}–${w.end}`}`).join("; ");
+  const days = windows.filter((w) => w.days.length > 0);
+  if (!days.length) return "Never wakes on its own";
+  return "Works " + days.map((w) => `${fmtDays(w.days).replace("Every day", "every day")} ${w.start === w.end ? "all day" : `${w.start}–${w.end}`}`).join("; ");
 }
 
-/** The interval, marked custom when quiet hours shape it. */
+/** The interval, marked custom when working hours shape it. */
 export function fmtSchedule(a: Pick<Agent, "interval_minutes" | "quiet_hours">): string {
   return a.interval_minutes && a.quiet_hours?.length ? `${fmtInterval(a.interval_minutes)} · custom` : fmtInterval(a.interval_minutes);
 }
 
 const toMin = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
 
-/** Whether `minute` (since midnight) on `day` falls in a window. Mirrors backend/src/schedule.rs. */
-export function isQuiet(windows: QuietWindow[], day: number, minute: number): boolean {
+/** Whether `minute` (since midnight) on `day` falls in a working window. Mirrors backend/src/schedule.rs. */
+export function inWindow(windows: QuietWindow[], day: number, minute: number): boolean {
   return windows.some((w) => {
     const s = toMin(w.start), e = toMin(w.end);
     if (e > s) return w.days.includes(day) && minute >= s && minute < e;
@@ -86,6 +89,12 @@ export function gitCheckText(c: GitCheck): string {
   return `${c.state === "safe" ? "✅" : c.state === "unsafe" ? "⚠️" : "❔"} ${c.lines.join(" · ")}`;
 }
 
+/** Clean: the preview locks a clone ("Checking git…", `to_check`) until it is checked, for a client that doesn't check;
+ * this page does, row by row, so it takes the lock off and `selectable` waits for a safe check instead. */
+export function unlockToCheck(items: CleanItem[]): CleanItem[] {
+  return items.map((i) => (i.to_check ? { ...i, blocked: "" } : i));
+}
+
 /** Clean: a log line, past tense like its header: "Removed /path (2.2 GB)" or "failed /path: why". */
 export function cleanLineText(l: CleanLog["lines"][number]): string {
   if (l.done) return l.error ? `failed: ${l.done} ${l.rel}: ${l.error}` : `${l.done} ${l.rel}${l.bytes ? ` (${fmtBytes(l.bytes)})` : ""}`;
@@ -95,22 +104,44 @@ export function cleanLineText(l: CleanLog["lines"][number]): string {
 /** Clean's table: what the Status column says about an item ("Working", "Kept: main clone of loft", "Deletable"),
  * and whether it is locked (can't be ticked). */
 export function cleanStatus(i: CleanItem, depth: number): { text: string; locked: boolean } {
+  if (i.blocked && i.doubt) return { text: `❔ ${i.blocked}`, locked: true };
   if (i.blocked) return { text: i.blocked === "Working" ? "Working" : `Locked: ${i.blocked}`, locked: true };
   if (!canTick(i, depth)) return { text: `Kept: ${i.label}`, locked: true };
   return { text: "Deletable", locked: false };
 }
 
-/** Clean's Status once git is known: a clone or worktree is "Deletable · checked" only after a clean Check, and says
- * "Check git first" until then. Locked items and plain folders keep `cleanStatus`. */
+/** Clean's Status once git is known: a clone or worktree is "Deletable · checked" only after a clean Check; it says
+ * "Checking git…" while the check runs, what the check found when it isn't safe (after ❔ when it can't tell), and "Check git first" before any. Locked items and plain folders keep `cleanStatus`. */
 export function cleanState(i: CleanItem, depth: number, check?: GitCheck | null): { text: string; locked: boolean } {
   const s = cleanStatus(i, depth);
   if (s.locked || !canCheck(i, depth)) return s;
-  return { text: check?.state === "safe" ? "Deletable · checked" : "Check git first", locked: false };
+  if (check === null) return { text: "Checking git…", locked: false };
+  if (!check) return { text: "Check git first", locked: false };
+  return { text: check.state === "safe" ? "Deletable · checked" : `${check.state === "unknown" ? "❔ " : ""}${check.lines.join(" · ")}`, locked: false };
+}
+
+/** A clone a Check found safe is deletable, even a main clone: its "main clone of X" label, which keeps it from being
+ * ticked, goes (the agent clones it again). The API does the same for a client that doesn't defer the check. */
+export function afterCheck(i: CleanItem, check?: GitCheck | null): CleanItem {
+  return canCheck(i, 0) && check?.state === "safe" && i.label ? { ...i, label: "" } : i;
+}
+
+/** Whether a finished Check unticks its row: only a result that isn't safe does. A safe one leaves the tick as the user
+ * left it (a tick made while other checks still ran must not be reset by a later result). */
+export function unticksAfter(c: GitCheck): boolean {
+  return c.state !== "safe";
+}
+
+/** Clean's Status colour: good only when deletable (a clone once found safe); locked is warn, and a clone not yet
+ * found safe (checking, unsafe, unknown) is neutral. */
+export function statusTone(i: CleanItem, locked: boolean, check?: GitCheck | null): "warn" | "neutral" | "good" {
+  if (locked) return "warn";
+  return canCheck(i, 0) && check?.state !== "safe" ? "neutral" : "good";
 }
 
 /** Clean's select all: the visible rows that may be ticked (not locked, and a clone only once checked safe). */
 export function selectable(items: CleanItem[], checks: Map<string, GitCheck | null>): CleanItem[] {
-  return items.filter((i) => !cleanStatus(i, 0).locked && (!canCheck(i, 0) || checks.get(i.path)?.state === "safe"));
+  return items.filter((i) => !cleanStatus(i, 0).locked && tickable(i, checks.get(i.path)));
 }
 
 /** Clean's starting ticks: what the API marks ticked (test output, closed scratch) and the table may tick. A clone
@@ -119,10 +150,17 @@ export function initialTicks(items: CleanItem[]): Set<string> {
   return new Set(items.filter((i) => i.ticked && !cleanStatus(i, 0).locked && !canCheck(i, 0)).map((i) => i.path));
 }
 
-/** Whether a finished Check leaves the row ticked: only "safe" does, so a re-check that finds unpushed work, or can't
- * tell, unticks it. */
-export function ticksAfter(c: GitCheck): boolean {
-  return c.state === "safe";
+/** Clean's Delete anyway: the ignored files that alone keep a clone or worktree (per its row's Check when that ran,
+ * else the listing's), which the confirmation lists; empty when anything else keeps it, or nothing does. */
+export function anywayFiles(i: CleanItem, depth: number, check?: GitCheck | null): string[] {
+  if (!canCheck(i, depth) || i.blocked === "Working" || check === null) return [];
+  if (check) return check.state === "safe" ? [] : (check.ignored ?? []);
+  return i.blocked ? i.ignored : [];
+}
+
+/** Whether a clone's checkbox can be used: only once its Check found it safe (not while it runs, not when unsafe). */
+export function tickable(i: CleanItem, check?: GitCheck | null): boolean {
+  return !canCheck(i, 0) || check?.state === "safe";
 }
 
 /** What Delete selected removes: the ticked rows the table shows, and the folders opened inside them. A row the
@@ -172,4 +210,10 @@ export type CleanFilter = { agent: string; type: string; deletable: boolean };
 /** The Clean table's filters: one agent, one type ("" is all), and only what can be ticked. */
 export function filterClean(items: CleanItem[], f: CleanFilter): CleanItem[] {
   return items.filter((i) => (!f.agent || i.agent === f.agent) && (!f.type || cleanType(i) === f.type) && (!f.deletable || !cleanStatus(i, 0).locked));
+}
+
+/** A tool call's short name: Loft's own tools without their `mcp__loft__` prefix, other servers as `server › tool`. */
+export function shortToolName(name: string): string {
+  if (name.startsWith("mcp__loft__")) return name.slice("mcp__loft__".length);
+  return name.replace(/^mcp__/, "").replace("__", " › ");
 }

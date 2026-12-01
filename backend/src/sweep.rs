@@ -9,7 +9,7 @@
 //! so the user can remove just `backend/target`; `.git` on its own never goes. A working agent's items can't be
 //! removed, and each path is checked again just before it goes.
 //!
-//! The sweep deletes rebuildable build output (the table of `RULES`: Rust, Node, .NET, Gradle, Pods, Flutter,
+//! The sweep deletes rebuildable build output (the table of `RULES`: Rust, Node, TypeScript, .NET, Gradle, Pods, Flutter,
 //! Python and the like, each only beside its marker file) whose newest file is 3 days old, so idle workspaces don't fill the disk.
 //! An agent that works often never leaves its `.cargo-build/` that old, so there its `*/incremental` caches go
 //! once together they pass 2 GB, and once it passes 8 GB the `*/deps` files no build wrote for a day go, oldest
@@ -17,21 +17,27 @@
 //! runs once a day, before Loft restarts into an update, and on a workspace whose agent was deleted with its
 //! files kept, and skips agents in a run. A process an idle agent left running (a dev server) doesn't keep its
 //! build output: the idle timeout (4 h by default) stops such processes long before output is 3 days old.
+//! The daily sweep also removes Loft's own `loft.old.exe` an update set aside on Windows, if it was still in use
+//! when the new Loft started ([`crate::updater`]).
 //!
 //! Agents keep debug and test output in `scratch/<ticket>/` and reports in `notes/`. The sweep removes
 //! `scratch/<n>/` once issue or PR `<n>` of the agent's main project is closed or merged and the folder has been
-//! unchanged for a day; a `scratch/` entry that is or holds a git clone is never swept; a `scratch/` entry with no
-//! number, one for a number GitHub doesn't know, and any when GitHub can't be reached, goes after `TEST_IDLE`
-//! unchanged. Test output stray in `notes/` (`.xcresult`, `.logarchive`, `.ips`, `*.log`, `*.txt` over
-//! 10 MB) goes after `TEST_IDLE` too; Clean lists all of those ticked. Reports and images in `notes/` are never swept.
+//! unchanged for a day; a `scratch/` entry with no number, one for a number GitHub doesn't know, and any when
+//! GitHub can't be reached, goes after `TEST_IDLE` unchanged. A `scratch/` entry that is or holds git repos, at any
+//! depth, gets the git check on each ([`crate::git_check::scratch`]) in Clean's listing, in the sweep's plan and
+//! again just before either removes it: it goes only when none has anything uncommitted, unpushed or stashed (a
+//! `git init` with no commit has nothing), and otherwise stays locked with the repo and what it holds. Test output
+//! stray in `notes/` (`.xcresult`, `.logarchive`, `.ips`, `*.log`, `*.txt` over 10 MB) goes after `TEST_IDLE` too;
+//! Clean lists all of those ticked. Reports and images in `notes/` are never swept.
 //!
 //! Neither follows a symlink or removes anything outside the agent's own workspace in `agent-local-storage/`,
-//! so Loft's own checkout stays. Each run writes a log of what it removed, skipped and why, and the last one
+//! so Loft's own checkout stays; on Windows a junction counts as a symlink, and a file in use is left, with the rest
+//! of its folder removed, for the next run. Each run writes a log of what it removed, skipped and why, and the last one
 //! stays readable (`GET /api/workspaces/log`).
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -40,6 +46,7 @@ use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 
 use crate::state::AppState;
+use crate::sys::Canonical;
 
 /// Build output whose newest file is this old goes in the daily sweep.
 pub const IDLE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
@@ -143,6 +150,17 @@ pub struct Item {
     pub blocked: String,
     /// It opens up to its own folders (`GET /api/workspaces/clean/folders`).
     pub opens: bool,
+    /// Locked until the client asks `POST /api/workspaces/clean/check` and it says safe. A client that doesn't
+    /// leaves it locked.
+    pub to_check: bool,
+    /// Locked because the git check couldn't tell (state "unknown", like "Can't confirm 1 commit is pushed"), not
+    /// because it found work to lose.
+    pub doubt: bool,
+    /// A clone or worktree kept only by these ignored files that aren't build output: Clean offers Delete anyway.
+    pub ignored: Vec<String>,
+    /// A `scratch/` entry with git repos in it: locked until the git check clears it.
+    #[serde(skip)]
+    scratch_git: bool,
 }
 
 /// `GET /api/workspaces/clean/preview` and `.../folders`.
@@ -193,7 +211,7 @@ impl Log {
         } else {
             self.removed += 1;
         }
-        // A trim that stopped partway freed what it removed before (a failed removal says 0).
+        // A removal or trim that stopped partway freed what it removed before.
         self.freed_bytes += l.bytes;
         self.lines.push(l);
     }
@@ -213,10 +231,22 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
     if let Some(f) = FAKE_FREE.with(|f| f.get()) {
         return Some(f);
     }
-    let dir = path.ancestors().find(|p| p.exists())?;
-    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
-    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+    #[cfg(unix)]
+    {
+        let dir = path.ancestors().find(|p| p.exists())?;
+        let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+    }
+    #[cfg(windows)]
+    {
+        let dir = path.ancestors().find(|p| p.exists())?;
+        let wide = crate::sys::wide(dir.as_os_str());
+        let mut free = 0u64;
+        // SAFETY: a NUL-terminated path and an out pointer; the other two totals aren't asked for.
+        let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+        (ok != 0).then_some(free)
+    }
 }
 
 /// `GET /api/workspaces`: every agent's workspace size, whether it is busy (in a run, so Clean can't remove its
@@ -261,11 +291,14 @@ fn busy_check(state: &AppState) -> impl Fn(&str) -> bool + '_ {
 #[derive(Deserialize)]
 pub struct PreviewOpts {
     agent: Option<String>,
+    /// `defer=1`: the client checks each clone itself (`POST /clean/check`), so the listing doesn't wait for git.
+    defer: Option<String>,
 }
 
 /// `GET /api/workspaces/clean/preview[?agent=<id>]`: what Clean on that agent, or Clean all, lists.
 pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>, axum::extract::Query(q): axum::extract::Query<PreviewOpts>) -> axum::Json<Listing> {
     let st = state.clone();
+    let defer = q.defer.as_deref() == Some("1");
     let items = tokio::task::spawn_blocking(move || {
         let projects = projects(&st);
         let of = |id: &str| projects.get(id).cloned().unwrap_or_default();
@@ -273,37 +306,49 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
     })
     .await
     .unwrap_or_default();
-    axum::Json(Listing { items: ticketed(&state, git_checked(&state, items).await).await })
+    axum::Json(Listing { items: ticketed(&state, git_checked(&state, items, defer).await).await })
 }
 
-/// How many git checks run at once.
-const CHECKS_AT_ONCE: usize = 4;
-
-/// `items` with the git check run on each clone and worktree of an agent that isn't working: a safe one can be
-/// ticked, any other is locked with what the check found. This is the user's Check space click, so git runs.
-async fn git_checked(state: &AppState, items: Vec<Item>) -> Vec<Item> {
+/// `items` with the git check run on each clone and worktree of an agent that isn't working, and on each `scratch/`
+/// entry that holds git repos: a safe one can be ticked, any other is locked with what the check found. With `defer`,
+/// a clone or worktree isn't checked here, as there may be dozens and a check takes seconds: it comes back locked
+/// ("Checking git…", `to_check`) for a client that asks `POST /api/workspaces/clean/check` for each and unlocks it
+/// when safe. Any other client leaves it locked.
+async fn git_checked(state: &AppState, items: Vec<Item>, defer: bool) -> Vec<Item> {
     let projects = projects(state);
     let storage = state.cfg.storage_dir.clone();
-    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE));
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(crate::git_check::CHECKS_AT_ONCE));
     let mut set = tokio::task::JoinSet::new();
-    for (n, i) in items.iter().enumerate() {
-        if !matches!(i.kind, "clone" | "worktree") || !i.blocked.is_empty() {
+    let mut items = items;
+    for (n, i) in items.iter_mut().enumerate() {
+        let scratch = i.scratch_git.then(|| i.rel.strip_prefix("scratch/").unwrap_or_default().to_string());
+        if scratch.is_none() && (!matches!(i.kind, "clone" | "worktree") || !i.blocked.is_empty()) {
+            continue;
+        }
+        if defer && scratch.is_none() {
+            (i.blocked, i.ticked, i.to_check) = ("Checking git…".into(), false, true);
             continue;
         }
         let (storage, agent, name, projects, gate) = (storage.clone(), i.agent.clone(), i.name.clone(), projects.get(&i.agent).cloned().unwrap_or_default(), gate.clone());
         set.spawn(async move {
             let _turn = gate.acquire().await;
-            (n, crate::git_check::run(&storage, &agent, &name, &projects).await)
+            let c = match scratch {
+                Some(entry) => crate::git_check::scratch(&storage, &agent, &entry).await,
+                None => crate::git_check::run(&storage, &agent, &name, &projects).await,
+            };
+            (n, c)
         });
     }
-    let mut items = items;
     while let Some(Ok((n, c))) = set.join_next().await {
         let i = &mut items[n];
         i.warning.clear();
-        if c.state == "safe" {
+        if i.scratch_git && c.state == "safe" {
+            // `ticketed` then ticks it by its ticket, as any other scratch entry.
+            (i.blocked, i.note, i.ticked) = (String::new(), c.lines.join(" · "), true);
+        } else if c.state == "safe" {
             (i.label, i.note) = (String::new(), c.lines.join(" · "));
         } else {
-            (i.blocked, i.note, i.ticked) = (c.lines.join(" · "), String::new(), false);
+            (i.blocked, i.note, i.ticked, i.ignored, i.doubt) = (c.lines.join(" · "), String::new(), false, c.ignored, c.state == "unknown");
         }
     }
     items
@@ -332,6 +377,15 @@ pub struct CleanBody {
     agent: Option<String>,
     /// The listed items the user ticked.
     paths: Vec<PathBuf>,
+    /// Clones the user chose to delete anyway, each with the ignored files the confirmation listed.
+    #[serde(default)]
+    anyway: Vec<Anyway>,
+}
+
+#[derive(Deserialize)]
+pub struct Anyway {
+    path: PathBuf,
+    ignored: Vec<String>,
 }
 
 /// `POST /api/workspaces/clean`: removes the items the user ticked in Clean (`agent`) or Clean all, each checked
@@ -350,7 +404,7 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
     let rt = tokio::runtime::Handle::current();
     let log = tokio::task::spawn_blocking(move || {
         let storage = &st.cfg.storage_dir;
-        let root = storage.canonicalize().unwrap_or_default();
+        let root = storage.canonical().unwrap_or_default();
         let projects = projects(&st);
         let mains = |id: &str| main_clones(&root.join(id), projects.get(id).map(Vec::as_slice).unwrap_or_default());
         let busy = busy_check(&st);
@@ -364,19 +418,26 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
                 }
                 Ok((id, _)) if b.agent.as_ref().is_some_and(|a| *a != id) => log.skipped.push(skip(&id, "", "another agent's")),
                 Ok((id, rel)) => {
-                    // A clone goes only when the git check, run again now, says it is safe.
-                    if !rel.contains('/') && path.join(".git").symlink_metadata().is_ok() {
-                        let c = rt.block_on(crate::git_check::run(storage, &id, &rel, projects.get(&id).map(Vec::as_slice).unwrap_or_default()));
-                        if c.state != "safe" {
-                            log.skipped.push(skip(&id, &rel, &format!("kept: {}", c.lines.join(" · "))));
-                            show(&st, &log);
-                            continue;
-                        }
+                    // A clone, or a scratch entry with repos in it, goes only when the git check, run again now, says it is safe.
+                    let entry = rel.strip_prefix("scratch/").filter(|e| !e.contains('/') && holds_git(&path));
+                    let c = if let Some(entry) = entry {
+                        Some(rt.block_on(crate::git_check::scratch(storage, &id, entry)))
+                    } else if !rel.contains('/') && path.join(".git").symlink_metadata().is_ok() {
+                        Some(rt.block_on(crate::git_check::run(storage, &id, &rel, projects.get(&id).map(Vec::as_slice).unwrap_or_default())))
+                    } else {
+                        None
+                    };
+                    // Delete anyway: only ignored files keep it, every one of them in the list the user confirmed.
+                    let confirmed = |c: &crate::git_check::GitCheck| !c.ignored.is_empty() && b.anyway.iter().any(|a| a.path == path && c.ignored.iter().all(|f| a.ignored.contains(f)));
+                    if let Some(c) = c.filter(|c| c.state != "safe" && !confirmed(c)) {
+                        log.skipped.push(skip(&id, &rel, &format!("kept: {}", c.lines.join(" · "))));
+                        show(&st, &log);
+                        continue;
                     }
                     let bytes = size(&path);
                     let command = rm_command(&path);
-                    let error = if busy(&id) { Some("agent started working".into()) } else { remove_item(&root, &path).err() };
-                    log.push(Line { agent: id, path, rel, bytes: if error.is_none() { bytes } else { 0 }, error, command, done: String::new() });
+                    let (error, bytes) = if busy(&id) { (Some("agent started working".into()), 0) } else { removed(remove_item(&root, &path), &path, bytes) };
+                    log.push(Line { agent: id, path, rel, bytes, error, command, done: String::new() });
                 }
             }
             show(&st, &log);
@@ -433,12 +494,13 @@ pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str
         let busy = busy_check(&st);
         let p = plan(storage, only.as_deref(), &busy, SystemTime::now(), idle);
         let mut p = untracked(&rt, p);
+        let git = |id: &str, entry: &str| rt.block_on(crate::git_check::scratch(storage, id, entry));
         let repos = std::cell::RefCell::new(HashMap::new());
         let tickets = |id: &str, n: u64| {
             let repo = repos.borrow_mut().entry(id.to_string()).or_insert_with(|| rt.block_on(main_repo(&st, id))).clone();
             repo.map_or(Ticket::Unknown, |r| rt.block_on(ticket(&st, &r, n)))
         };
-        plan_scratch(storage, only.as_deref(), &busy, SystemTime::now(), &tickets, &mut p);
+        plan_scratch(storage, only.as_deref(), &busy, SystemTime::now(), &tickets, &git, &mut p);
         let what = what.unwrap_or_default();
         let mut log = Log { at: Some(Local::now()), what: what.into(), title: format!("{what}…"), running: true, skipped: p.skipped, ..Default::default() };
         let show = |log: &Log| {
@@ -447,11 +509,8 @@ pub async fn run(state: &AppState, what: Option<&'static str>, only: Option<&str
             }
         };
         show(&log);
-        let root = storage.canonicalize().unwrap_or_default();
-        apply(&root, p.folders, &busy, &mut |l| {
-            log.push(l);
-            show(&log);
-        });
+        let root = storage.canonical().unwrap_or_default();
+        apply(&root, p.folders, &busy, &git, &mut log, &show);
         log.running = false;
         log.title = what.into();
         show(&log);
@@ -484,13 +543,14 @@ pub async fn scheduler(state: AppState) {
     let mut tick = tokio::time::interval(EVERY);
     loop {
         tick.tick().await;
+        crate::updater::sweep_set_aside();
         run(&state, Some("Daily sweep"), None, IDLE).await;
     }
 }
 
 /// The workspaces' top-level items in `storage` (or only `only`'s), for Clean: biggest first within each.
 pub fn listing(storage: &Path, only: Option<&str>, projects: &dyn Fn(&str) -> Vec<String>, busy: &dyn Fn(&str) -> bool) -> Vec<Item> {
-    let Ok(root) = storage.canonicalize() else { return vec![] };
+    let Ok(root) = storage.canonical() else { return vec![] };
     let mut out = vec![];
     for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
         let id = e.file_name().to_string_lossy().to_string();
@@ -541,12 +601,12 @@ pub fn listing(storage: &Path, only: Option<&str>, projects: &dyn Fn(&str) -> Ve
             if working {
                 (i.blocked, i.ticked) = ("Working".into(), false);
             } else if holds_git(&e.path()) {
-                (i.blocked, i.ticked) = ("Holds a git clone: move it or delete it by hand".into(), false);
+                (i.blocked, i.ticked, i.scratch_git) = ("Holds a git clone: not checked".into(), false, true);
             }
             items.push(i);
         }
         for path in test_output_in(&ws.join("notes")) {
-            let rel = path.strip_prefix(&ws).unwrap_or(&path).to_string_lossy().to_string();
+            let rel = crate::sys::forward_slashes(path.strip_prefix(&ws).unwrap_or(&path));
             let mut i = item(&id, rel, path);
             i.name = i.rel.clone();
             (i.label, i.ticked) = ("test output".into(), true);
@@ -669,9 +729,8 @@ fn holds_git(path: &Path) -> bool {
 /// (`cp -p`, `tar x`) still has a ctime of the day it arrived.
 fn changed_of(path: &Path) -> SystemTime {
     fn ctime(path: &Path) -> SystemTime {
-        use std::os::unix::fs::MetadataExt;
         let Ok(m) = path.symlink_metadata() else { return SystemTime::UNIX_EPOCH };
-        let own = SystemTime::UNIX_EPOCH + Duration::new(m.ctime().max(0) as u64, m.ctime_nsec().clamp(0, 999_999_999) as u32);
+        let own = crate::sys::ctime(&m);
         if !m.is_dir() {
             return own;
         }
@@ -701,20 +760,28 @@ fn test_output_in(notes: &Path) -> Vec<PathBuf> {
 
 /// Adds to `p` what the sweep removes from `scratch/` and `notes/` as of `now`: `scratch/<n>` once `ticket` says
 /// `n` is closed or merged, other `scratch/` entries (and `scratch/<n>` of an unknown `n`) and test output in
-/// `notes/` once unchanged for `TEST_IDLE`. Workspaces of agents `busy` names are skipped.
-fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, ticket: &dyn Fn(&str, u64) -> Ticket, p: &mut Plan) {
-    let Ok(root) = storage.canonicalize() else { return };
+/// `notes/` once unchanged for `TEST_IDLE`; a `scratch/` entry with git repos in it only when `git` (agent, entry)
+/// says it is safe. Workspaces of agents `busy` names are skipped.
+fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, ticket: &dyn Fn(&str, u64) -> Ticket, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, p: &mut Plan) {
+    let Ok(root) = storage.canonical() else { return };
     for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
         let id = e.file_name().to_string_lossy().to_string();
         if id.starts_with('.') || id.contains(char::is_control) || only.is_some_and(|o| o != id) || !e.file_type().is_ok_and(|t| t.is_dir()) || busy(&id) {
             continue;
         }
         let ws = e.path();
-        let rel = |path: &Path| path.strip_prefix(&ws).unwrap_or(path).to_string_lossy().to_string();
+        let rel = |path: &Path| crate::sys::forward_slashes(path.strip_prefix(&ws).unwrap_or(path));
+        // A scratch entry with repos in it is planned only when the git check finds nothing to lose.
+        let go = |path: PathBuf, changed: SystemTime, p: &mut Plan| {
+            match scratch_kept(&id, &path, git) {
+                Some(why) => p.skipped.push(skip(&id, &rel(&path), &why)),
+                None => folder(&root, &id, &rel(&path), path, changed, p),
+            }
+        };
         let old = |path: PathBuf, p: &mut Plan| {
             let changed = changed_of(&path);
             if now.duration_since(changed).unwrap_or_default() >= TEST_IDLE {
-                folder(&root, &id, &rel(&path), path, changed, p);
+                go(path, changed, p);
             } else {
                 p.skipped.push(skip(&id, &rel(&path), "younger than 7 days"));
             }
@@ -725,17 +792,13 @@ fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool,
                 p.skipped.push(skip(&id, &rel(&path), "symlink"));
                 continue;
             }
-            if holds_git(&path) {
-                p.skipped.push(skip(&id, &rel(&path), "holds a git clone"));
-                continue;
-            }
             match ticket_number(&name).map(|n| (n, ticket(&id, n))) {
                 Some((n, Ticket::Open)) => p.skipped.push(skip(&id, &rel(&path), &format!("#{n} is open"))),
                 // A day unchanged too: the number may belong to another project's ticket.
                 Some((_, t)) if t.done() => {
                     let changed = changed_of(&path);
                     if now.duration_since(changed).unwrap_or_default() >= Duration::from_secs(24 * 60 * 60) {
-                        folder(&root, &id, &rel(&path), path, changed, p);
+                        go(path, changed, p);
                     } else {
                         p.skipped.push(skip(&id, &rel(&path), "younger than 1 day"));
                     }
@@ -751,7 +814,7 @@ fn plan_scratch(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool,
 
 /// The folders in `rel` inside one of agent `id`'s main clones, all unticked, biggest first.
 fn inside(storage: &Path, id: &str, rel: &str, projects: &[String], busy: bool) -> Result<Vec<Item>, String> {
-    let root = storage.canonicalize().map_err(|e| e.to_string())?;
+    let root = storage.canonical().map_err(|e| e.to_string())?;
     let dir = root.join(id).join(rel);
     let mains = main_clones(&root.join(id), projects);
     if !mains.contains_key(rel.split('/').next().unwrap_or_default()) {
@@ -791,7 +854,7 @@ fn item(agent: &str, rel: String, path: PathBuf) -> Item {
         Some(m) if m.is_dir() => match path.join(".git").symlink_metadata() {
             Ok(g) if g.is_dir() => "clone",
             Ok(_) => "worktree",
-            Err(_) if is_build(&path) => "build",
+            Err(_) if is_build(&path, true) => "build",
             Err(_) => "folder",
         },
         _ => "file",
@@ -813,18 +876,23 @@ fn item(agent: &str, rel: String, path: PathBuf) -> Item {
         ticked: !link,
         blocked: if link { "symlink".into() } else { String::new() },
         opens: false,
+        to_check: false,
+        doubt: false,
+        ignored: vec![],
+        scratch_git: false,
     }
 }
 
 /// The main clone of each of `projects` in `ws`, as folder name → project: a clone whose `.git/config` (read as a
 /// file, no git run) names a remote of that project. Of several, the one named after the project.
 pub(crate) fn main_clones(ws: &Path, projects: &[String]) -> HashMap<String, String> {
-    let last = |p: &str| p.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_string();
+    // A local origin on Windows may be written with backslashes (`C:\dev\loft`).
+    let last = |p: &str| p.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default().to_string();
     let mut found: Vec<(String, String)> = vec![];
     for (name, dir) in subdirs(ws) {
         let Ok(config) = std::fs::read_to_string(dir.join(".git/config")) else { continue };
         let urls = config.lines().filter_map(|l| l.trim().strip_prefix("url")?.trim().strip_prefix('=').map(str::trim));
-        let repos: Vec<String> = urls.map(|u| last(u.trim_end_matches('/').trim_end_matches(".git")).rsplit(':').next().unwrap_or_default().to_string()).collect();
+        let repos: Vec<String> = urls.map(|u| last(u.trim_end_matches(['/', '\\']).trim_end_matches(".git")).rsplit(':').next().unwrap_or_default().to_string()).collect();
         if let Some(p) = projects.iter().find(|p| repos.contains(&last(p))) {
             found.push((name, p.clone()));
         }
@@ -860,7 +928,7 @@ fn check(root: &Path, path: &Path, mains: &dyn Fn(&str) -> HashMap<String, Strin
     }
     // APFS finds a name whatever its case or Unicode form (`.GIT` is `.git`, `LOFT` is `loft`), so the names
     // below are compared only once the path is spelled as it is on disk.
-    if p.canonicalize().ok().as_deref() != Some(p.as_path()) {
+    if p.canonical().ok().as_deref() != Some(p.as_path()) {
         return Err("not the name on disk");
     }
     if parts.contains(&".git") {
@@ -875,7 +943,6 @@ fn check(root: &Path, path: &Path, mains: &dyn Fn(&str) -> HashMap<String, Strin
         (2, _) => Ok(()),
         (_, true) if p.is_dir() => Ok(()),
         (_, true) => Err("not a folder"),
-        (3, false) if parts[1] == "scratch" && holds_git(&p) => Err("holds a git clone"),
         (3, false) if parts[1] == "scratch" => Ok(()),
         (_, false) if parts[1] == "notes" && is_test_output(&p) => Ok(()),
         (_, false) => Err("not inside a main clone"),
@@ -885,7 +952,7 @@ fn check(root: &Path, path: &Path, mains: &dyn Fn(&str) -> HashMap<String, Strin
 
 /// The agent and `rel` a path names, for the log, whatever it is.
 fn split(root: &Path, path: &Path) -> (String, String) {
-    let rest = path.strip_prefix(root).unwrap_or(path).to_string_lossy().to_string();
+    let rest = crate::sys::forward_slashes(path.strip_prefix(root).unwrap_or(path));
     let (a, r) = rest.split_once('/').unwrap_or((&rest, ""));
     (a.into(), r.into())
 }
@@ -902,7 +969,7 @@ fn remove_item(root: &Path, path: &Path) -> Result<(), String> {
 /// newest file is `idle` old, in workspaces of agents `busy` doesn't name.
 pub fn plan(storage: &Path, only: Option<&str>, busy: &dyn Fn(&str) -> bool, now: SystemTime, idle: Duration) -> Plan {
     let mut p = Plan::default();
-    let Ok(root) = storage.canonicalize() else { return p };
+    let Ok(root) = storage.canonical() else { return p };
     for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
         let id = e.file_name().to_string_lossy().to_string();
         // `.agent-files` and the like are Loft's; no agent's id has a control character.
@@ -939,6 +1006,19 @@ fn untracked(rt: &tokio::runtime::Handle, mut p: Plan) -> Plan {
     p
 }
 
+/// Why the sweep keeps `path` when it is a `scratch/` entry with git repos in it that `git` doesn't find safe; None
+/// for anything else.
+fn scratch_kept(id: &str, path: &Path, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck) -> Option<String> {
+    // `<workspace id>/scratch/<entry>`.
+    let in_scratch = path.parent().is_some_and(|s| s.file_name().is_some_and(|n| n == "scratch") && s.parent().and_then(Path::file_name).is_some_and(|n| n == id));
+    if !in_scratch || !holds_git(path) {
+        return None;
+    }
+    let Some(entry) = path.file_name().and_then(|n| n.to_str()) else { return Some("holds a git clone".into()) };
+    let c = git(id, entry);
+    (c.state != "safe").then(|| format!("kept: {}", c.lines.join(" · ")))
+}
+
 fn skip(agent: &str, rel: &str, reason: &str) -> Skip {
     Skip { agent: one_line(agent), rel: one_line(rel), reason: reason.into() }
 }
@@ -958,7 +1038,7 @@ fn one_line(s: &str) -> String {
 }
 
 fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, p: &mut Plan) {
-    let rel = |path: &Path| path.strip_prefix(ws).unwrap_or(path).to_string_lossy().to_string();
+    let rel = |path: &Path| crate::sys::forward_slashes(path.strip_prefix(ws).unwrap_or(path));
     let mut clones = vec![];
     find_clones(ws, DEPTH, &mut clones);
     let shared = ws.join(".cargo-build");
@@ -1012,7 +1092,7 @@ fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, 
 
 /// Adds `path` to the plan when it is a real directory inside `root`.
 fn folder(root: &Path, id: &str, rel: &str, path: PathBuf, changed: SystemTime, p: &mut Plan) {
-    if !path.canonicalize().is_ok_and(|c| c.starts_with(root)) {
+    if !path.canonical().is_ok_and(|c| c.starts_with(root)) {
         p.skipped.push(skip(id, rel, "outside agent-local-storage"));
         return;
     }
@@ -1027,11 +1107,11 @@ fn trim_deps(root: &Path, id: &str, shared: &Path, mut total: u64, now: SystemTi
     let mut old = vec![];
     for (_, deps) in subdirs(shared).flat_map(|(_, profile)| subdirs(&profile).collect::<Vec<_>>()).filter(|(name, _)| name == "deps") {
         for e in std::fs::read_dir(&deps).into_iter().flatten().flatten() {
-            let Ok(m) = e.path().symlink_metadata() else { continue };
-            let Ok(t) = m.modified() else { continue };
+            let Ok(s) = crate::sys::stat(&e.path()) else { continue };
+            let Some(t) = s.modified else { continue };
             // A file with another link frees nothing (cargo links each binary into its profile too), so it stays.
-            if m.is_file() && m.nlink() == 1 && now.duration_since(t).unwrap_or_default() >= DEPS_OLD {
-                old.push((t, deps.clone(), e.path(), m.blocks() * 512));
+            if s.file && s.links == 1 && now.duration_since(t).unwrap_or_default() >= DEPS_OLD {
+                old.push((t, deps.clone(), e.path(), s.bytes));
             }
         }
     }
@@ -1057,7 +1137,7 @@ fn trim_deps(root: &Path, id: &str, shared: &Path, mut total: u64, now: SystemTi
         f.files.push((file, bytes));
     }
     for f in by_dir {
-        if f.path.canonicalize().is_ok_and(|c| c.starts_with(root)) {
+        if f.path.canonical().is_ok_and(|c| c.starts_with(root)) {
             p.folders.push(f);
         } else {
             p.skipped.push(skip(id, &f.rel, "outside agent-local-storage"));
@@ -1073,9 +1153,10 @@ fn rm_command(path: &Path) -> String {
 
 /// `path` quoted for the shell when it needs to be, on one line.
 fn quoted(path: &Path) -> String {
-    let p = path.to_string_lossy();
+    // Git Bash takes `C:/…` as it is.
+    let p = crate::sys::forward_slashes(path);
     if p.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+@".contains(c)) {
-        p.into()
+        p
     } else if p.chars().any(char::is_control) {
         format!("$'{}'", one_line(&p.replace('\\', "\\\\").replace('\'', "\\'")))
     } else {
@@ -1083,28 +1164,44 @@ fn quoted(path: &Path) -> String {
     }
 }
 
-/// Removes the folders (or only their planned files), reporting each as it goes; an agent that started working
-/// keeps its.
-fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, line: &mut dyn FnMut(Line)) {
+/// Removes the folders (or only their planned files) into `log`, showing it after each; an agent that started
+/// working keeps its, and a `scratch/` entry with git repos in it goes only when `git` (agent, entry), asked just
+/// before, still finds nothing to lose.
+fn apply(root: &Path, folders: Vec<Folder>, busy: &dyn Fn(&str) -> bool, git: &dyn Fn(&str, &str) -> crate::git_check::GitCheck, log: &mut Log, show: &dyn Fn(&Log)) {
     for f in folders {
         let (error, bytes, done) = if !f.files.is_empty() {
             let (e, b) = trim(root, &f, busy);
             (e, b, "Trimmed old build files in".into())
         } else if busy(&f.agent) {
             (Some("agent started working".into()), 0, String::new())
+        } else if let Some(why) = scratch_kept(&f.agent, &f.path, git) {
+            log.skipped.push(skip(&f.agent, &f.rel, &why));
+            show(log);
+            continue;
         } else {
-            let e = remove(root, &f.path).err();
-            let b = if e.is_none() { f.bytes } else { 0 };
+            let (e, b) = removed(remove(root, &f.path), &f.path, f.bytes);
             (e, b, String::new())
         };
-        line(Line { agent: f.agent, path: f.path, rel: f.rel, bytes, error, command: f.command, done });
+        log.push(Line { agent: f.agent, path: f.path, rel: f.rel, bytes, error, command: f.command, done });
+        show(log);
+    }
+}
+
+/// A removal's error and what it freed of `bytes`: all of it, or what went before it stopped (on Windows, all but
+/// the files in use).
+fn removed(r: Result<(), String>, path: &Path, bytes: u64) -> (Option<String>, u64) {
+    match r {
+        Ok(()) => (None, bytes),
+        Err(e) if path.symlink_metadata().is_ok() => (Some(e), bytes.saturating_sub(du(path).0)),
+        Err(e) => (Some(e), 0),
     }
 }
 
 /// Removes a trim's files one by one, asking `busy` before each, and skips one already gone. Stops when the
-/// agent starts a run or a removal fails, and says why; answers what it freed either way.
+/// agent starts a run; a file that can't be removed (in use on Windows) is left for the next run and the others
+/// still go. Says why it stopped or what it left, and answers what it freed either way.
 fn trim(root: &Path, f: &Folder, busy: &dyn Fn(&str) -> bool) -> (Option<String>, u64) {
-    let mut freed = 0;
+    let (mut freed, mut left) = (0, None);
     for (file, bytes) in &f.files {
         if busy(&f.agent) {
             return (Some("agent started working".into()), freed);
@@ -1112,10 +1209,12 @@ fn trim(root: &Path, f: &Folder, busy: &dyn Fn(&str) -> bool) -> (Option<String>
         match remove_under(root, file) {
             Ok(()) => freed += bytes,
             Err(_) if file.symlink_metadata().is_err() => {}
-            Err(e) => return (Some(e), freed),
+            Err(e) => {
+                left.get_or_insert(e);
+            }
         }
     }
-    (None, freed)
+    (left, freed)
 }
 
 /// Real (not symlinked) directories, never a dotfile one.
@@ -1135,13 +1234,14 @@ fn find_clones(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         return;
     }
     for (_, path) in subdirs(dir) {
-        if !is_build(&path) {
+        if !is_build(&path, true) {
             find_clones(&path, depth - 1, out);
         }
     }
 }
 
-/// One kind of build output: a `folder` (a name, or a path like `ios/build`) and the `markers` that must sit
+/// One kind of build output: a `folder` (a name, or a path like `ios/build`; a name with a `*`, like `*.tsbuildinfo`,
+/// names files instead, never a folder) and the `markers` that must sit
 /// beside it, in the folder's parent (a `*` matches any run of characters: `*.csproj`, `requirements*.txt`). A folder is build output
 /// only when one marker is there, so a `build/` or `bin/` that is somebody's real files stays. No markers means
 /// the name never holds anything but rebuildable files.
@@ -1167,6 +1267,9 @@ const RULES: &[Rule] = &[
     // Node, Next.js, Nuxt, Expo
     rule("node_modules", &[]),
     rule(".next", &["package.json"]),
+    rule("dist", &["package.json"]),
+    // TypeScript's incremental build state, a file
+    rule("*.tsbuildinfo", &[]),
     rule(".nuxt", &["package.json"]),
     rule(".expo", &["app.json", "package.json"]),
     // .NET
@@ -1196,38 +1299,55 @@ const RULES: &[Rule] = &[
 ];
 
 impl Rule {
-    /// Whether `path` is the folder this rule names, with a marker beside it.
-    fn matches(&self, path: &Path) -> bool {
+    /// Whether `path` is the folder (`dir`) or the file this rule names, with a marker beside it. A plain name is
+    /// only ever a folder, so a file called `dist` or `target` is somebody's file.
+    fn matches(&self, path: &Path, dir: bool) -> bool {
+        if self.folder.contains('*') == dir {
+            return false;
+        }
         let Some(base) = path.ancestors().nth(self.folder.split('/').count()) else { return false };
-        path.ends_with(self.folder) && (self.markers.is_empty() || self.markers.iter().any(|m| has_marker(base, m)))
+        let named = if self.folder.contains('*') { path.file_name().is_some_and(|n| glob(self.folder, &n.to_string_lossy())) } else { path.ends_with(self.folder) };
+        named && (self.markers.is_empty() || self.markers.iter().any(|m| has_marker(base, m)))
+    }
+}
+
+/// Whether `name` matches `pattern`, whose one `*` matches any run of characters.
+fn glob(pattern: &str, name: &str) -> bool {
+    match pattern.split_once('*') {
+        Some((start, end)) => name.len() >= start.len() + end.len() && name.starts_with(start) && name.ends_with(end),
+        None => name == pattern,
     }
 }
 
 fn has_marker(dir: &Path, marker: &str) -> bool {
-    match marker.split_once('*') {
-        Some((start, end)) => std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
-            let n = e.file_name().to_string_lossy().to_string();
-            n.len() >= start.len() + end.len() && n.starts_with(start) && n.ends_with(end)
-        }),
-        None => dir.join(marker).exists(),
+    if marker.contains('*') {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| glob(marker, &e.file_name().to_string_lossy()))
+    } else {
+        dir.join(marker).exists()
     }
 }
 
-/// Whether `path` is build output.
-fn is_build(path: &Path) -> bool {
-    RULES.iter().any(|r| r.matches(path))
+/// Whether `path`, a folder (`dir`) or a file, is build output.
+pub(crate) fn is_build(path: &Path, dir: bool) -> bool {
+    RULES.iter().any(|r| r.matches(path, dir))
 }
 
-/// Collects the clone's build folders and the symlinked ones it leaves, stopping at nested clones.
+/// Collects the clone's build folders (and build files, like `*.tsbuildinfo`) and the symlinked ones it leaves,
+/// stopping at nested clones.
 fn walk(dir: &Path, builds: &mut Vec<PathBuf>, links: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         // Not followed: a symlink's own metadata.
         let Ok(meta) = e.metadata() else { continue };
         let path = e.path();
-        let build = is_build(&path);
+        // A symlink is judged as a folder: one named like a build folder is reported, never followed.
+        let build = is_build(&path, !meta.is_file());
         if meta.is_symlink() && build {
             links.push(path.clone());
+        }
+        if meta.is_file() && build {
+            builds.push(path);
+            continue;
         }
         if !meta.is_dir() || name == ".git" {
             continue;
@@ -1245,7 +1365,7 @@ fn remove(root: &Path, path: &Path) -> Result<(), String> {
     if !path.symlink_metadata().is_ok_and(|m| m.is_dir() || m.is_file()) {
         return Err("no longer there".into());
     }
-    if !path.canonicalize().is_ok_and(|p| p.starts_with(root)) {
+    if !path.canonical().is_ok_and(|p| p.starts_with(root)) {
         return Err("outside agent-local-storage".into());
     }
     remove_under(root, path)
@@ -1254,6 +1374,7 @@ fn remove(root: &Path, path: &Path) -> Result<(), String> {
 /// Removes `path`, a file or a folder and all in it, through folder handles opened from `root` down, none of
 /// them through a symlink: a folder on the way swapped for a symlink after the checks fails the removal instead
 /// of leading it outside `root`. Symlinks inside go, not what they point at.
+#[cfg(unix)]
 fn remove_under(root: &Path, path: &Path) -> Result<(), String> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -1274,7 +1395,148 @@ fn remove_under(root: &Path, path: &Path) -> Result<(), String> {
     remove_at(&dir, last)
 }
 
+/// On Windows, each folder from `root` down is held open without delete sharing, so it can't be renamed or swapped
+/// for a junction or symlink while the removal works below it, and nothing is opened through a link: a link inside
+/// goes, not what it points at. A file in use is left with the rest removed, and tried again on the next run; a
+/// read-only one (git's objects) goes.
+#[cfg(windows)]
+fn remove_under(root: &Path, path: &Path) -> Result<(), String> {
+    let rest = path.strip_prefix(root).map_err(|_| "outside agent-local-storage")?;
+    let names = rest
+        .components()
+        .map(|c| match c {
+            Component::Normal(s) => Ok(s),
+            _ => Err("not a plain path"),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (last, parents) = names.split_last().ok_or("not in a workspace")?;
+    let mut dir = root.to_path_buf();
+    let mut held = vec![win::hold(&dir)?];
+    for n in parents {
+        dir.push(n);
+        held.push(win::hold(&dir)?);
+    }
+    let mut left = win::Left::default();
+    win::remove(&dir.join(last), &mut left);
+    drop(held);
+    left.result()
+}
+
+/// Windows' file handles for the sweep: folders held, files' link counts, removals that skip what's in use.
+#[cfg(windows)]
+mod win {
+    use std::fs::File;
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem as fs;
+
+    /// What a removal left: how many entries, and the first one with its error.
+    #[derive(Default)]
+    pub struct Left {
+        count: usize,
+        first: Option<String>,
+    }
+
+    impl Left {
+        fn add(&mut self, path: &Path, e: std::io::Error) {
+            self.count += 1;
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            self.first.get_or_insert_with(|| format!("{name}: {e}"));
+        }
+
+        /// Ok when nothing was left; otherwise what, for the log.
+        pub fn result(self) -> Result<(), String> {
+            match self.first {
+                None => Ok(()),
+                Some(f) if self.count == 1 => Err(format!("left for the next run: {f}")),
+                Some(f) => Err(format!("{} left for the next run, like {f}", self.count)),
+            }
+        }
+    }
+
+    /// `path` as itself, never what a link points at.
+    fn open(path: &Path, access: u32, share: u32) -> std::io::Result<File> {
+        std::fs::OpenOptions::new()
+            .access_mode(access | fs::SYNCHRONIZE)
+            .share_mode(share)
+            .custom_flags(fs::FILE_FLAG_OPEN_REPARSE_POINT | fs::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+
+    fn is_folder(attrs: u32) -> bool {
+        attrs & fs::FILE_ATTRIBUTE_DIRECTORY != 0 && attrs & fs::FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }
+
+    /// The real folder `dir`, held open so that until the handle closes nobody can rename it, remove it or put a
+    /// link in its place (reading its list counts for sharing; a process's working folder doesn't stop it).
+    pub fn hold(dir: &Path) -> Result<File, String> {
+        let f = open(dir, fs::FILE_LIST_DIRECTORY | fs::FILE_READ_ATTRIBUTES, fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE).map_err(|e| e.to_string())?;
+        match crate::sys::file_info(f.as_raw_handle()) {
+            Some(i) if is_folder(i.dwFileAttributes) => Ok(f),
+            Some(_) => Err("symlink".into()),
+            None => Err(std::io::Error::last_os_error().to_string()),
+        }
+    }
+
+    /// Removes `path`, a folder with all in it or anything else as it is, going on past what can't be removed.
+    /// The handle it's removed through also holds a folder while its entries go.
+    pub fn remove(path: &Path, left: &mut Left) {
+        let access = fs::DELETE | fs::FILE_READ_ATTRIBUTES | fs::FILE_WRITE_ATTRIBUTES;
+        let f = match open(path, access, fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE) {
+            Ok(f) => f,
+            Err(e) => return left.add(path, e),
+        };
+        let Some(info) = crate::sys::file_info(f.as_raw_handle()) else { return left.add(path, std::io::Error::last_os_error()) };
+        if is_folder(info.dwFileAttributes) {
+            let before = left.count;
+            match std::fs::read_dir(path).and_then(|d| d.map(|e| e.map(|e| e.path())).collect::<Result<Vec<_>, _>>()) {
+                Ok(entries) => entries.iter().for_each(|e| remove(e, left)),
+                Err(e) => left.add(path, e),
+            }
+            if left.count > before {
+                return;
+            }
+        }
+        if let Err(e) = delete(&f, info.dwFileAttributes) {
+            left.add(path, e);
+        }
+    }
+
+    /// Marks an open file or empty folder for deletion. POSIX deletion takes the name away now, even while another
+    /// process has the file open (sharing deletion), so its folder can go next, and it ignores the read-only
+    /// attribute; where it isn't supported (FAT), the attribute is cleared and the name goes when the handle closes.
+    fn delete(f: &File, attrs: u32) -> std::io::Result<()> {
+        let h = f.as_raw_handle() as HANDLE;
+        let set = |class, info: *const std::ffi::c_void, size: usize| {
+            // SAFETY: an open handle and `size` bytes of the info `class` names.
+            unsafe { fs::SetFileInformationByHandle(h, class, info, size as u32) != 0 }
+        };
+        let flags = fs::FILE_DISPOSITION_FLAG_DELETE | fs::FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | fs::FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
+        let ex = fs::FILE_DISPOSITION_INFO_EX { Flags: flags };
+        if set(fs::FileDispositionInfoEx, (&raw const ex).cast(), size_of_val(&ex)) {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        if !matches!(e.raw_os_error().map(|c| c as u32), Some(ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION)) {
+            return Err(e);
+        }
+        if attrs & fs::FILE_ATTRIBUTE_READONLY != 0 {
+            let rest = attrs & !fs::FILE_ATTRIBUTE_READONLY;
+            // Zero times stay as they are; zero attributes would too, so a file with none left is "normal".
+            let mut basic: fs::FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+            basic.FileAttributes = if rest == 0 { fs::FILE_ATTRIBUTE_NORMAL } else { rest };
+            if !set(fs::FileBasicInfo, (&raw const basic).cast(), size_of_val(&basic)) {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        let old = fs::FILE_DISPOSITION_INFO { DeleteFile: true };
+        if set(fs::FileDispositionInfo, (&raw const old).cast(), size_of_val(&old)) { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    }
+}
+
 /// The folder `name` in `dir`, opened without following a symlink.
+#[cfg(unix)]
 fn open_dir(dir: libc::c_int, name: &std::ffi::CStr) -> Result<OwnedFd, String> {
     // SAFETY: a valid C string; the fd is owned from here on.
     let fd = unsafe { libc::openat(dir, name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
@@ -1285,6 +1547,7 @@ fn open_dir(dir: libc::c_int, name: &std::ffi::CStr) -> Result<OwnedFd, String> 
 }
 
 /// Removes `name` in `dir`: a folder with all in it, or anything else as it is.
+#[cfg(unix)]
 fn remove_at(dir: &OwnedFd, name: &std::ffi::CStr) -> Result<(), String> {
     let last = || Err(std::io::Error::last_os_error().to_string());
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -1307,6 +1570,7 @@ fn remove_at(dir: &OwnedFd, name: &std::ffi::CStr) -> Result<(), String> {
 }
 
 /// The names in an open folder, but `.` and `..`.
+#[cfg(unix)]
 fn entries(dir: &OwnedFd) -> Result<Vec<std::ffi::CString>, String> {
     // SAFETY: `fdopendir` takes its own copy of the fd, closed by `closedir`.
     let d = unsafe { libc::fdopendir(libc::dup(dir.as_raw_fd())) };
@@ -1363,31 +1627,35 @@ fn du(path: &Path) -> (u64, Option<SystemTime>) {
 }
 
 /// `du` of `path`, leaving each file with hard links in `links` by (device, inode): links seen, links it has, size.
+/// Each entry is looked at once, which on Windows is one open of it.
 fn du_in(path: &Path, links: &mut HashMap<(u64, u64), (u64, u64, u64)>) -> (u64, Option<SystemTime>) {
-    let Ok(meta) = path.symlink_metadata() else { return (0, None) };
-    let n = meta.blocks() * 512;
-    if !meta.is_dir() {
-        if meta.nlink() > 1 {
-            links.entry((meta.dev(), meta.ino())).or_insert((0, meta.nlink(), n)).0 += 1;
-            return (0, meta.modified().ok());
+    let Ok(s) = crate::sys::stat(path) else { return (0, None) };
+    if !s.dir {
+        if let (nlink @ 2.., Some(id)) = (s.links, s.id) {
+            links.entry(id).or_insert((0, nlink, s.bytes)).0 += 1;
+            return (0, s.modified);
         }
-        return (n, meta.modified().ok());
+        return (s.bytes, s.modified);
     }
-    std::fs::read_dir(path).into_iter().flatten().flatten().fold((n, None), |(n, newest), e| {
+    std::fs::read_dir(path).into_iter().flatten().flatten().fold((s.bytes, None), |(n, newest), e| {
         let (b, t) = du_in(&e.path(), links);
         (n + b, newest.max(t))
     })
 }
 
 #[cfg(test)]
+// Some of these use symlinks, file modes or shell commands, which are Unix only.
+#[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
 
     fn temp() -> PathBuf {
         let d = crate::testdir::for_this_test("sweep");
         fs::create_dir_all(&d).unwrap();
-        d.canonicalize().unwrap()
+        d.canonical().unwrap()
     }
 
     fn file(p: &Path) {
@@ -1397,7 +1665,7 @@ mod tests {
 
     fn git(dir: &Path, args: &[&str]) {
         fs::create_dir_all(dir).unwrap();
-        let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        let out = crate::sys::command("git").arg("-C").arg(dir).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
@@ -1428,8 +1696,13 @@ mod tests {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let p = untracked(rt.handle(), plan(storage, only, busy, now, idle));
         let mut log = Log { skipped: p.skipped, ..Default::default() };
-        apply(&storage.canonicalize().unwrap(), p.folders, busy, &mut |l| log.push(l));
+        apply(&storage.canonical().unwrap(), p.folders, busy, &no_git, &mut log, &|_| {});
         log
+    }
+
+    /// The git check for a sweep with no `scratch/` entry holding repos.
+    fn no_git(id: &str, entry: &str) -> crate::git_check::GitCheck {
+        unreachable!("no git check for {id}/scratch/{entry}")
     }
 
     impl Log {
@@ -1445,6 +1718,8 @@ mod tests {
         (".cargo-build", None),
         ("node_modules", None),
         (".next", Some("package.json")),
+        ("dist", Some("package.json")),
+        ("*.tsbuildinfo", None),
         (".nuxt", Some("package.json")),
         (".expo", Some("app.json")),
         (".expo", Some("package.json")),
@@ -1478,13 +1753,19 @@ mod tests {
         (".ruff_cache", None),
     ];
 
-    /// A clone holding `folder` (with a file in it) and, beside it, `marker`; whether a sweep removes the folder.
+    /// A clone holding `folder` (with a file in it; a file of that name for a `*` rule, in `web/`) and, beside it,
+    /// `marker`; whether a sweep removes the folder.
     fn swept(folder: &str, marker: Option<&str>) -> bool {
         let storage = temp();
         let clone = storage.join("agent/app");
         git(&clone, &["init", "-q"]);
         file(&clone.join("src/Program.cs"));
-        file(&clone.join(folder).join("out.bin"));
+        let folder = &folder.replace('*', "web/tsconfig");
+        if folder.contains("web/") {
+            file(&clone.join(folder));
+        } else {
+            file(&clone.join(folder).join("out.bin"));
+        }
         if let Some(m) = marker {
             let base = clone.join(folder).ancestors().nth(folder.split('/').count()).unwrap().to_path_buf();
             file(&base.join(m));
@@ -1532,6 +1813,43 @@ mod tests {
     }
 
     #[test]
+    fn a_build_file_git_tracks_is_kept() {
+        let storage = temp();
+        let clone = storage.join("agent/app");
+        git(&clone, &["init", "-q"]);
+        file(&clone.join("web/tsconfig.tsbuildinfo"));
+        file(&clone.join("web/old.tsbuildinfo"));
+        git(&clone, &["add", "web/tsconfig.tsbuildinfo"]);
+        let log = sweep(&storage, None, &|_| false, later(), IDLE);
+        assert!(clone.join("web/tsconfig.tsbuildinfo").exists());
+        assert!(log.skipped.contains(&skip("agent", "app/web/tsconfig.tsbuildinfo", "tracked by git")), "{:?}", log.skipped);
+        assert_eq!(log.removed_paths(), [clone.join("web/old.tsbuildinfo")]);
+    }
+
+    #[test]
+    fn a_file_named_like_a_folder_rule_is_kept() {
+        for (folder, marker) in CASES.iter().filter(|(f, _)| !f.contains('*')) {
+            let storage = temp();
+            let clone = storage.join("agent/app");
+            git(&clone, &["init", "-q"]);
+            file(&clone.join(folder));
+            if let Some(m) = marker {
+                file(&clone.join(folder).ancestors().nth(folder.split('/').count()).unwrap().join(m));
+            }
+            let log = sweep(&storage, None, &|_| false, later(), IDLE);
+            assert!(clone.join(folder).is_file(), "a file named {folder} beside {marker:?} should stay");
+            assert!(log.removed_paths().is_empty(), "{folder}: {:?}", log.removed_paths());
+        }
+        // And a folder named like a file rule is somebody's folder.
+        let storage = temp();
+        let clone = storage.join("agent/app");
+        git(&clone, &["init", "-q"]);
+        file(&clone.join("web/old.tsbuildinfo/notes.txt"));
+        sweep(&storage, None, &|_| false, later(), IDLE);
+        assert!(clone.join("web/old.tsbuildinfo/notes.txt").exists());
+    }
+
+    #[test]
     fn a_folder_in_a_clone_git_can_t_be_asked_about_is_kept() {
         let (storage, clone) = pods_clone();
         // A config key outside Check's allowlist: git isn't run.
@@ -1574,13 +1892,23 @@ mod tests {
         l.items
     }
 
+    /// What `POST /api/workspaces/clean/check` answers for `rel` of the agent.
+    async fn checked(st: &AppState, agent: &str, rel: &str) -> crate::git_check::GitCheck {
+        let projects = projects(st).remove(agent).unwrap_or_default();
+        crate::git_check::run(&st.cfg.storage_dir, agent, rel, &projects).await
+    }
+
     async fn folders_of(st: &AppState, agent: &str, rel: &str) -> Result<Vec<Item>, axum::http::StatusCode> {
         let q: axum::http::Uri = format!("/?agent={agent}&rel={rel}").parse().unwrap();
         folders(axum::extract::State(st.clone()), axum::extract::Query::try_from_uri(&q).unwrap()).await.map(|j| j.0.items).map_err(|e| e.0)
     }
 
     async fn clean_paths(st: &AppState, agent: Option<&str>, paths: Vec<PathBuf>) -> Log {
-        let axum::Json(l) = clean(axum::extract::State(st.clone()), axum::Json(CleanBody { agent: agent.map(Into::into), paths })).await;
+        clean_anyway(st, agent, paths, vec![]).await
+    }
+
+    async fn clean_anyway(st: &AppState, agent: Option<&str>, paths: Vec<PathBuf>, anyway: Vec<Anyway>) -> Log {
+        let axum::Json(l) = clean(axum::extract::State(st.clone()), axum::Json(CleanBody { agent: agent.map(Into::into), paths, anyway })).await;
         l
     }
 
@@ -1599,7 +1927,7 @@ mod tests {
         file(&ws.join(".cargo-build/debug/deps/x.rlib"));
         fs::write(ws.join("dev.log"), vec![b'x'; 5000]).unwrap();
         file(&ws.join("scratch/out.json"));
-        (a, ws.canonicalize().unwrap())
+        (a, ws.canonical().unwrap())
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1631,7 +1959,7 @@ mod tests {
         // Size, last change (the newest file), path and command.
         let log = by("dev.log");
         assert!(log.bytes >= 5000 && log.path == ws.join("dev.log") && log.rel == "dev.log", "{log:?}");
-        assert_eq!(log.command, format!("rm -rf {}", ws.join("dev.log").display()));
+        assert_eq!(log.command, rm_command(&ws.join("dev.log")));
         let age = Local::now() - by("scratch/out.json").changed;
         assert!(age.num_minutes() > 4 * 60 && age.num_minutes() < 6 * 60, "{age}");
         // Biggest first.
@@ -1649,7 +1977,7 @@ mod tests {
         file(&ws.join("wt1895/src/x.cs"));
         fs::write(ws.join("wt1895/.git"), "gitdir: ../api/.git/worktrees/wt1895\n").unwrap();
         file(&ws.join("scratch/out.json"));
-        let ws = ws.canonicalize().unwrap();
+        let ws = ws.canonical().unwrap();
 
         let items = preview_of(&st, Some(&a.id)).await;
         let by = |n: &str| items.iter().find(|i| i.name == n).unwrap();
@@ -1680,7 +2008,7 @@ mod tests {
             assert!(ws.join(kept).exists(), "{kept} removed");
         }
         assert!(l.freed_bytes >= 5000);
-        assert!(l.lines.iter().any(|x| x.rel == "dev.log" && x.command == format!("rm -rf {}", ws.join("dev.log").display())));
+        assert!(l.lines.iter().any(|x| x.rel == "dev.log" && x.command == rm_command(&ws.join("dev.log"))));
         // Unticked items can be ticked: notes goes when asked.
         let l = clean_paths(&st, Some(&a.id), vec![ws.join("notes")]).await;
         assert_eq!(l.removed, 1);
@@ -1702,7 +2030,7 @@ mod tests {
         assert!(top.iter().all(|i| !i.ticked && i.kind != "file"), "{top:?}");
         let inner = folders_of(&st, &a.id, "loft/backend").await.unwrap();
         let target = inner.iter().find(|i| i.name == "target").unwrap();
-        assert!(target.bytes > 0 && target.command == format!("rm -rf {}", ws.join("loft/backend/target").display()));
+        assert!(target.bytes > 0 && target.command == rm_command(&ws.join("loft/backend/target")));
 
         // Only a main clone opens.
         for rel in ["notes", "loft-old", "loft/.git", "../x", "loft/../notes"] {
@@ -1719,6 +2047,7 @@ mod tests {
         assert_eq!(reasons, [("loft", "kept: Uncommitted changes (7 files)"), ("loft/.git", "git history: never deleted"), ("loft/.git/HEAD", "git history: never deleted")]);
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn clean_refuses_paths_outside_the_workspace_through_symlinks_or_of_another_agent() {
         let st = crate::tasks::tests::state();
@@ -1835,7 +2164,7 @@ mod tests {
         run(&st, Some("Daily sweep"), None, IDLE).await;
         let axum::Json(l) = log(axum::extract::State(st.clone())).await;
         assert_eq!((l.what.as_str(), l.removed, l.running), ("Daily sweep", 5, false));
-        let target = ws.canonicalize().unwrap().join("loft/target");
+        let target = ws.canonical().unwrap().join("loft/target");
         assert!(l.lines.iter().any(|x| x.path == target && x.bytes > 0 && x.error.is_none()), "{:?}", l.lines);
 
         // A restart forgets the in-memory log; the saved one is read back.
@@ -1860,6 +2189,8 @@ mod tests {
         assert_eq!((l.what.as_str(), l.removed), ("Clean", 1));
     }
 
+    // Windows names can't hold a newline.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_name_with_a_newline_stays_on_one_line_in_the_log_and_in_copy_commands() {
         let st = crate::tasks::tests::state();
@@ -1881,6 +2212,7 @@ mod tests {
         assert_eq!(rm_command(Path::new("/w/it's\n\\x")), r"rm -rf $'/w/it\'s\n\\x'");
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_workspace_folder_with_a_newline_in_its_name_is_neither_listed_swept_nor_cleaned() {
         let st = crate::tasks::tests::state();
@@ -1901,6 +2233,7 @@ mod tests {
         assert!(odd.join("scratch/x").exists() && odd.join("app/target/debug/app").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_folder_swapped_for_a_symlink_after_the_checks_leads_nowhere_outside() {
         let root = temp();
@@ -1919,7 +2252,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, ws.join("app")).unwrap();
         fs::remove_dir_all(ws.join("scratch")).unwrap();
         std::os::unix::fs::symlink(outside.join("scratch"), ws.join("scratch")).unwrap();
-        let storage = storage.canonicalize().unwrap();
+        let storage = storage.canonical().unwrap();
         let mut lines = vec![];
         for f in p.folders {
             lines.push(remove_under(&storage, &f.path));
@@ -2039,7 +2372,7 @@ mod tests {
         fs::create_dir_all(&deps).unwrap();
         for (name, hours) in [("a.o", 72), ("b.o", 48), ("c.o", 36), ("d.o", 0)] {
             fs::write(deps.join(name), vec![0u8; 64 * 1024]).unwrap();
-            fs::File::open(deps.join(name)).unwrap().set_modified(SystemTime::now() - Duration::from_secs(hours * 3600)).unwrap();
+            crate::testdir::set_modified(&deps.join(name), SystemTime::now() - Duration::from_secs(hours * 3600));
         }
         deps
     }
@@ -2072,18 +2405,20 @@ mod tests {
         p
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_logged_command_removes_exactly_the_planned_files() {
         let storage = temp();
         let deps = deps_by_age(&storage.join("a"));
         let p = deps_plan(&storage);
         let [f] = &p.folders[..] else { panic!("{:?}", p.folders) };
-        let out = std::process::Command::new("sh").args(["-c", &f.command]).output().unwrap();
+        let out = crate::sys::command("sh").args(["-c", &f.command]).output().unwrap();
         assert!(out.status.success(), "{}: {}", f.command, String::from_utf8_lossy(&out.stderr));
         let left: Vec<bool> = ["a.o", "b.o", "c.o", "d.o"].iter().map(|n| deps.join(n).exists()).collect();
         assert_eq!(left, [false, false, true, true], "{}", f.command);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_deps_file_with_another_link_or_a_symlinked_deps_stays() {
         let storage = temp();
@@ -2101,6 +2436,7 @@ mod tests {
         assert_eq!(planned, [deps.join("b.o"), deps.join("c.o")], "linked a.o is passed over");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_trim_asks_before_each_file_skips_one_already_gone_and_counts_what_went() {
         let storage = temp();
@@ -2108,7 +2444,7 @@ mod tests {
         let p = deps_plan(&storage);
         fs::remove_file(deps.join("a.o")).unwrap();
         let mut log = Log::default();
-        apply(&storage.canonicalize().unwrap(), p.folders.clone(), &|_| false, &mut |l| log.push(l));
+        apply(&storage.canonical().unwrap(), p.folders.clone(), &|_| false, &no_git, &mut log, &|_| {});
         assert_eq!((log.removed, log.failed, log.lines[0].bytes > 0), (1, 0, true), "{:?}", log.lines);
 
         let deps = deps_by_age(&storage.join("a"));
@@ -2120,7 +2456,7 @@ mod tests {
             asked.get() > 1
         };
         let mut log = Log::default();
-        apply(&storage.canonicalize().unwrap(), p.folders, &busy, &mut |l| log.push(l));
+        apply(&storage.canonical().unwrap(), p.folders, &busy, &no_git, &mut log, &|_| {});
         assert!(!deps.join("a.o").exists() && deps.join("b.o").exists());
         assert_eq!(log.lines[0].error.as_deref(), Some("agent started working"));
         assert_eq!(log.freed_bytes, fs::metadata(deps.join("b.o")).unwrap().blocks() * 512, "the first file's freed bytes count");
@@ -2141,6 +2477,7 @@ mod tests {
         assert!(storage.join("b/.cargo-build/debug/deps/a.o").exists() && l.lines.is_empty(), "{:?}", l.lines);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_file_and_its_hard_link_measure_as_one_file_counted_only_where_its_last_link_goes() {
         let storage = temp();
@@ -2171,7 +2508,7 @@ mod tests {
         file(&ws.join("loft/src/main.rs"));
         file(&ws.join("loft/.git/FETCH_HEAD"));
         for d in [".cargo-build", "loft/target", "loft"] {
-            fs::File::open(ws.join(d)).unwrap().set_modified(SystemTime::now()).unwrap();
+            crate::testdir::set_modified(&ws.join(d), SystemTime::now());
         }
         // But a file written just now inside node_modules keeps it.
         file(&ws.join("loft/frontend/node_modules/fresh/index.js"));
@@ -2195,9 +2532,9 @@ mod tests {
             if e.file_type().unwrap().is_dir() {
                 age_by(&e.path(), by);
             }
-            fs::File::open(e.path()).unwrap().set_modified(then).unwrap();
+            crate::testdir::set_modified(&e.path(), then);
         }
-        fs::File::open(dir).unwrap().set_modified(then).unwrap();
+        crate::testdir::set_modified(dir, then);
     }
 
     /// An agent whose main project is octo/loft, a fake GitHub that knows #412 (merged PR), #413 (open), #414 (closed
@@ -2216,7 +2553,7 @@ mod tests {
         let a = st.db.update_agent(&a.id, |a| (a.project, a.projects) = ("loft".into(), vec!["loft".into()])).unwrap().unwrap();
         let ws = crate::agents::workspace(st, &a.id);
         fs::create_dir_all(&ws).unwrap();
-        (a, ws.canonicalize().unwrap(), fake)
+        (a, ws.canonical().unwrap(), fake)
     }
 
     fn removed_rels(l: &Log) -> Vec<String> {
@@ -2248,13 +2585,13 @@ mod tests {
         // moving `now` on, not their mtime.
         let mut p = Plan::default();
         let later = SystemTime::now() + Duration::from_secs(2 * 24 * 3600);
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, later, &ticket_of, &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, later, &ticket_of, &git_of(&st.cfg.storage_dir), &mut p);
         assert_eq!(planned(&p), ["scratch/412", "scratch/414"]);
 
         // A week unchanged: all but the open ticket's.
         let mut p = Plan::default();
         let week = SystemTime::now() + Duration::from_secs(8 * 24 * 3600);
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, week, &ticket_of, &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, week, &ticket_of, &git_of(&st.cfg.storage_dir), &mut p);
         assert_eq!(planned(&p), ["scratch/412", "scratch/414", "scratch/415", "scratch/999", "scratch/foo", "scratch/loose.txt"]);
     }
 
@@ -2288,12 +2625,12 @@ mod tests {
         file(&ws.join("notes/new.log"));
 
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &ticket_of, &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &ticket_of, &git_of(&st.cfg.storage_dir), &mut p);
         let mut want: Vec<String> = ["a.xcresult", "big.txt", "dev.log", "logs.logarchive", "new.log", "qa/crash.ips", "runs/1/maestro.log"].iter().map(|f| format!("notes/{f}")).collect();
         want.sort();
         assert_eq!(planned(&p), want);
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), &ticket_of, &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), &ticket_of, &git_of(&st.cfg.storage_dir), &mut p);
         assert!(p.folders.is_empty(), "young test output stays: {:?}", p.folders);
         // Run for real: nothing is removed, and no report is ever.
         run(&st, None, None, IDLE).await;
@@ -2303,45 +2640,163 @@ mod tests {
         let _ = a;
     }
 
+    /// The sweep's git check of a scratch entry, on a runtime of its own: the test's own can't block on it.
+    fn git_of(storage: &Path) -> impl Fn(&str, &str) -> crate::git_check::GitCheck + '_ {
+        move |id, entry| std::thread::scope(|s| s.spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(crate::git_check::scratch(storage, id, entry))).join().unwrap())
+    }
+
+    // One of the repos has a `.git` symlink: Unix only.
+    #[cfg(unix)]
+    /// Scratch entries holding git repos in `ws`: those with nothing to lose, and those to keep with their reason.
+    fn scratch_repos(ws: &Path) -> (Vec<&'static str>, Vec<(&'static str, String)>) {
+        let s = ws.join("scratch");
+        let config = |dir: &Path| {
+            for kv in [["user.name", "T"], ["user.email", "t@example.com"]] {
+                git(dir, &["config", kv[0], kv[1]]);
+            }
+        };
+        // A test Loft's fake project: `git init`, a made-up remote, no commit.
+        git(&s.join("412/projects/demo"), &["init", "-q", "-b", "main"]);
+        git(&s.join("412/projects/demo"), &["remote", "add", "origin", "https://127.0.0.1:1/demo.git"]);
+        file(&s.join("412/out.log"));
+        git(&s.join("no-remote"), &["init", "-q"]);
+        git(&s.join("deep/a/b/c/d/repo"), &["init", "-q"]);
+        // Everything committed and pushed, to a remote outside agent storage; and to one inside it, which can go too.
+        let pushed_to = |entry: &str, remote: &Path| {
+            git(remote, &["init", "-q", "--bare", "-b", "main"]);
+            git(&s.join(entry), &["clone", "-q", remote.to_str().unwrap(), "repo"]);
+            let repo = s.join(entry).join("repo");
+            config(&repo);
+            git(&repo, &["switch", "-q", "-c", "main"]);
+            commit_in(&repo, "a.txt");
+            git(&repo, &["push", "-q", "-u", "origin", "main"]);
+            repo
+        };
+        // The remote is outside agent storage, so it outlasts the folder.
+        let remote = temp().join("remote.git");
+        pushed_to("pushed", &remote);
+        pushed_to("inside", &s.join("inside/origin.git"));
+        file(&s.join("plain/out.log"));
+
+        git(&s.join("dirty/projects/demo"), &["init", "-q", "-b", "main"]);
+        file(&s.join("dirty/projects/demo/new.txt"));
+        git(&s.join("local/repo"), &["init", "-q", "-b", "main"]);
+        config(&s.join("local/repo"));
+        commit_in(&s.join("local/repo"), "a.txt");
+        git(&s.join("stashed"), &["clone", "-q", remote.to_str().unwrap(), "repo"]);
+        let stashed = s.join("stashed/repo");
+        config(&stashed);
+        fs::write(stashed.join("a.txt"), "changed").unwrap();
+        git(&stashed, &["stash", "-q"]);
+        git(&s.join("self"), &["init", "-q", "-b", "main"]);
+        config(&s.join("self"));
+        commit_in(&s.join("self"), "a.txt");
+        // A worktree of a clone outside the folder, and a `.git` symlink.
+        let base = ws.join("base");
+        git(&base, &["init", "-q", "-b", "main"]);
+        config(&base);
+        commit_in(&base, "a.txt");
+        fs::create_dir_all(s.join("away")).unwrap();
+        git(&base, &["worktree", "add", "-q", "--detach", s.join("away/wt").to_str().unwrap()]);
+        git(&s.join("linked/real"), &["init", "-q"]);
+        fs::create_dir_all(s.join("linked/repo")).unwrap();
+        std::os::unix::fs::symlink(s.join("linked/real/.git"), s.join("linked/repo/.git")).unwrap();
+        let kept = vec![
+            ("dirty", "projects/demo: Uncommitted changes (1 file)".to_string()),
+            ("inside", "repo: 1 commit not pushed (main) · repo: Remote origin is inside agent storage: it can go too".into()),
+            ("local", "repo: 1 commit not pushed (main)".into()),
+            ("stashed", "repo: Stashed changes".into()),
+            ("self", "self: 1 commit not pushed (main)".into()),
+            ("away", "wt: Can't check: git folder outside scratch/away".into()),
+            ("linked", "repo: Can't check: its .git is a symlink".into()),
+        ];
+        (vec!["412", "deep", "no-remote", "plain", "pushed"], kept)
+    }
+
+    // One of the repos has a `.git` symlink: Unix only.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_clone_in_scratch_or_notes_is_never_swept_nor_listed_ticked() {
+    async fn clean_lists_scratch_repos_with_nothing_to_lose_ticked_and_locks_the_others_with_the_repo_and_reason() {
         let st = crate::tasks::tests::state();
         let (a, ws, _fake) = scratch_agent(&st, "Cloner");
-        git(&ws.join("scratch/412/repo"), &["init", "-q"]);
-        git(&ws.join("scratch/pra"), &["init", "-q"]);
-        file(&ws.join("scratch/412/repo/out.log"));
-        file(&ws.join("scratch/412/other.log"));
+        let (safe, kept) = scratch_repos(&ws);
         git(&ws.join("notes/clone"), &["init", "-q"]);
         file(&ws.join("notes/clone/dev.log"));
-        file(&ws.join("scratch/plain/out.log"));
-
-        let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &ticket_of, &mut p);
-        assert_eq!(planned(&p), ["scratch/plain"], "{:?}", p.skipped);
-        assert!(p.skipped.contains(&skip(&a.id, "scratch/412", "holds a git clone")));
-        assert!(p.skipped.contains(&skip(&a.id, "scratch/pra", "holds a git clone")));
 
         let items = preview_of(&st, Some(&a.id)).await;
-        for rel in ["scratch/412", "scratch/pra"] {
-            let i = items.iter().find(|i| i.rel == rel).unwrap();
-            assert!(!i.ticked && i.blocked.starts_with("Holds a git clone"), "{rel}");
+        let by = |n: &str| items.iter().find(|i| i.rel == format!("scratch/{n}")).unwrap_or_else(|| panic!("no {n}")).clone();
+        for n in &safe {
+            let i = by(n);
+            assert!(i.ticked && i.blocked.is_empty(), "{n}: {i:?}");
+        }
+        assert_eq!(by("412").label, "#412 merged");
+        assert_eq!(by("412").note, "1 git repo in it with nothing uncommitted, unpushed or stashed: safe to delete");
+        for (n, why) in &kept {
+            let i = by(n);
+            assert_eq!((i.ticked, i.blocked.as_str()), (false, why.as_str()), "{n}");
         }
         assert!(!items.iter().any(|i| i.rel.starts_with("notes/clone/")), "a clone in notes isn't opened");
-        // A clone deeper than 3 folders is seen too.
-        git(&ws.join("scratch/414/a/b/c/d/deep"), &["init", "-q"]);
-        let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &ticket_of, &mut p);
-        assert_eq!(planned(&p), ["scratch/plain"], "{:?}", p.skipped);
-        assert!(p.skipped.contains(&skip(&a.id, "scratch/414", "holds a git clone")));
         // A log inside a clone in notes/ can't be removed by path.
         let log = clean_paths(&st, Some(&a.id), vec![ws.join("notes/clone/dev.log")]).await;
         assert!(log.lines.iter().all(|l| l.error.is_some()) && ws.join("notes/clone/dev.log").exists(), "{:?}", log.lines);
-        // Not even by path.
-        let log = clean_paths(&st, Some(&a.id), vec![ws.join("scratch/412"), ws.join("scratch/pra")]).await;
-        assert!(log.lines.iter().all(|l| l.error.is_some()), "{:?}", log.lines);
-        assert!(ws.join("scratch/412/repo/.git").exists() && ws.join("scratch/pra/.git").exists());
+
+        // Checked again at removal: one that gained a file since the table loaded stays.
+        file(&ws.join("scratch/no-remote/new.txt"));
+        let paths = safe.iter().chain(kept.iter().map(|(n, _)| n)).map(|n| ws.join("scratch").join(n)).collect();
+        let log = clean_paths(&st, Some(&a.id), paths).await;
+        let mut want: Vec<String> = safe.iter().filter(|n| **n != "no-remote").map(|n| format!("scratch/{n}")).collect();
+        want.sort();
+        assert_eq!(removed_rels(&log), want, "{:?}", log.skipped);
+        assert!(log.skipped.contains(&skip(&a.id, "scratch/no-remote", "kept: no-remote: Uncommitted changes (1 file)")));
+        for (n, why) in &kept {
+            assert!(log.skipped.contains(&skip(&a.id, &format!("scratch/{n}"), &format!("kept: {why}"))), "{n}: {:?}", log.skipped);
+            assert!(ws.join("scratch").join(n).exists(), "{n}");
+        }
     }
 
+    // One of the repos has a `.git` symlink: Unix only.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sweep_removes_scratch_repos_with_nothing_to_lose_by_the_usual_rules_and_keeps_the_others() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, _fake) = scratch_agent(&st, "Sweeper");
+        let (safe, kept) = scratch_repos(&ws);
+        let git_check = git_of(&st.cfg.storage_dir);
+        let plan_at = |now: SystemTime| {
+            let mut p = Plan::default();
+            plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, now, &ticket_of, &git_check, &mut p);
+            p
+        };
+        // Fresh: #412 is merged, but a day unchanged has to pass.
+        let p = plan_at(SystemTime::now());
+        assert!(p.folders.is_empty(), "{:?}", p.folders);
+        assert!(p.skipped.contains(&skip(&a.id, "scratch/412", "younger than 1 day")));
+        // Two days on: #412 goes.
+        assert_eq!(planned(&plan_at(SystemTime::now() + Duration::from_secs(2 * 24 * 3600))), ["scratch/412"]);
+        // A week on: every one with nothing to lose, at any depth; the rest are kept with the repo and reason.
+        let p = plan_at(SystemTime::now() + Duration::from_secs(8 * 24 * 3600));
+        let want: Vec<String> = safe.iter().map(|n| format!("scratch/{n}")).collect();
+        assert_eq!(planned(&p), want, "{:?}", p.skipped);
+        for (n, why) in &kept {
+            assert!(p.skipped.contains(&skip(&a.id, &format!("scratch/{n}"), &format!("kept: {why}"))), "{n}: {:?}", p.skipped);
+        }
+        // Checked again just before removal: a commit made since the plan keeps its folder.
+        let demo = ws.join("scratch/412/projects/demo");
+        for kv in [["user.name", "T"], ["user.email", "t@example.com"]] {
+            git(&demo, &["config", kv[0], kv[1]]);
+        }
+        commit_in(&demo, "a.txt");
+        let mut log = Log::default();
+        apply(&st.cfg.storage_dir.canonical().unwrap(), p.folders, &|_| false, &git_check, &mut log, &|_| {});
+        assert_eq!(log.skipped, [skip(&a.id, "scratch/412", "kept: projects/demo: Can't check: remote origin can't be reached")]);
+        assert_eq!(removed_rels(&log), ["scratch/deep", "scratch/no-remote", "scratch/plain", "scratch/pushed"]);
+        assert!(demo.join("a.txt").exists());
+        for (n, _) in &kept {
+            assert!(ws.join("scratch").join(n).exists(), "{n}");
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_symlinked_scratch_is_not_read_and_copied_old_files_are_not_old() {
         let st = crate::tasks::tests::state();
@@ -2350,7 +2805,7 @@ mod tests {
         file(&elsewhere.join("412/out.log"));
         std::os::unix::fs::symlink(&elsewhere, ws.join("scratch")).unwrap();
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(30 * 24 * 3600), &ticket_of, &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now() + Duration::from_secs(30 * 24 * 3600), &ticket_of, &git_of(&st.cfg.storage_dir), &mut p);
         assert!(p.folders.is_empty() && p.skipped.is_empty(), "{:?}", p.folders);
         let items = preview_of(&st, Some(&a.id)).await;
         assert!(!items.iter().any(|i| i.rel.starts_with("scratch/")), "{:?}", items.iter().map(|i| &i.rel).collect::<Vec<_>>());
@@ -2360,7 +2815,7 @@ mod tests {
         file(&ws.join("scratch/misc/out.log"));
         age_by(&ws.join("scratch/misc"), Duration::from_secs(8 * 24 * 3600));
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), &ticket_of, &mut p);
+        plan_scratch(&st.cfg.storage_dir, Some(&a.id), &|_| false, SystemTime::now(), &ticket_of, &git_of(&st.cfg.storage_dir), &mut p);
         assert!(p.folders.is_empty(), "{:?}", p.folders);
     }
 
@@ -2385,9 +2840,9 @@ mod tests {
         file(&ws.join("notes/old.log"));
         age_by(&ws.join("notes"), Duration::from_secs(8 * 24 * 3600));
         let mut p = Plan::default();
-        plan_scratch(&st.cfg.storage_dir, None, &|id| id == a.id, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &|_, _| Ticket::Merged, &mut p);
+        plan_scratch(&st.cfg.storage_dir, None, &|id| id == a.id, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &|_, _| Ticket::Merged, &git_of(&st.cfg.storage_dir), &mut p);
         assert!(p.folders.is_empty());
-        plan_scratch(&st.cfg.storage_dir, None, &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &|_, _| Ticket::Merged, &mut p);
+        plan_scratch(&st.cfg.storage_dir, None, &|_| false, SystemTime::now() + Duration::from_secs(8 * 24 * 3600), &|_, _| Ticket::Merged, &git_of(&st.cfg.storage_dir), &mut p);
         assert_eq!(p.folders.len(), 2);
     }
 
@@ -2454,6 +2909,7 @@ mod tests {
         assert!(storage.join("a/loft/target").exists());
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn an_agent_in_a_run_is_skipped_but_one_with_only_a_leftover_process_is_not() {
         use std::os::unix::process::CommandExt;
@@ -2465,7 +2921,7 @@ mod tests {
             age(&ws);
         }
         // A detached dev server: a process in a session of its own, recorded as the agent's.
-        let mut cmd = std::process::Command::new("/bin/sleep");
+        let mut cmd = crate::sys::command("/bin/sleep");
         cmd.arg("60");
         unsafe { cmd.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
         let mut dev = cmd.spawn().unwrap();
@@ -2507,6 +2963,8 @@ mod tests {
         let r = sweep(&storage, None, &|_| false, later(), IDLE);
         let line = r.lines.iter().find(|l| l.path.ends_with("loft/target")).unwrap();
         assert_eq!(line.bytes, before);
+        // NTFS keeps a file this small in its file table, with no cluster of its own.
+        #[cfg(unix)]
         assert!(before >= 4096, "a 1-byte file takes a block: {before}");
     }
 
@@ -2549,6 +3007,8 @@ mod tests {
         let p = plan(&storage, None, &|_| false, later(), IDLE);
         let f = p.folders.iter().find(|f| f.rel == "loft/target").unwrap();
         assert!(f.path.is_absolute());
+        assert_eq!(f.command, rm_command(&f.path));
+        #[cfg(unix)]
         assert_eq!(f.command, format!("rm -rf {}", f.path.display()));
         assert_eq!(rm_command(Path::new("/w/it's here/target")), r"rm -rf '/w/it'\''s here/target'");
     }
@@ -2579,6 +3039,7 @@ mod tests {
         assert!(items.iter().filter(|i| i.agent == "a").all(|i| i.blocked.is_empty() || i.blocked == "symlink"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinks_are_not_followed_and_nothing_outside_the_agents_folder_is_touched() {
         let root = temp();
@@ -2641,7 +3102,7 @@ mod tests {
         let a = st.db.update_agent(&a.id, |a| (a.project, a.projects) = ("loft".into(), vec!["loft".into()])).unwrap().unwrap();
         let ws = crate::agents::workspace(st, &a.id);
         fs::create_dir_all(&ws).unwrap();
-        let ws = ws.canonicalize().unwrap();
+        let ws = ws.canonical().unwrap();
         let origin = temp().join("loft.git");
         git(&origin, &["init", "-q", "--bare", "-b", "main"]);
         let seed = temp().join("seed");
@@ -2721,6 +3182,7 @@ mod tests {
         assert_eq!(by("stash").blocked, "Stashed changes");
         assert_eq!(by("detached").blocked, "1 commit not pushed (detached HEAD)");
         assert!(by("refused").blocked.starts_with("Can't check: "), "{:?}", by("refused").blocked);
+        assert!(by("refused").doubt && !by("ahead").doubt, "a check that can't tell is a doubt");
         assert!(items.iter().all(|i| i.name != ".git"));
     }
 
@@ -2740,6 +3202,37 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_clone_kept_only_by_ignored_files_goes_anyway_once_confirmed() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        pushed_clone(&ws, &origin, "safe");
+        let env = pushed_clone(&ws, &origin, "env");
+        fs::write(env.join(".git/info/exclude"), ".env\nmedia/\n").unwrap();
+        file(&env.join(".env"));
+        file(&env.join("media/a.mov"));
+        let ahead = pushed_clone(&ws, &origin, "ahead");
+        fs::write(ahead.join(".git/info/exclude"), ".env\n").unwrap();
+        file(&ahead.join(".env"));
+        commit_in(&ahead, "b.txt");
+        let items = preview_of(&st, Some(&a.id)).await;
+        let by = |n: &str| items.iter().find(|i| i.name == n).unwrap().clone();
+        assert!(by("safe").blocked.is_empty() && by("safe").ignored.is_empty() && !by("safe").doubt);
+        assert!(!by("env").doubt && !by("ahead").doubt);
+        assert_eq!(by("env").ignored, [".env", "media/"]);
+        assert_eq!(by("env").blocked, "Ignored files that aren't build output (.env, media/)");
+        assert!(by("ahead").ignored.is_empty(), "a commit not pushed too");
+        // Without the confirmation, or with a list that misses a file, it stays.
+        let l = clean_anyway(&st, Some(&a.id), vec![env.clone()], vec![Anyway { path: env.clone(), ignored: vec![".env".into()] }]).await;
+        assert_eq!(l.removed, 0, "{l:?}");
+        assert_eq!(l.skipped[0].reason, "kept: Ignored files that aren't build output (.env, media/)");
+        let all = || vec![".env".to_string(), "media/".into()];
+        let l = clean_anyway(&st, Some(&a.id), vec![env.clone(), ahead.clone()], vec![Anyway { path: env.clone(), ignored: all() }, Anyway { path: ahead.clone(), ignored: vec![".env".into()] }]).await;
+        assert_eq!(l.removed, 1, "{l:?}");
+        assert!(!env.exists());
+        assert!(ahead.join("b.txt").exists(), "Delete anyway never covers commits not pushed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_clone_that_changed_since_the_table_loaded_is_kept_and_the_log_says_why() {
         let st = crate::tasks::tests::state();
         let (a, ws, origin) = pushed_workspace(&st);
@@ -2752,5 +3245,167 @@ mod tests {
         assert_eq!((l.removed, l.skipped.len()), (0, 1), "{l:?}");
         assert_eq!(l.skipped[0].reason, "kept: 1 commit not pushed (main)");
         assert!(loft.join("new.txt").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deferred_preview_locks_every_clone_and_worktree_until_its_check_and_a_plain_one_still_checks() {
+        let st = crate::tasks::tests::state();
+        let (a, ws, origin) = pushed_workspace(&st);
+        pushed_clone(&ws, &origin, "loft");
+        fs::write(pushed_clone(&ws, &origin, "dirty").join("a.txt"), "changed").unwrap();
+        let loft = ws.join("loft");
+        git(&loft, &["worktree", "add", "-q", "--detach", "../wt"]);
+        file(&ws.join("dev.log"));
+
+        // Without `defer`: git runs, the unsafe clone is locked with the reason.
+        let items = preview_of(&st, Some(&a.id)).await;
+        let by = |items: &[Item], n: &str| items.iter().find(|i| i.name == n).unwrap().clone();
+        assert_eq!(by(&items, "dirty").blocked, "Uncommitted changes (1 file)");
+        assert!(items.iter().all(|i| !i.to_check));
+
+        // With `defer=1`: no git ran, and no clone or worktree can be ticked before its check.
+        let q = format!("/?agent={}&defer=1", a.id);
+        let axum::Json(l) = preview(axum::extract::State(st.clone()), axum::extract::Query::try_from_uri(&q.parse().unwrap()).unwrap()).await;
+        let clones: Vec<_> = l.items.iter().filter(|i| matches!(i.kind, "clone" | "worktree")).collect();
+        assert_eq!(clones.len(), 3);
+        assert!(clones.iter().all(|i| i.blocked == "Checking git…" && !i.ticked && i.to_check && i.note.is_empty()), "{clones:?}");
+        assert!(!by(&l.items, "dev.log").to_check && by(&l.items, "dev.log").blocked.is_empty());
+        // The check each is then asked for says what the plain preview said.
+        assert_eq!(checked(&st, &a.id, "dirty").await.lines, ["Uncommitted changes (1 file)"]);
+        assert_eq!(checked(&st, &a.id, "loft").await.lines, ["Has worktrees: delete them first"]);
+    }
+
+    /// Windows: free space, hard links, and a removal that never follows a link and leaves only what's in use.
+    #[cfg(windows)]
+    mod windows {
+        use super::*;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        /// mklink reads a `/` in a path as an option, so the paths go with backslashes.
+        fn junction(link: &Path, target: &Path) {
+            let back = |p: &Path| p.to_string_lossy().replace('/', "\\");
+            let out = crate::sys::command("cmd").args(["/c", "mklink", "/J"]).arg(back(link)).arg(back(target)).output().unwrap();
+            assert!(out.status.success(), "mklink: {}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        fn read_only(p: &Path) {
+            let mut perm = fs::metadata(p).unwrap().permissions();
+            perm.set_readonly(true);
+            fs::set_permissions(p, perm).unwrap();
+        }
+
+        /// `p` open the way an editor or a running build holds a file: not sharing deletion.
+        fn in_use(p: &Path) -> fs::File {
+            fs::OpenOptions::new().read(true).share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ).open(p).unwrap()
+        }
+
+        #[test]
+        fn free_space_is_measured_on_the_disk_of_the_nearest_folder_that_exists() {
+            let d = temp();
+            let free = free_bytes(&d).unwrap();
+            assert!(free > 0);
+            let later = free_bytes(&d.join("not/made/yet")).unwrap();
+            assert!(later.abs_diff(free) < 1_000_000_000, "{free} then {later}");
+        }
+
+        #[test]
+        fn a_file_and_its_hard_link_measure_as_one_file_counted_only_where_its_last_link_goes() {
+            let root = temp();
+            fs::create_dir_all(root.join("a/deps")).unwrap();
+            fs::create_dir_all(root.join("b")).unwrap();
+            fs::write(root.join("a/deps/x.rlib"), vec![b'x'; 5000]).unwrap();
+            fs::hard_link(root.join("a/deps/x.rlib"), root.join("a/x")).unwrap();
+            let (x, rlib) = (crate::sys::stat(&root.join("a/x")).unwrap(), crate::sys::stat(&root.join("a/deps/x.rlib")).unwrap());
+            assert_eq!((x.links, x.bytes, x.file, x.dir), (2, 5000, true, false));
+            assert!(x.id.is_some() && x.id == rlib.id, "{:?} {:?}", x.id, rlib.id);
+            assert_eq!(du(&root.join("a")).0, 5000, "both links inside: once");
+            assert_eq!(du(&root.join("a/deps")).0, 0, "its other link stays");
+            fs::write(root.join("b/y"), vec![b'y'; 300]).unwrap();
+            assert_eq!(du(&root.join("b")).0, 300);
+        }
+
+        #[test]
+        fn read_only_files_like_git_objects_go_and_so_do_files_open_with_delete_sharing() {
+            let root = temp();
+            let dir = root.join("a/scratch/1");
+            let object = dir.join("repo/.git/objects/ab/cdef");
+            file(&object);
+            read_only(&object);
+            read_only(&object.parent().unwrap().to_path_buf());
+            file(&dir.join("open.log"));
+            let _open = fs::File::open(dir.join("open.log")).unwrap();
+            assert_eq!(remove_under(&root, &dir), Ok(()));
+            assert!(!dir.exists());
+        }
+
+        #[test]
+        fn a_file_in_use_is_left_with_the_rest_removed_and_goes_on_the_next_try() {
+            let root = temp();
+            let target = root.join("a/loft/target");
+            for f in ["debug/app.exe", "debug/deps/x.rlib", "release/y"] {
+                file(&target.join(f));
+            }
+            let held = in_use(&target.join("debug/app.exe"));
+            let e = remove_under(&root, &target).unwrap_err();
+            assert!(e.starts_with("left for the next run: app.exe"), "{e}");
+            assert!(target.join("debug/app.exe").exists());
+            assert!(!target.join("debug/deps").exists() && !target.join("release").exists());
+            drop(held);
+            assert_eq!(remove_under(&root, &target), Ok(()));
+            assert!(!target.exists());
+        }
+
+        #[test]
+        fn a_junction_inside_goes_but_not_what_it_points_at() {
+            let root = temp();
+            let outside = temp();
+            file(&outside.join("keep.txt"));
+            let target = root.join("a/loft/target");
+            file(&target.join("debug/app.exe"));
+            junction(&target.join("debug/out"), &outside);
+            assert_eq!(remove_under(&root, &target), Ok(()));
+            assert!(!target.exists() && outside.join("keep.txt").exists());
+        }
+
+        #[test]
+        fn a_junction_on_the_way_fails_the_removal_instead_of_leading_outside() {
+            let root = temp();
+            let outside = temp();
+            file(&outside.join("target/keep.txt"));
+            fs::create_dir_all(root.join("a")).unwrap();
+            junction(&root.join("a/loft"), &outside);
+            assert_eq!(remove_under(&root, &root.join("a/loft/target")), Err("symlink".into()));
+            assert!(outside.join("target/keep.txt").exists());
+            // Clean says so before it tries.
+            assert_eq!(check(&root, &root.join("a/loft/target"), &|_| HashMap::new()), Err("symlink"));
+        }
+
+        #[test]
+        fn the_sweep_removes_build_output_and_leaves_a_file_in_use_for_the_next_one() {
+            let storage = temp();
+            let loft = storage.join("a/loft");
+            clone(&loft);
+            fs::write(loft.join("target/debug/app.exe"), vec![b'x'; 4000]).unwrap();
+            let held = in_use(&loft.join("target/debug/app"));
+            let l = sweep(&storage, Some("a"), &|_| false, later(), IDLE);
+            let line = l.lines.iter().find(|l| l.rel == "loft/target").unwrap_or_else(|| panic!("{:?}", l.lines));
+            assert!(line.error.as_deref().is_some_and(|e| e.contains("left for the next run")), "{line:?}");
+            assert!(line.bytes >= 4000, "what went counts: {line:?}");
+            assert!(!loft.join("target/debug/app.exe").exists() && !loft.join("frontend/node_modules").exists(), "{:?}", l.lines);
+            drop(held);
+            let l = sweep(&storage, Some("a"), &|_| false, later(), IDLE);
+            assert_eq!(l.removed_paths(), [loft.join("target")], "{:?}", l.lines);
+        }
+
+        #[test]
+        fn clean_lists_and_logs_paths_with_forward_slashes() {
+            let storage = temp();
+            let ws = storage.join("a");
+            file(&ws.join("notes/run/dev.log"));
+            let items = listing(&storage, Some("a"), &|_| vec![], &|_| false);
+            assert!(items.iter().any(|i| i.rel == "notes/run/dev.log"), "{items:?}");
+            assert_eq!(split(&storage, &ws.join("scratch").join("1")), ("a".into(), "scratch/1".into()));
+            assert_eq!(rm_command(Path::new(r"C:\Users\me\loft\target")), "rm -rf 'C:/Users/me/loft/target'");
+        }
     }
 }

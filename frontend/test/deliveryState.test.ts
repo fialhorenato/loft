@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { deliveryButtons, deliveryStateLine } from "../src/lib/deliveryState.ts";
+import { actionsMinutes, barSegments, ciWait, codeParts, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, ticketRows } from "../src/lib/deliveryState.ts";
 
 const at = (state: string, more: { stall_reason?: string | null; needs_human?: boolean; started?: boolean } = {}) =>
   deliveryStateLine({ state, started: more.started ?? true, stall_reason: more.stall_reason ?? null, needs_human: more.needs_human ?? false });
@@ -40,6 +40,13 @@ test("the server's state line shows as is", () => {
   assert.deepEqual(line({ tone: "blocked", text: "Blocked: a new state." }), { tone: "running", text: "Blocked: a new state." }, "an unknown tone takes running's colour");
   assert.equal(line(null), null);
   assert.equal(deliveryStateLine({ state: "planned", started: false, state_line: { tone: "running", text: "x" } }), null, "not before it started");
+});
+
+test("a Billing block links the owner's billing page", () => {
+  const url = "https://github.com/organizations/octo/settings/billing";
+  const state_line = { tone: "stalled", text: "Stalled: GitHub Actions is blocked by billing." };
+  assert.deepEqual(deliveryStateLine({ state: "stalled", started: true, stall_reason: "billing", state_line, billing_url: url }), { ...state_line, href: url });
+  assert.deepEqual(deliveryStateLine({ state: "stalled", started: true, stall_reason: "no_call", state_line, billing_url: null }), state_line, "another stall links nothing");
 });
 
 test("an older server without a state line gets today's wording", () => {
@@ -87,4 +94,74 @@ test("waiting for CI counts from the Delivery's ci_since and links to the checks
   assert.deepEqual(deliveryStateLine({ ...d, checks_url: null, ci_since: null }, now), { tone: "ci", text: "Waiting for CI on #412, #413" }, "no start time, no checks page: the line alone");
   assert.equal(deliveryStateLine({ ...d, ci_since: "soon" }, now)?.text, "Waiting for CI on #412, #413", "an unreadable time shows no elapsed");
   assert.equal(deliveryStateLine({ ...d, state_line: { tone: "running", text: "Running." } }, now)?.href, undefined, "only waiting for CI links");
+});
+
+test("the Actions minutes its branch spent, once started and only when the server sends them", () => {
+  assert.deepEqual(actionsMinutes({ started: true, actions_minutes: 12 }), { text: "12 min of Actions" });
+  assert.deepEqual(actionsMinutes({ started: true, actions_minutes: 7, actions_weighted: 28 }), { text: "7 min of Actions", title: "28 of the Included usage (macOS and Windows jobs count by their runner's price)" });
+  assert.deepEqual(actionsMinutes({ started: true, actions_minutes: 7, actions_weighted: 7 }), { text: "7 min of Actions" });
+  assert.deepEqual(actionsMinutes({ started: true, actions_minutes: 0 }), { text: "0 min of Actions" });
+  assert.equal(actionsMinutes({ started: true, actions_minutes: null }), null);
+  assert.equal(actionsMinutes({ started: true }), null);
+  assert.equal(actionsMinutes({ started: false, actions_minutes: 3 }), null);
+  assert.equal(actionsMinutes(null), null);
+});
+
+test("once started, the title is the state and the reason is the line without its label", () => {
+  assert.deepEqual(deliveryHeader({ tone: "running", text: "Running." }), { title: "Running", reason: "" });
+  assert.deepEqual(deliveryHeader({ tone: "running", text: "Running. #12 is waiting on #11." }), { title: "Running", reason: "#12 is waiting on #11." });
+  assert.deepEqual(deliveryHeader({ tone: "stalled", text: "Stalled: the run Loft woke for its step failed." }), { title: "Stalled", reason: "The run Loft woke for its step failed." });
+  assert.deepEqual(deliveryHeader({ tone: "paused", text: "Paused: Loft sends no wakes until you resume it." }), { title: "Paused", reason: "Loft sends no wakes until you resume it." });
+  assert.deepEqual(deliveryHeader({ tone: "needs_you", text: "Needs you: a ticket had too many rounds of changes." }), { title: "Needs you", reason: "A ticket had too many rounds of changes." });
+  assert.deepEqual(deliveryHeader({ tone: "final", text: "Final round: the Dev is fixing the CI that failed on the ready PR." }), { title: "Final review", reason: "The Dev is fixing the CI that failed on the ready PR." });
+  assert.deepEqual(deliveryHeader({ tone: "done", text: "Done: every review passed." }), { title: "Done", reason: "Every review passed." });
+  assert.deepEqual(deliveryHeader({ tone: "done", text: "Done, but tickets published since are open: Reopen delivery builds them." }), { title: "Done", reason: "Tickets published since are open: Reopen delivery builds them." });
+});
+
+test("waiting for CI has no reason; CI queued keeps its own title", () => {
+  assert.deepEqual(deliveryHeader({ tone: "ci", text: "Waiting for CI on #2116, #2117 · 23h 0m" }), { title: "Waiting for CI", reason: "" });
+  assert.deepEqual(deliveryHeader({ tone: "ci", text: "Waiting for CI on the ready spec PR #500 · 3m 2s" }), { title: "Waiting for CI", reason: "On the ready spec PR #500" }, "the final PR's wait still says it is the ready PR");
+  assert.deepEqual(deliveryHeader({ tone: "ci", text: "CI queued, not started on #2116" }), { title: "CI queued, not started", reason: "" });
+  const now = Date.parse("2026-12-01T12:00:00Z");
+  assert.equal(ciWait({ ci_since: "2026-11-30T13:00:00Z" }, now), "23h 0m");
+  assert.equal(ciWait({ ci_since: "soon" }, now), null);
+  assert.equal(ciWait({ ci_since: null }, now), null);
+});
+
+test("an action's answer shows its first sentence, the rest behind More", () => {
+  assert.deepEqual(firstSentence("Resumed spec #2114. Loft asked GitHub to re-run the failed jobs of workflow run 46400043469."), { head: "Resumed spec #2114.", rest: "Loft asked GitHub to re-run the failed jobs of workflow run 46400043469." });
+  assert.deepEqual(firstSentence("Paused spec #2114."), { head: "Paused spec #2114.", rest: "" });
+  assert.deepEqual(firstSentence("Resumed (e.g. run 123). Loft re-ran it."), { head: "Resumed (e.g. run 123).", rest: "Loft re-ran it." }, "e.g. isn't the end of a sentence");
+  assert.deepEqual(firstSentence("Checked CI, etc. Nothing failed. More."), { head: "Checked CI, etc. Nothing failed.", rest: "More." });
+  assert.deepEqual(firstSentence("Paused"), { head: "Paused", rest: "" });
+});
+
+const ticket = (number: number, state: string, more: Record<string, unknown> = {}) => ({ number, title: `T${number}`, state, skipped: "", ...more });
+
+test("one bar segment per ticket", () => {
+  const d = { tickets: [ticket(1, "closed"), ticket(2, "started", { agent_id: "a" }), ticket(3, "review", { waiting_for_ci: true }), ticket(4, "needs_human"), ticket(5, "open"), ticket(6, "elsewhere")] };
+  assert.deepEqual(barSegments(d), ["done", "active", "ci", "you", "todo", "todo"]);
+  assert.deepEqual(barSegments({ tickets: [ticket(1, "started")], waiting_on_you: [1] }), ["you"]);
+  assert.deepEqual(barSegments(null), []);
+});
+
+test("a row per ticket in play, with who has it", () => {
+  const d = {
+    tickets: [ticket(1, "closed"), ticket(2, "started", { agent_id: "dev", agent_name: "Loft Dev" }), ticket(3, "review", { waiting_for_ci: true }), ticket(4, "needs_human"), ticket(5, "open"), ticket(6, "open"), ticket(7, "elsewhere"), ticket(8, "changes")],
+    waiting_for_lead: [5],
+  };
+  const rows = ticketRows(d);
+  assert.deepEqual(rows.map((r) => r.ticket.number), [2, 3, 4, 5, 8], "done, not started and skipped have no row");
+  assert.deepEqual(rows.map((r) => r.who), [{ kind: "agent", id: "dev", name: "Loft Dev" }, { kind: "ci" }, { kind: "you" }, { kind: "lead" }, null]);
+  assert.deepEqual(rows.map((r) => r.lead), [false, false, false, true, false]);
+});
+
+test("a warning's YAML is a block of its own; short code stays inline", () => {
+  assert.deepEqual(codeParts("`CI` has no `concurrency`. Add `concurrency: { group: x, cancel-in-progress: true }`."), [
+    { kind: "code", text: "CI" },
+    { kind: "text", text: " has no " },
+    { kind: "code", text: "concurrency" },
+    { kind: "text", text: ". Add " },
+    { kind: "block", text: "concurrency: { group: x, cancel-in-progress: true }" },
+  ]);
 });

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { canEditShared, memberLabel, refreshOrg, useOrg } from "../../lib/org";
 import {
   Brain, ChevronRight, Code2, Copy, File, Folder, FolderGit2, Paintbrush, Plus, Save, Server, Shield, SlidersHorizontal, Terminal, Trash2, X,
 } from "lucide-react";
@@ -16,6 +17,7 @@ import { QuietHours } from "./QuietHours";
 import { CommandsPanel } from "./CommandsPanel";
 import { ActionButton, DANGER } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
+import { Tip } from "../../components/HoverTip";
 import { errorText, useAction } from "../../lib/useAction";
 
 type Tab = "config" | "permissions" | "memory" | "commands" | "workspace";
@@ -66,22 +68,23 @@ export function Inspector({ agent, groups, projects, perms, onCleared }: { agent
   return (
     <div className="flex h-full flex-col">
       <div className="flex gap-1 border-b border-line px-3 py-2.5">
-        {tabs.map((t) => (
-          <button
-            key={t.id}
-            onClick={() => setTab(t.id)}
-            title={t.label}
-            aria-label={t.label}
-            className={cx(
-              "relative flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12.5px] transition",
-              tab === t.id ? "bg-white/[0.08] text-fg" : "text-fg-3 hover:text-fg",
-            )}
-          >
-            {t.icon}
-            {/* Only the open tab keeps its name: five names don't fit the panel. */}
-            {tab === t.id && t.label}
-            {!!t.badge && <span className="ml-0.5 rounded-full bg-warn px-1.5 font-mono text-[10px] text-ink-950">{t.badge}</span>}
-          </button>
+        {tabs.map((t, i) => (
+          // The last tabs' tooltips open leftwards, so they stay inside the panel.
+          <Tip key={t.id} name={t.label} left={i < 3}>
+            <button
+              onClick={() => setTab(t.id)}
+              aria-label={t.label}
+              className={cx(
+                "relative flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12.5px] transition",
+                tab === t.id ? "bg-white/[0.08] text-fg" : "text-fg-3 hover:text-fg",
+              )}
+            >
+              {t.icon}
+              {/* Only the open tab keeps its name: five names don't fit the panel. */}
+              {tab === t.id && t.label}
+              {!!t.badge && <span className="ml-0.5 rounded-full bg-warn px-1.5 font-mono text-[10px] text-ink-950">{t.badge}</span>}
+            </button>
+          </Tip>
         ))}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
@@ -167,7 +170,7 @@ function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; group
   return (
     <div className="space-y-6 p-5">
       <div className="flex items-center gap-4">
-        <Sticker avatar={agent.avatar} lead={agent.role === "lead"} size={88} />
+        <Sticker avatar={agent.avatar} lead={agent.role === "lead"} shared={!!agent.shared_by} size={88} />
         <div className="space-y-2">
           <ActionButton
             variant="secondary"
@@ -190,6 +193,8 @@ function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; group
           <p className="text-[11.5px] leading-snug text-fg-3">{agent.name} draws a new sticker from its role, instructions and main project. Its chat and context stay as they are.</p>
         </div>
       </div>
+
+      <ShareCard agent={agent} />
 
       <Field label="Name">
         <input className="input" value={draft.name} onChange={(e) => set("name", e.target.value)} />
@@ -531,6 +536,45 @@ function AccessTab({ agent, perms }: { agent: Agent; perms: PermissionRequest[] 
   );
 }
 
+/**
+ * Hosted, in an org: share the agent with everyone in it. Each member gets a copy with their own chat; the memories
+ * and files become the org's. Hidden everywhere else.
+ */
+function ShareCard({ agent }: { agent: Agent }) {
+  const org = useOrg();
+  const act = useAction();
+  if (!org.on || agent.builtin) return null;
+  const shared = !!agent.shared_by;
+  const mayChange = canEditShared(org, agent.shared_by);
+  const by = shared ? (agent.shared_by === org.me ? "you" : memberLabel(org, agent.shared_by!)) : null;
+  return (
+    <div className="space-y-2 rounded-xl border border-line p-4">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <div className="text-[13.5px] font-medium text-fg">{shared ? "Shared with your org" : "Share with your org"}</div>
+          <p className="mt-0.5 text-[11.5px] leading-snug text-fg-3">
+            {shared
+              ? `Shared by ${by}. Everyone in your org has ${agent.name}, each with their own chat; its memories and the files in team/ are the same for all of you. ${mayChange ? "" : "Only " + by + " or an owner can change its setup."}`
+              : `Everyone in your org gets ${agent.name}, each with their own chat. Its memories and a team/ folder become shared, so you can work on things together. Keys and passwords should stay out of both.`}
+          </p>
+        </div>
+        {mayChange && (
+          <ActionButton
+            variant={shared ? "secondary" : "primary"}
+            pending={act.busy}
+            pendingLabel={shared ? "Stopping…" : "Sharing…"}
+            onClick={() => act.run(async () => { await api.shareAgent(agent.id, !shared); refreshOrg(); })}
+          >
+            {shared ? "Stop sharing" : "Share"}
+          </ActionButton>
+        )}
+      </div>
+      {shared && mayChange && <p className="text-[11.5px] text-fg-3">Stopping takes it away from everyone else; you keep it, with its memories.</p>}
+      <ErrorLine error={act.error} />
+    </div>
+  );
+}
+
 export function MemoryTab({ agent }: { agent: Agent }) {
   const [mems, setMems] = useState<Memory[] | null>(null);
   const [title, setTitle] = useState("");
@@ -548,7 +592,7 @@ export function MemoryTab({ agent }: { agent: Agent }) {
   return (
     <div className="space-y-4 p-5">
       <p className="text-[12.5px] leading-relaxed text-fg-2">
-        Long-term memory is private to {agent.name}. It survives new sessions and is loaded when a session starts, so what you add or delete here reaches the agent's prompt from its next session. The agent writes here with its <code className="font-mono text-[11.5px]">remember</code> tool.
+        {agent.shared_by ? <>Long-term memory is shared: everyone in your org who uses {agent.name} reads and writes these. Never save a key or password here. </> : <>Long-term memory is private to {agent.name}. </>}It survives new sessions and is loaded when a session starts, so what you add or delete here reaches the agent's prompt from its next session. The agent writes here with its <code className="font-mono text-[11.5px]">remember</code> tool.
       </p>
       <form className="space-y-2" onSubmit={(e) => { e.preventDefault(); if (title.trim()) add.run(async () => { await api.addMemory(agent.id, title, body); setTitle(""); setBody(""); }); }}>
         <div className="flex gap-2">
@@ -570,10 +614,10 @@ export function MemoryTab({ agent }: { agent: Agent }) {
               onClick={() => setOpen((o) => { const n = new Set(o); if (!n.delete(m.id)) n.add(m.id); return n; })}
             >
               <ChevronRight className={cx("mt-0.5 size-3.5 shrink-0 text-fg-3 transition", open.has(m.id) && "rotate-90")} />
-              <span>{m.title}</span>
+              <span className="min-w-0 break-words">{m.title}</span>
             </button>
-            {open.has(m.id) && <div className="mt-1.5 whitespace-pre-wrap pl-5 text-[12.5px] leading-relaxed text-fg-2">{m.content}</div>}
-            <div className="mt-1.5 flex items-center gap-2 pl-5 font-mono text-[10.5px] text-fg-3">
+            {open.has(m.id) && <div className="mt-1.5 whitespace-pre-wrap break-words pl-5 text-[12.5px] leading-relaxed text-fg-2">{m.content}</div>}
+            <div className="mt-1.5 flex flex-wrap items-center gap-2 pl-5 font-mono text-[10.5px] text-fg-3">
               <span>#{m.id}</span>
               <span>{relTime(m.created_at)}</span>
               {m.tags && m.tags.split(",").map((t) => <span key={t} className="chip py-0 text-[10px]">{t.trim()}</span>)}

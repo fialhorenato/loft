@@ -2,16 +2,19 @@
 //! `killall`) go through Loft, which lets them stop only the agent's own processes and asks the user about any
 //! other (processes.rs). This hook spots the kills that would skip it, because they don't run Loft's `kill`
 //! function or the commands it puts first on PATH:
-//! - the real command by path (`/bin/kill`, `/usr/bin/pkill`);
+//! - the real command by path (`/bin/kill`, `/usr/bin/pkill`), or on Windows by another spelling (`taskkill.exe`,
+//!   `TASKKILL`, `C:\Windows\System32\taskkill.exe`) that skips the function;
 //! - through `sudo` or `doas`, which reset PATH, or `command` or `builtin`, which skip functions;
-//! - a `kill` in another shell's script (`sh -c 'kill 123'`, `bash <<EOF`, `watch 'kill 1'`), where that shell's
-//!   own builtin runs;
+//! - a `kill` in another shell's script (`sh -c 'kill 123'`, `bash.exe <<EOF`, `watch 'kill 1'`), where that shell's
+//!   own builtin runs, and on Windows any kill `cmd` runs (`cmd //c taskkill //PID 123`, `cmd /d/c "taskkill/pid 1"`,
+//!   `start "" taskkill ...`), which finds the real taskkill;
 //! - with PATH emptied, changed or unset (`env -i kill 1`, `PATH=/bin; xargs kill`), which finds the real command;
 //! - after Loft's functions are removed or replaced (`unset -f kill`, `unfunction kill`, `alias kill=...`).
 //!
-//! It refuses those, telling the agent to run the kill by name, where Loft asks the user about any process that
+//! On Windows Loft's functions include `taskkill`. It refuses those, telling the agent to run the kill by name, where Loft asks the user about any process that
 //! isn't the agent's. (A hook's "ask" doesn't reach the user: in auto mode Claude Code's classifier answers it.)
-//! Everything else runs.
+//! A command that runs PowerShell (`powershell`, `pwsh`), `wmic` or `tskill`, which can stop any process in ways it
+//! can't read, goes to Loft instead (`POST /guard/<agent id>`), which asks the user. Everything else runs.
 //!
 //! Claude runs it before every Bash call, so it is a plain scan of the command's shell text, in this binary
 //! (`loft kill-guard`) and before any runtime starts. It looks through wrappers (`xargs`, `find -exec`, `watch`,
@@ -41,10 +44,11 @@ pub const ARG: &str = "kill-guard";
 /// claude's environment.
 pub const URL_VAR: &str = "LOFT_GUARD_URL";
 
-const REFUSAL: &str = "Loft refused this command: it runs kill, pkill or killall by path, through sudo, `command` \
-or `builtin`, as another shell's `kill`, with PATH changed, or after unsetting or redefining Loft's kill, where Loft \
-can't tell whose processes it stops. Run kill, pkill or killall by name, right in your command: Loft lets them stop \
-your own processes, and asks the user before stopping any other.";
+const REFUSAL: &str = "Loft refused this command: it runs kill, pkill, killall or taskkill by path or another \
+spelling (`taskkill.exe`), through sudo, `command` or `builtin`, as another shell's `kill` or inside `cmd`, with PATH \
+changed, or after unsetting or redefining Loft's kill, where Loft can't tell whose processes it stops. Run kill, \
+pkill or killall (or taskkill on Windows) by name, right in your command: Loft lets them stop your own processes, and \
+asks the user before stopping any other.";
 
 /// Runs as the hook: reads Claude Code's hook input on stdin and exits 2, which blocks the call and shows stderr to
 /// the agent, for a kill that skips Loft's or a change to a user's checkout the user didn't allow. Input it can't
@@ -59,8 +63,9 @@ pub fn hook() -> ! {
     // Loft gives every run a GIT_CEILING_DIRECTORIES (agents.rs), which claude passes on to this hook and the command.
     let ceiling: Vec<PathBuf> = std::env::var_os("GIT_CEILING_DIRECTORIES").map(|v| std::env::split_paths(&v).collect()).unwrap_or_default();
     let changes = outside_changes(&input, &ceiling);
-    if let (false, Ok(url)) = (changes.is_empty(), std::env::var(URL_VAR)) {
-        let body = json!({ "changes": changes });
+    let unwatched = unwatched_in(&input);
+    if let (false, Ok(url)) = (changes.is_empty() && unwatched.is_none(), std::env::var(URL_VAR)) {
+        let body = json!({ "changes": changes, "unwatched": unwatched });
         if let Ok(v) = crate::processes::post(&url, &body.to_string())
             && v["allow"] == false
         {
@@ -71,21 +76,37 @@ pub fn hook() -> ! {
     std::process::exit(0)
 }
 
-/// The `hooks` of a settings file that installs the hook, run as `exe kill-guard`. It may wait for the user that long.
+/// The `hooks` of a settings file that installs the hook, run as `exe kill-guard` (by its Git Bash path on Windows, where
+/// Claude Code runs hooks in Git Bash, and by the build an update set aside while it builds the next one, see
+/// `processes::pick_loft`). It may wait for the user that long.
 pub fn hooks(exe: &std::path::Path) -> Value {
-    let command = format!("'{}' {ARG}", exe.to_string_lossy().replace('\'', r"'\''"));
+    hooks_on(exe, cfg!(windows))
+}
+
+fn hooks_on(exe: &std::path::Path, windows: bool) -> Value {
+    let command = if windows {
+        format!("{}\"$l\" {ARG}", crate::processes::pick_loft(exe))
+    } else {
+        format!("'{}' {ARG}", crate::sys::bash_path(exe).replace('\'', r"'\''"))
+    };
     let timeout = crate::agents::TOOL_WAIT.as_secs();
     json!({ "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": command, "timeout": timeout }] }] })
 }
 
 /// The changes a hook input's command makes to checkouts outside `agent-local-storage`, run under the git `ceiling`.
 fn outside_changes(input: &str, ceiling: &[PathBuf]) -> Vec<Change> {
+    outside_changes_within(input, ceiling, Work::new())
+}
+
+fn outside_changes_within(input: &str, ceiling: &[PathBuf], work: Work) -> Vec<Change> {
     let Ok(v) = serde_json::from_str::<Value>(input) else { return vec![] };
     let Some(command) = v["tool_input"]["command"].as_str() else { return vec![] };
-    let Some(cwd) = v["cwd"].as_str().map(PathBuf::from).or_else(|| std::env::current_dir().ok()) else { return vec![] };
+    // On Windows the folder may come in Git Bash's form (`/c/Users/me`).
+    let Some(cwd) = v["cwd"].as_str().map(|c| PathBuf::from(&*crate::sys::from_bash_path(c))).or_else(|| std::env::current_dir().ok()) else { return vec![] };
     // Loft's ceiling is the storage folder.
     let storage = ceiling.first().map(|c| real(c.clone())).unwrap_or_default();
-    checkout_changes(command, &cwd, ceiling).into_iter().filter(|c| !in_agent_storage(&c.folder, &storage)).collect()
+    // A command Loft couldn't check in time asks wherever it runs, even from an agent's own workspace.
+    checkout_changes_within(command, &cwd, ceiling, work).into_iter().filter(|c| c.command == TOO_COMPLEX || !in_agent_storage(&c.folder, &storage)).collect()
 }
 
 fn check(input: &str) -> Result<(), &'static str> {
@@ -100,6 +121,26 @@ fn check(input: &str) -> Result<(), &'static str> {
 pub fn unscoped(command: &str) -> bool {
     let f = scan(command, 0, false);
     f.unscoped || (f.kill && f.path)
+}
+
+/// The program from `UNWATCHED` that `command` runs (`powershell -Command "Stop-Process ..."`, `cmd //c tskill 12`),
+/// through the same wrappers, shells and cmd lines as a kill: Loft asks the user before it runs.
+pub fn unwatched(command: &str) -> Option<&'static str> {
+    scan(command, 0, false).asks
+}
+
+/// A command that runs a program from `UNWATCHED`, which Loft asks the user about.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Unwatched {
+    pub program: String,
+    pub command: String,
+}
+
+/// The `Unwatched` of a hook input's command, if it runs one.
+fn unwatched_in(input: &str) -> Option<Unwatched> {
+    let v: Value = serde_json::from_str(input).ok()?;
+    let command = v["tool_input"]["command"].as_str()?;
+    unwatched(command).map(|p| Unwatched { program: p.into(), command: command.into() })
 }
 
 // ---- changes to a checkout ----------------------------------------------
@@ -161,8 +202,9 @@ struct Dirs {
     goes_on: bool,
     /// An earlier `ln`, `mv`, `cp` or `rm` names a path the guard can't tell (`"$LOCK"`).
     unreadable: bool,
-    /// A function named `cd`, `pushd`, `popd` or `chdir` was defined, or `disable` ran: a `cd` may not be the builtin.
-    shadowed: bool,
+    /// The names of `cd`, `chdir`, `pushd`, `popd` and `eval` a function was defined for, or that `disable` or `enable -n`
+    /// turned off: that one may not be the builtin. `*` when which isn't known.
+    shadowed: Vec<String>,
     /// The shell has `cd`'d (or `pushd`/`popd`'d) since the command began.
     moved: bool,
     /// `CDPATH` is set or exported, or `cdablevars` or `auto_cd` is on: a `cd x` may land somewhere else than `x`.
@@ -266,7 +308,7 @@ impl Dirs {
         let home = || dirs::home_dir().map(|h| h.to_string_lossy().into_owned());
         match path {
             p if p == "~" || p.starts_with("~/") => Some(PathBuf::from(format!("{}{}", home()?, &p[1..]))),
-            p if p.starts_with('/') => Some(PathBuf::from(p)),
+            p if p.starts_with('/') => Some(PathBuf::from(&*crate::sys::from_bash_path(p))),
             p if p == "~+" || p.starts_with("~+/") => Some(self.cwd.as_deref()?.join(format!(".{}", &p[2..]))),
             p if p.starts_with('~') => Some(PathBuf::from(tilde_user(p)?)),
             p => Some(self.cwd.as_deref()?.join(p)),
@@ -275,6 +317,11 @@ impl Dirs {
 
     /// A `cd` that may not run, or not in this shell (`Cmd::maybe`), left the shell in `places` too: they are seen by what
     /// follows, as after a `cd` that fails.
+    /// Whether `name` (`cd`, `eval`…) may not be the builtin: a function was defined for it, or it was disabled.
+    fn shadows(&self, name: &str) -> bool {
+        self.shadowed.iter().any(|s| s == "*" || s == name)
+    }
+
     fn may_stay(&mut self, places: Vec<PathBuf>) {
         self.pending_chain = if self.goes_on { usize::MAX } else { self.chain };
         for a in places {
@@ -439,13 +486,19 @@ fn missing(folder: &Path) -> bool {
 /// Every change `command`, run in `cwd` with git's `ceiling` folders (GIT_CEILING_DIRECTORIES), makes to a checkout
 /// (see the module docs), each folder once. A folder the guard can't tell (`cd "$dir"`) lets the commands after it run.
 /// The ceiling counts only for a command that is plain git (`plain_git`); any other can move it, so it has none.
+#[cfg(test)]
 pub fn checkout_changes(command: &str, cwd: &Path, ceiling: &[PathBuf]) -> Vec<Change> {
+    checkout_changes_within(command, cwd, ceiling, Work::new())
+}
+
+fn checkout_changes_within(command: &str, cwd: &Path, ceiling: &[PathBuf], work: Work) -> Vec<Change> {
     let mut found = vec![];
+    WORK.with(|w| *w.borrow_mut() = work);
     let start = Some(cwd.to_path_buf());
     let ceiling: Vec<PathBuf> = ceiling.iter().filter(|c| c.is_absolute()).map(|c| real(c.clone())).collect();
     let storage = ceiling.first().cloned().unwrap_or_default();
     let ceiling = if plain_git(command, cwd, &ceiling) { ceiling } else { vec![] };
-    changes(command, &mut Dirs { start: start.clone(), cwd: start, ceiling, storage, ..Default::default() }, 0, &mut found);
+    changes(command, &mut Dirs { start: start.clone(), cwd: start.clone(), ceiling, storage, ..Default::default() }, 0, &mut found);
     let mut out: Vec<Change> = vec![];
     for c in found {
         // A symlink into a user's checkout counts as that checkout.
@@ -454,11 +507,49 @@ pub fn checkout_changes(command: &str, cwd: &Path, ceiling: &[PathBuf]) -> Vec<C
             out.push(Change { folder, ..c });
         }
     }
+    // A command too big to check in time asks, in the folder it starts in, whatever else it changes there.
+    if WORK.with(|w| w.borrow().spent_up) {
+        out.push(Change { folder: start.as_deref().map(outermost_checkout).unwrap_or_default(), command: TOO_COMPLEX.into() });
+    }
     out
 }
 
+/// The command of the Change a command gets when it went over the budget below.
+const TOO_COMPLEX: &str = "(too complex for Loft to check)";
+
+/// What checking one command may spend: texts examined and time. Nested texts (a heredoc's substitutions, `eval`,
+/// repeated passes) can multiply, and past this the command asks instead of the guard running on.
+const MAX_WORK: usize = 2000;
+const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+
+struct Work {
+    left: usize,
+    started: std::time::Instant,
+    spent_up: bool,
+}
+
+impl Work {
+    fn new() -> Self {
+        Work { left: MAX_WORK, started: std::time::Instant::now(), spent_up: false }
+    }
+
+    /// Whether one more text may be examined.
+    fn spend(&mut self) -> bool {
+        if self.left == 0 || self.started.elapsed() > MAX_TIME {
+            self.spent_up = true;
+            return false;
+        }
+        self.left -= 1;
+        true
+    }
+}
+
+thread_local! {
+    static WORK: std::cell::RefCell<Work> = std::cell::RefCell::new(Work::new());
+}
+
 fn changes(text: &str, dirs: &mut Dirs, depth: usize, out: &mut Vec<Change>) {
-    if depth > MAX_DEPTH {
+    if depth > MAX_DEPTH || !WORK.with(|w| w.borrow_mut().spend()) {
         return;
     }
     // The whole text, so a mention inside a `<(…)` or a subshell counts too.
@@ -509,7 +600,7 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
                 dirs.set_git_env(v);
             }
         }
-        let family = |n: &str| matches!(base(n), "cd" | "chdir" | "pushd" | "popd");
+        let family = |n: &str| matches!(base(n), "cd" | "chdir" | "pushd" | "popd" | "eval");
         // A loop's next pass starts where the last one ended: its body is checked once more when it ends.
         while loops.last().is_some_and(|&(done, _)| done == i) {
             let (done, start) = loops.pop().unwrap();
@@ -540,7 +631,23 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
             // `functions+=(cd :)`: the array holds pairs of a name and a body.
             || all.iter().any(|w| w.strip_prefix("functions+=(").is_some_and(|r| r.trim_end_matches(')').split_whitespace().any(family)))
             || (all.iter().any(|w| w == "autoload") && all.iter().any(|n| family(n)));
-        dirs.shadowed |= defines || all.iter().any(|w| w == "disable");
+        if defines {
+            // Which of them: every one the command names (a body that calls `cd` counts too, as before).
+            let named = all.iter().flat_map(|w| w.trim_start_matches("functions[").trim_start_matches("functions+=(").split([']', ')', ' '])).filter(|n| family(n));
+            dirs.shadowed.extend(named.map(|n| base(n).to_string()));
+        }
+        // `disable -r time` turns off only `time`; a pattern (`disable -m 'c*'`) or a name the guard can't read
+        // (`disable $x`, `disable {cd,x}`, `disable $(echo cd)`, `autoload $x`) may be any.
+        if let Some(d) = all.iter().position(|w| w == "disable" || w == "autoload" || (w == "enable" && all.iter().any(|a| a == "-n"))) {
+            let plain = |a: &str| !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'));
+            for a in &all[d + 1..] {
+                if a == "-m" || !plain(a) {
+                    dirs.shadowed.push("*".into());
+                } else if !a.starts_with('-') {
+                    dirs.shadowed.push(a.to_string());
+                }
+            }
+        }
         if all.iter().any(|w| w == "add-zsh-hook" || w.contains("_functions")) {
             // The shell runs a function by itself (`chpwd_functions=(f)`): where, the guard can't tell.
             out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: all.join(" ") }));
@@ -567,7 +674,7 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
         // `${functions[cd]::=:}`): a `cd` may be shadowed and a body may run anything, so it asks outright.
         if opaque {
             dirs.cd_search = true;
-            dirs.shadowed = true;
+            dirs.shadowed.push("*".into());
             dirs.lose();
             out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: all.join(" ") }));
         }
@@ -665,7 +772,7 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
             }
         }
         // A shell the guard doesn't read (`tcsh -c 'cd x; …'`, `tcsh <<< 'cd x'`, `fish --command`): what it runs is unknown, whatever its flags.
-        if unread_shell(name) {
+        if !shell_name(&program(name.trim_start_matches('='))) && unread_shell(name) {
             out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: words.join(" ") }));
             dirs.made = true;
             continue;
@@ -702,17 +809,21 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
                 dirs.unreadable = true;
                 dirs.moved = true;
             }
+            // A handler that runs early may redefine or disable `cd` (`trap 'disable cd' USR1`): a later one may not be the builtin.
+            if !trap_defers(text, words, true) && handler.is_some() {
+                dirs.shadowed.push("*".into());
+            }
             for h in args.iter().find(|a| !a.starts_with('-') && !a.is_empty()) {
                 if !dirs.traps.contains(h) {
                     dirs.traps.push(h.clone());
                 }
             }
         }
-        // zsh's `=zsh` is the path of `zsh`.
-        let name = base(name.trim_start_matches('='));
-        // A shell is found under any case (`BASH`, which macOS runs as `bash`).
-        let lower = name.to_lowercase();
-        let name = if shell_name(&lower) { lower.as_str() } else { name };
+        // zsh's `=zsh` is the path of `zsh`. A program is found under any case and Windows extension (`GIT`, `git.exe`);
+        // a builtin only as written (`program`).
+        let written = base(name.trim_start_matches('='));
+        let prog = program(written);
+        let name = prog.as_str();
         let chdir = env_chdir(&all[..all.len() - words.len()]);
         // GNU coreutils under their Homebrew names (`gmv`, `gln`, `gcp`).
         let tool = name.strip_prefix('g').filter(|n| matches!(*n, "ln" | "mv" | "cp" | "rm" | "install")).unwrap_or(name);
@@ -760,8 +871,10 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
         if matches!(name, "cd" | "chdir" | "pushd" | "popd") {
             dirs.moved = true;
         }
-        // Another program's `cd` doesn't move the shell, for the commands after it too.
-        let foreign = matches!(name, "cd" | "chdir" | "pushd" | "popd") && (dirs.shadowed || !shell_builtin(&all[..all.len() - words.len()], &cmds[i].quoted, &words[0]));
+        // Another program's `cd` doesn't move the shell, for the commands after it too. Nor does another program's `eval`
+        // (`env eval`, `/x/eval`, zsh's `command eval`), which runs nothing in the shell: its text is still read, but a `cd`
+        // in it only may have moved the shell.
+        let foreign = matches!(name, "cd" | "chdir" | "pushd" | "popd" | "eval") && (dirs.shadows(name) || !shell_builtin(&all[..all.len() - words.len()], &cmds[i].quoted, &words[0]));
         dirs.goes_on |= foreign;
         let maybe = cmds[i].maybe || cmds[i].piped || foreign;
         let before: Vec<PathBuf> = dirs.alts.iter().cloned().chain(dirs.cwd.clone()).collect();
@@ -776,7 +889,12 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
                         dirs.alts.clear();
                         dirs.cd(dirs::home_dir());
                     }
-                    Some((d, _)) if (d != "-" && two_words) || dirs.cd_search || dirs.shadowed => dirs.lose(),
+                    Some((d, _)) if (d != "-" && two_words) || dirs.cd_search => {
+                        // Wherever else it lands, the folder named is one place the shell may be.
+                        let named = dirs.at_text(d).filter(|_| !folder_expands(d));
+                        dirs.lose();
+                        dirs.alts.extend(named);
+                    }
                     Some(("-", _)) => {
                         // After a failed `cd` or a `popd` the folder `cd -` goes to may be any the command left.
                         let keep = !dirs.alts.is_empty() || dirs.popped;
@@ -853,7 +971,7 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
                 let left = dirs.left.clone();
                 dirs.popped = true;
                 match dirs.stack.pop() {
-                    _ if !plain || dirs.cd_search || dirs.shadowed => dirs.lose(),
+                    _ if !plain || dirs.cd_search => dirs.lose(),
                     // The folder pushed was one the guard lost.
                     Some(None) => dirs.lose(),
                     Some(to) => {
@@ -894,7 +1012,8 @@ fn run(text: &str, cmds: &[Cmd], range: std::ops::Range<usize>, dirs: &mut Dirs,
                 continue;
             }
             // An alias this line defined, called by name or named in the text `eval` runs (`eval 'true; g'`).
-            n if dirs.aliases.iter().any(|a| a == n) || (n == "eval" && !dirs.aliases.is_empty()) => {
+            // An alias is called only as it was defined (`alias G=…` then `G`, not `g`).
+            n if dirs.aliases.iter().any(|a| a == written) || (n == "eval" && !dirs.aliases.is_empty()) => {
                 // An alias this line defined: what it runs isn't followed.
                 out.extend(unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: words.join(" ") }));
                 dirs.made = true;
@@ -1060,11 +1179,9 @@ fn reads_state(all: &[String]) -> (bool, bool) {
     for (i, w) in all.iter().enumerate() {
         let start = w.trim_start_matches(['$', '{', '"', '\'']);
         opaque |= ["options+=", "options=", "functions+=", "functions="].iter().any(|n| start.starts_with(n));
-        // `functions[` or `options[` anywhere in a word may name an element something writes (`x=functions[cd]=0`,
-        // `(( 1,functions[cd]=0 ))`, `strftime -s 'functions[f]'`). A read has `$` or `{` before it (`$functions[f]`,
-        // `${options[errexit]}`), and a name that ends in the letters (`myfunctions[1]`, `.options[0]`) is another word.
+        // `functions[` or `options[` anywhere in a word may name an element something writes (see `element_writes`).
         for n in ["functions[", "options["] {
-            opaque |= w.match_indices(n).any(|(p, _)| !w[..p].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '$' | '{' | '.' | '_')));
+            opaque |= element_writes(w, n).next().is_some();
         }
         // `${name=…}`, `${name:=…}`, `${name::=…}` with a name that isn't a plain identifier, the `(P)` flag, and an assignment
         // after a nested `}`.
@@ -1080,8 +1197,7 @@ fn reads_state(all: &[String]) -> (bool, bool) {
         }
         // A shell may be started by any program in front of it (`nohup zsh -T -c …`, `xargs zsh`): look at any place in the
         // words. Its options come before the script or the `-c` text, whose first word isn't one.
-        let name = base(w.trim_start_matches('='));
-        let name = name.to_lowercase();
+        let name = program(w.trim_start_matches('='));
         let name = name.as_str();
         if matches!(name, "zsh" | "bash" | "sh" | "ksh" | "dash") {
             let mut args = all[i + 1..].iter();
@@ -1135,16 +1251,35 @@ fn reads_state(all: &[String]) -> (bool, bool) {
 
 /// The texts `$( … )` and `` ` … ` `` in `s` run (a here-document body), each as written between its brackets.
 fn substitutions(s: &str) -> Vec<String> {
-    let c: Vec<char> = s.chars().collect();
+    // A backslash before a newline joins the lines first (`$\<newline>(` is `$(`); an escaped backslash stays as it is.
+    let mut c: Vec<char> = vec![];
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match (ch, chars.peek()) {
+            ('\\', Some('\n')) => {
+                chars.next();
+            }
+            ('\\', Some(_)) => {
+                c.push(ch);
+                c.extend(chars.next());
+            }
+            _ => c.push(ch),
+        }
+    }
     let mut out = vec![];
     let mut i = 0;
     while i < c.len() {
-        if c[i] == '$' && c.get(i + 1) == Some(&'(') {
+        if c[i] == '\\' {
+            // `\`` and `\$(` are literal text.
+            i += 2;
+        } else if c[i] == '$' && c.get(i + 1) == Some(&'(') {
             // To the end of the body: a `)` in a quote, a pattern or after a backslash can't end it early.
             out.push(c[i + 2..].iter().collect());
             i += 2;
         } else if c[i] == '`' {
-            out.push(c[i + 1..].iter().collect());
+            // Up to the next backtick that isn't escaped, unescaped as the shell does. Each backtick starts one, whatever
+            // pairing the ones before it would make: a backtick in a quote or a comment inside `$(…)` is only text.
+            out.extend(backtick_readings(&c, i + 1, false).0.into_iter().map(|b| b.into_iter().collect::<String>()));
             i += 1;
         } else {
             i += 1;
@@ -1257,7 +1392,7 @@ fn stack_entry(word: &str) -> bool {
 /// (a relative one goes from the one before), as one option or bundled (`-iC <folder>`).
 fn env_chdir(prefix: &[String]) -> Vec<&str> {
     let mut found = vec![];
-    let mut it = prefix.iter().skip_while(|w| base(w) != "env").skip(1);
+    let mut it = prefix.iter().skip_while(|w| program(w) != "env").skip(1);
     while let Some(o) = it.next() {
         if let Some(d) = o.strip_prefix("--chdir=") {
             found.push(d);
@@ -1678,7 +1813,7 @@ fn real(path: PathBuf) -> PathBuf {
 fn real_at(path: PathBuf, links: usize) -> PathBuf {
     for base in path.ancestors() {
         let rest = path.strip_prefix(base).unwrap_or(Path::new(""));
-        if let Ok(r) = std::fs::canonicalize(base) {
+        if let Ok(r) = crate::sys::canonical(base) {
             return if rest.as_os_str().is_empty() { r } else { r.join(rest) };
         }
         // As many links as the system follows (a loop never resolves).
@@ -1845,6 +1980,7 @@ fn git_reads(sub: &str, rest: &[&str]) -> bool {
 }
 
 /// `~name` or `~name/rest` with the home folder of the user `name` (from the user database). None when there is no such user.
+#[cfg(unix)]
 fn tilde_user(path: &str) -> Option<String> {
     let (name, rest) = path.strip_prefix('~')?.split_once('/').map_or((&path[1..], ""), |(n, r)| (n, &path[path.len() - r.len() - 1..]));
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
@@ -1865,10 +2001,19 @@ fn tilde_user(path: &str) -> Option<String> {
     Some(format!("{home}{rest}"))
 }
 
-/// `path` from `cwd`, `~` and `$HOME` expanded and `..` folded (after the links on the way are followed when `physical`). None when it holds another variable or a substitution.
+/// Windows has no user database to look `~name` up in.
+#[cfg(not(unix))]
+fn tilde_user(_path: &str) -> Option<String> {
+    None
+}
+
+/// `path` from `cwd`, `~` and `$HOME` expanded, a Git Bash drive (`/c/...`) read as the drive on Windows, and `..`
+/// folded (after the links on the way are followed when `physical`). None when it holds another variable or a
+/// substitution.
 fn resolve(cwd: &Path, path: &str, physical: bool) -> Option<PathBuf> {
     let home = || dirs::home_dir().map(|h| h.to_string_lossy().into_owned());
     let path = match path {
+        p if p.starts_with('/') => crate::sys::from_bash_path(p).into_owned(),
         p if p == "~" || p.starts_with("~/") => format!("{}{}", home()?, &p[1..]),
         p if p.starts_with("$HOME") => format!("{}{}", home()?, &p[5..]),
         p if p.starts_with("${HOME}") => format!("{}{}", home()?, &p[7..]),
@@ -1913,6 +2058,8 @@ struct Found {
     kill: bool,
     /// Changes PATH (`PATH=/bin; xargs kill` finds the real kill), or unsets it.
     path: bool,
+    /// The first program it runs that can stop any process and that Loft can't watch (`UNWATCHED`): the user is asked.
+    asks: Option<&'static str>,
 }
 
 impl Found {
@@ -1920,6 +2067,7 @@ impl Found {
         self.unscoped |= f.unscoped;
         self.kill |= f.kill;
         self.path |= f.path;
+        self.asks = self.asks.or(f.asks);
     }
 }
 
@@ -1942,13 +2090,26 @@ fn scan(text: &str, depth: usize, shell: bool) -> Found {
     f
 }
 
-const KILLS: [&str; 3] = ["kill", "pkill", "killall"];
+/// The kill tools Loft's functions stand in for (`taskkill` only on Windows).
+const KILLS: [&str; 4] = ["kill", "pkill", "killall", "taskkill"];
+
+/// Programs that can stop any process in a way the guard can't read (PowerShell's `Stop-Process`, `wmic process ...
+/// delete`, `tskill`) and Loft has no function for: a command that runs one, by any spelling, asks the user, like one
+/// too complex to check.
+const UNWATCHED: [&str; 4] = ["powershell", "pwsh", "wmic", "tskill"];
 
 /// What one simple command does, through its wrappers and any shell text it hands on.
 fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
     let mut f = Found::default();
     // A command that only assigns, PATH among them (`PATH=/bin; ...`, `path+=(/bin)`).
     f.path |= cmds[i].words.iter().all(|w| assignment(w).is_some()) && cmds[i].words.iter().any(|w| sets_path(w));
+    // zsh's `functions[kill]='/bin/kill "$@"'` redefines Loft's kill, and `aliases[kill]=...` points the name
+    // elsewhere. Read from every word before anything reads one as a program (the value's last part can look like any:
+    // `...; : /zsh`, `...; : /env`), and in every form that writes it.
+    if writes_kill_function(&cmds[i].words) {
+        f.unscoped = true;
+        return f;
+    }
     let mut runs = vec![cmds[i].words.clone()];
     while let Some(words) = runs.pop() {
         let mut bypass = false;
@@ -1960,26 +2121,63 @@ fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
             }
         };
         let Some((name, args)) = words.split_first() else { continue };
+        let prog = program(name);
+        if let Some(p) = unwatched_program(name) {
+            f.asks = f.asks.or(Some(p));
+            continue;
+        }
+        if let Some(k) = kill_program(name) {
+            f.kill = true;
+            // A path, or another spelling Windows finds (`taskkill.exe`, `KILL`), runs the real command, not Loft's
+            // function.
+            f.unscoped |= bypass || name != k || (k == "kill" && shell);
+            continue;
+        }
+        if prog == "cmd" {
+            if let Some(text) = cmd_text(args).or_else(|| shell_script(cmds, i, &[])) {
+                f.add(scan_cmd(&text, depth + 1));
+            }
+            continue;
+        }
+        // A shell by any spelling Windows finds (`bash.exe`, `"C:\Program Files\Git\bin\bash.exe"`).
+        if shell_name(&prog) {
+            if let Some(text) = shell_script(cmds, i, args) {
+                f.add(scan(&text, depth + 1, true));
+            }
+            continue;
+        }
+        // Git Bash's `start` (`/usr/bin/start`) runs its command through cmd's, which gets the words quoted as Git Bash
+        // passes them on: only the ones with a space, or empty.
+        if prog == "start" {
+            let line: Vec<String> = words.iter().map(|w| if w.is_empty() || w.contains(char::is_whitespace) { format!("\"{w}\"") } else { w.clone() }).collect();
+            f.add(scan_cmd(&line.join(" "), depth + 1));
+            continue;
+        }
         match base(name) {
-            _ if shell_name(&base(name).to_lowercase()) => {
-                if let Some(text) = shell_script(cmds, i, args) {
-                    f.add(scan(&text, depth + 1, true));
+            _ if prog == "find" => runs.extend(find_execs(args)),
+            "eval" => f.add(scan(&args.join(" "), depth + 1, shell)),
+            // `emulate zsh -c 'unfunction kill'` runs its text as zsh's own. `-c` may share its word with other options
+            // (`-co extendedglob 'text'`, `+c`), so every word after it is scanned.
+            "emulate" => {
+                if let Some(c) = args.iter().position(|a| a.starts_with(['-', '+']) && a[1..].contains('c')) {
+                    for text in &args[c + 1..] {
+                        f.add(scan(text, depth + 1, shell));
+                    }
                 }
             }
-            k if KILLS.contains(&k) => {
-                f.kill = true;
-                f.unscoped |= bypass || name.contains('/') || (k == "kill" && shell);
-            }
-            "find" => runs.extend(find_execs(args)),
-            "eval" => f.add(scan(&args.join(" "), depth + 1, shell)),
             // Removing or replacing Loft's functions, or pointing the name at the real command.
             // Only a name that is exactly kill, pkill or killall counts: `unset skills` or `alias skillcheck=...`
             // stop nothing.
             "unset" | "unfunction" | "unhash" | "disable" | "enable" | "alias" | "hash" | "functions" => {
                 let maps = matches!(base(name), "alias" | "hash");
+                let mut pattern = false;
                 let mut it = args.iter();
                 while let Some(a) = it.next() {
-                    if a.starts_with(['-', '+']) {
+                    // After `-m`, every word is a pattern, whatever it starts with (ksh's `+(kill)`, extendedglob's
+                    // `-#kill`); an option word (`-f`, `--`) matches no kill name.
+                    if !pattern && a.starts_with(['-', '+']) {
+                        // The names are patterns (`unfunction -m 'kil*'`, `disable -fm '*'`).
+                        pattern |= a.starts_with('-') && a.contains('m') && matches!(base(name), "unset" | "unfunction" | "unhash" | "disable");
                         // bash's `hash -p /bin/kill k` points `k` at the path: the text after the `p`
                         // (`hash -p/bin/kill k`), or else the next word.
                         if let Some((_, attached)) = a.split_once('p').filter(|_| base(name) == "hash" && a.starts_with('-')) {
@@ -1992,8 +2190,13 @@ fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
                     }
                     let (n, value) = a.split_once('=').filter(|_| maps).unzip();
                     let n = n.unwrap_or(a.as_str());
-                    // zsh's `unset 'functions[kill]'` removes the function too.
-                    f.unscoped |= KILLS.contains(&n) || subscript(n).is_some_and(|k| KILLS.contains(&k));
+                    // zsh's `unset 'functions[kill]'` removes the function too. Braces make several names
+                    // (`unset kil{l,x}`); too many to read asks.
+                    let names = expand_braces(n, &mut 64).unwrap_or_else(|| vec!["kill".to_string()]);
+                    f.unscoped |= names.iter().any(|n| KILLS.contains(&n.as_str()) || subscript(n).is_some_and(|k| KILLS.contains(&k)));
+                    f.unscoped |= names.iter().any(|n| brace_left(n));
+                    // A pattern that may match a kill name or a parameter that holds functions (`unset -m 'func*'`).
+                    f.unscoped |= pattern && KILLS.iter().chain(&FUNC_PARAMS).any(|k| may_match(n, k));
                     // What an alias or a hashed name runs: `alias k=/bin/kill` and zsh's `hash k=/bin/kill` reach
                     // the real kill under another name.
                     if let Some(value) = value {
@@ -2003,10 +2206,149 @@ fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
                 f.path |= name == "unset" && args.iter().any(|a| a == "PATH" || a == "path");
             }
             "export" | "typeset" | "declare" | "local" | "readonly" => f.path |= args.iter().any(|a| sets_path(a)),
-            // zsh's `functions[kill]='/bin/kill "$@"'` redefines Loft's kill.
-            _ => {
-                let key = name.split_once('=').and_then(|(k, _)| subscript(k.strip_suffix('+').unwrap_or(k)));
-                f.unscoped |= key.is_some_and(|k| KILLS.contains(&k));
+            _ => {}
+        }
+    }
+    f
+}
+
+/// The kill tool a command name runs, by any spelling (see [`program`]).
+fn kill_program(name: &str) -> Option<&'static str> {
+    let p = program(name);
+    KILLS.iter().copied().find(|k| *k == p)
+}
+
+/// The `UNWATCHED` program a command name runs, by any spelling (see [`program`]).
+fn unwatched_program(name: &str) -> Option<&'static str> {
+    let p = program(name);
+    UNWATCHED.iter().copied().find(|u| *u == p)
+}
+
+/// The command line `cmd` runs after `/c`, `/k` or `/r` (in any case, attached or not, and written `//c` in Git Bash,
+/// which would read `/c` as a path). Switches may share a word (`/d/c`, `/q//c`). None when it reads its commands
+/// from stdin.
+fn cmd_text(args: &[String]) -> Option<String> {
+    for (at, a) in args.iter().enumerate() {
+        let mut opt = a.as_str();
+        loop {
+            opt = opt.strip_prefix("//").or_else(|| opt.strip_prefix('/'))?;
+            if opt.starts_with(['c', 'C', 'k', 'K', 'r', 'R']) {
+                let rest = std::iter::once(&opt[1..]).chain(args[at + 1..].iter().map(String::as_str));
+                return Some(rest.collect::<Vec<_>>().join(" "));
+            }
+            // A switch ends at the next `/`, or with its word.
+            let Some(next) = opt.find('/') else { break };
+            opt = &opt[next..];
+        }
+    }
+    None
+}
+
+/// What a word cmd may run as its program finds: a kill tool or an `UNWATCHED` program, read as the whole word (a path:
+/// `C:/Windows/System32/taskkill.exe`) or, unquoted, up to its first `/`, where cmd ends a program's name
+/// (`taskkill/pid 1`).
+fn cmd_word(word: &str, quoted: bool) -> Found {
+    let word = word.trim_start_matches('@');
+    let head = if quoted { word } else { word.split('/').next().unwrap_or_default() };
+    let mut f = Found::default();
+    for name in [word, head] {
+        if kill_program(name).is_some() {
+            (f.kill, f.unscoped) = (true, true);
+        }
+        f.asks = f.asks.or(unwatched_program(name));
+    }
+    f
+}
+
+/// What a `cmd` command line runs (see the module docs): each command in it, split at `&`, `|`, `(`, `)` and new lines
+/// outside quotes (with `^` escaping a character), past `@`, `call`, `start` and its options, a `for`'s `do`, and in an
+/// `if` any word. cmd has none of Loft's functions and finds the real taskkill, so any kill tool it runs skips Loft's.
+fn scan_cmd(text: &str, depth: usize) -> Found {
+    let mut f = Found::default();
+    if depth > MAX_DEPTH {
+        return f;
+    }
+    // Each command's words, and whether each was quoted.
+    let mut commands: Vec<Vec<(String, bool)>> = vec![vec![]];
+    let (mut word, mut quoted, mut in_quote, mut started) = (String::new(), false, false, false);
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        let end_word = |words: &mut Vec<(String, bool)>, word: &mut String, quoted: &mut bool, started: &mut bool| {
+            if std::mem::take(started) {
+                words.push((std::mem::take(word), std::mem::take(quoted)));
+            }
+        };
+        match ch {
+            '"' => {
+                in_quote = !in_quote;
+                (quoted, started) = (true, true);
+            }
+            '^' if !in_quote => {
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                    started = true;
+                }
+            }
+            '&' | '|' | '(' | ')' | '\n' | '\r' if !in_quote => {
+                end_word(commands.last_mut().unwrap(), &mut word, &mut quoted, &mut started);
+                commands.push(vec![]);
+            }
+            c if c.is_whitespace() && !in_quote => end_word(commands.last_mut().unwrap(), &mut word, &mut quoted, &mut started),
+            c => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        commands.last_mut().unwrap().push((word, quoted));
+    }
+    for words in commands {
+        let mut k = 0;
+        while let Some((w, q)) = words.get(k) {
+            let w = w.trim_start_matches('@');
+            // cmd ends an unquoted program name at a `/` (`cmd/c`, `start/b`): the rest of the word is its switches.
+            let (head, switches) = match w.find('/') {
+                Some(at) if !q && !program(&w[..at]).is_empty() => (&w[..at], &w[at..]),
+                _ => (w, ""),
+            };
+            match program(head).as_str() {
+                // `do` and `else` start a command after a `for`'s or an `if`'s parentheses.
+                "" | "call" | "do" | "else" => k += 1,
+                "start" => {
+                    // `/d <folder>` may take the next word as its value, and Git Bash may have dropped a title's
+                    // quotes: any kill among its words counts.
+                    words[k + 1..].iter().for_each(|(x, q)| f.add(cmd_word(x, *q)));
+                    k += 1;
+                    // Its options (`/b`, `/min`) and its window's title (a quoted word, with more after it), in any order.
+                    let mut titled = false;
+                    loop {
+                        match words.get(k) {
+                            Some((o, false)) if o.starts_with('/') => k += 1,
+                            Some((_, true)) if !titled && words.len() > k + 1 => (titled, k) = (true, k + 1),
+                            _ => break,
+                        }
+                    }
+                }
+                "for" => match words[k..].iter().position(|(d, q)| !q && d.eq_ignore_ascii_case("do")) {
+                    Some(at) => k += at + 1,
+                    None => break,
+                },
+                "if" => {
+                    words[k + 1..].iter().for_each(|(x, q)| f.add(cmd_word(x, *q)));
+                    break;
+                }
+                "cmd" => {
+                    let args: Vec<String> = std::iter::once(switches).filter(|s| !s.is_empty()).map(String::from).chain(words[k + 1..].iter().map(|(x, _)| x.clone())).collect();
+                    if let Some(text) = cmd_text(&args) {
+                        f.add(scan_cmd(&text, depth + 1));
+                    }
+                    break;
+                }
+                _ => {
+                    f.add(cmd_word(w, *q));
+                    break;
+                }
             }
         }
     }
@@ -2070,7 +2412,7 @@ fn shell_script(cmds: &[Cmd], i: usize, args: &[String]) -> Option<String> {
     let mut text = c.stdin.clone();
     for up in cmds.iter().filter(|up| up.pipes.iter().any(|&(p, at)| c.pipes.contains(&(p, at + 1)))) {
         if let Run::Words([name, args @ ..]) = unwrap(&up.words, &mut false) {
-            match base(name) {
+            match program(name).as_str() {
                 "echo" | "printf" => text += &args.join(" ").replace("\\n", "\n"),
                 "cat" => text += &up.stdin,
                 _ => {}
@@ -2125,12 +2467,159 @@ fn base(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or_default()
 }
 
+/// Shell builtins the guards match by name. Only the exact name is the builtin: `EVAL` or `CD` is a program (macOS
+/// runs /usr/bin/cd, which moves nothing) or no command at all.
+const BUILTINS: &[&str] = &["cd", "chdir", "pushd", "popd", "eval", "source", "alias", "unalias", "trap", "exec", "builtin", "export", "declare", "typeset", "local", "readonly", "unset", "unfunction", "unhash", "functions", "hash", "enable", "disable", "noglob", "nocorrect", "coproc", "repeat"];
+
+/// The program a command word runs, as both guards match it: its name without the path (its last part, after `/`, `\\`
+/// or a drive's `:`), case-folded and without a Windows `.exe`, `.cmd`, `.bat` or `.com`. macOS and Windows find a
+/// program under any case (`GIT`, and `baſh` with a long s, run git and bash), and Windows under those extensions
+/// (`git.exe`, `npm.cmd`, `C:\\Windows\\System32\\taskkill.exe`). A shell builtin's name is kept as written.
+fn program(name: &str) -> String {
+    let written = name.rsplit(['/', '\\', ':']).next().unwrap_or_default();
+    // Case folding as APFS does it: lower case, and the letters that fold to ASCII ones lower case leaves alone.
+    let mut folded = String::new();
+    for c in written.chars().flat_map(char::to_lowercase) {
+        match c {
+            'ſ' => folded.push('s'),
+            'ß' => folded.push_str("ss"),
+            'ﬀ' => folded.push_str("ff"),
+            'ﬁ' => folded.push_str("fi"),
+            'ﬂ' => folded.push_str("fl"),
+            'ﬃ' => folded.push_str("ffi"),
+            'ﬄ' => folded.push_str("ffl"),
+            'ﬅ' | 'ﬆ' => folded.push_str("st"),
+            c => folded.push(c),
+        }
+    }
+    let folded = match folded.rsplit_once('.') {
+        Some((stem, "exe" | "cmd" | "bat" | "com")) if !stem.is_empty() => stem.to_string(),
+        _ => folded,
+    };
+    if BUILTINS.contains(&folded.as_str()) && folded != written { written.to_string() } else { folded }
+}
+
 /// The key of an element of a zsh special parameter that holds functions or aliases (`functions[kill]`,
 /// `dis_functions[kill]`, `aliases[kill]`), quotes removed.
 fn subscript(w: &str) -> Option<&str> {
     let (param, key) = w.strip_suffix(']')?.split_once('[')?;
-    let params = ["functions", "dis_functions", "functions_source", "aliases", "dis_aliases", "galiases"];
-    params.contains(&param).then(|| key.trim_matches(['"', '\'', '\\']))
+    FUNC_PARAMS.contains(&param).then(|| key.trim_matches(['"', '\'', '\\']))
+}
+
+/// Whether zsh pattern `pat` may match `name`: `*` and `?` are read, and any other pattern character (`[`, `{`, `(`, `#`,
+/// `^`, `~`, `<`, `|`, `\`) or an expansion may match anything.
+fn may_match(pat: &str, name: &str) -> bool {
+    if pat.contains(['[', '{', '(', '#', '^', '~', '<', '|', '\\', '$', '`']) {
+        return true;
+    }
+    match pat.chars().next() {
+        None => name.is_empty(),
+        Some('*') => {
+            let rest = pat.trim_start_matches('*');
+            (0..=name.len()).filter(|&i| name.is_char_boundary(i)).any(|i| may_match(rest, &name[i..]))
+        }
+        Some(c) => {
+            let mut n = name.chars();
+            n.next().is_some_and(|n| c == '?' || c == n) && may_match(&pat[c.len_utf8()..], n.as_str())
+        }
+    }
+}
+
+/// zsh's special parameters that hold functions or aliases.
+const FUNC_PARAMS: [&str; 6] = ["functions", "dis_functions", "functions_source", "aliases", "dis_aliases", "galiases"];
+
+/// The text after each `open` (`functions[`) in `w` that may name an element something writes (`x=functions[cd]=0`,
+/// `(( 1,functions[cd]=0 ))`, `strftime -s 'functions[f]'`). A read has `$` or `{` before it (`$functions[f]`,
+/// `${options[errexit]}`), and a name that ends in the letters (`myfunctions[1]`, `.options[0]`) is another word.
+fn element_writes<'a>(w: &'a str, open: &str) -> impl Iterator<Item = &'a str> {
+    let n = open.len();
+    w.match_indices(open).filter(|(p, _)| !w[..*p].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '$' | '{' | '.' | '_'))).map(move |(p, _)| &w[p + n..])
+}
+
+/// Whether a command's words may write Loft's kill names into a parameter that holds functions or aliases, read the
+/// way the checkout guard reads a write to `functions` (`reads_state`): an element anywhere in a word
+/// (`functions[kill]=…`, `typeset 'aliases[kill]=…'`, `print -v 'functions[kill]'`, `functions[(e)kill]=…`), one an
+/// expansion assigns (`${functions[kill]::=…}`), or the whole parameter (`functions+=(kill …)`, `set -A functions …`,
+/// `${(AA)=functions::=…}`). A key an expansion builds (`functions[$k]`) may be any. A word that only mentions one (an
+/// `echo` or a commit message) counts too: the safe side.
+fn writes_kill_function(words: &[String]) -> bool {
+    let kill_key = |rest: &str| {
+        let key = rest.split(']').next().unwrap_or_default();
+        // A subscript flag: `(e)kill`.
+        let key = if key.starts_with('(') { key.split_once(')').map_or("", |(_, k)| k) } else { key };
+        let key = key.trim_matches(['"', '\'', '\\']);
+        KILLS.contains(&key) || key.contains(['$', '`'])
+    };
+    let assigns = |after: &str| ["=", "+=", ":=", "::="].iter().any(|o| after.starts_with(o));
+    words.iter().enumerate().any(|(i, w)| {
+        FUNC_PARAMS.iter().any(|p| {
+            let start = w.trim_start_matches(['$', '{', '"', '\'']);
+            element_writes(w, &format!("{p}[")).any(kill_key)
+                || w.split("${").skip(1).any(|e| e.trim_start_matches(['+', '=', '~', '^']).strip_prefix(&format!("{p}[")).is_some_and(|r| kill_key(r) && r.split_once(']').is_some_and(|(_, a)| assigns(a))))
+                || [format!("{p}="), format!("{p}+=")].iter().any(|o| start.starts_with(o.as_str()))
+                || (w.contains("${") && ["=", ":=", "::="].iter().any(|o| w.contains(&format!("{p}{o}"))))
+                || (names(w, p, false) && i > 0 && words[i - 1].starts_with(['-', '+']) && words[i - 1].contains('A'))
+                || (names(w, p, true) && names_written(&words[..i]))
+                || expansion_named(words, i)
+        })
+    })
+}
+
+/// Whether word `w` names parameter `p`: through braces (`{functions,x}`; too many to read may), and up to `read`'s
+/// prompt (`functions?prompt`). With `left`, a name-shaped word (up to its `?`) with a brace `expand_braces` leaves
+/// may too (`function{s..s}`, `{f-f}unctions`); not for any command, where `grep -A3 '{'` or `git add -A src/{a}`
+/// would ask.
+fn names(w: &str, p: &str, left: bool) -> bool {
+    let may = |w: &str| left && name_shaped(w) && brace_left(w);
+    expand_braces(w, &mut 64).map_or(true, |ws| ws.iter().map(|w| w.split('?').next().unwrap_or_default()).any(|w| may(w) || w == p))
+}
+
+/// Letters, digits and `_{}.,-$`: a word that may spell a name through braces or an expansion.
+fn name_shaped(w: &str) -> bool {
+    w.chars().all(|c| c.is_ascii_alphanumeric() || "_{}.,-$".contains(c))
+}
+
+/// Whether word `i` is a name built by an expansion (`functions$x`, `"$var"`, up to `read`'s `?prompt`) that `read`,
+/// `set`, `zstyle`, `zformat` or `zparseopts` writes, as the command word (past keywords, assignments and `builtin`,
+/// `command`, `noglob`, `nocorrect`, `exec`, `-`). Not an option's value (`read -t $timeout`, `-u $fd`), nor in a
+/// command that only names one (`echo read $x`).
+fn expansion_named(words: &[String], i: usize) -> bool {
+    let w = words[i].split('?').next().unwrap_or_default();
+    if i == 0 || !w.contains('$') || !name_shaped(w) {
+        return false;
+    }
+    let wrapper = |w: &String| KEYWORDS.contains(&w.as_str()) || assignment(w).is_some() || matches!(w.as_str(), "builtin" | "command" | "noglob" | "nocorrect" | "exec" | "-");
+    let Some(at) = words.iter().position(|w| !wrapper(w)) else { return false };
+    let value = words[i - 1].starts_with('-') && words[i - 1].ends_with(['t', 'k', 'u', 'd', 'p', 'n', 'N', 'i']);
+    at < i && matches!(words[at].as_str(), "read" | "set" | "zstyle" | "zformat" | "zparseopts") && !value && names_written(&words[..i])
+}
+
+/// Whether a word still has a brace after `expand_braces`, which may make other words (`setopt braceccl`'s `k{i}ll`, a
+/// sequence `kil{l..l}`). `${x}` doesn't count.
+fn brace_left(w: &str) -> bool {
+    w.match_indices('{').any(|(i, _)| !w[..i].ends_with('$'))
+}
+
+/// Whether the word after `before` is a name a builtin writes: for `read`, `zstyle`, `zformat` and `zparseopts`, any
+/// of their bare words (`read -A -r functions`, `zstyle -a ctx style functions`, `zformat -a functions ...`); for
+/// `set`, the first word after its options when one has `A` (`set +A functions ...`, `set -A -o noglob functions
+/// ...`, but not `set -A arr functions`). An option ending in `o` takes the next word (`-o noglob`, not `-oerrexit`).
+fn names_written(before: &[String]) -> bool {
+    if before.iter().any(|w| matches!(base(w), "read" | "zstyle" | "zformat" | "zparseopts")) {
+        return true;
+    }
+    let Some(at) = before.iter().rposition(|w| base(w) == "set") else { return false };
+    let (mut array, mut words) = (false, before[at + 1..].iter());
+    while let Some(o) = words.next() {
+        if !o.starts_with(['-', '+']) {
+            return false;
+        }
+        array |= o != "--" && o.contains('A');
+        if o != "--" && o.ends_with('o') && words.next().is_none() {
+            return false;
+        }
+    }
+    array
 }
 
 /// The name a `NAME=value` (or `NAME+=value`) word assigns.
@@ -2237,7 +2726,8 @@ fn unwrap<'a>(words: &'a [String], bypass: &mut bool) -> Run<'a> {
         // `env -iC <folder>`: a bundle whose last option takes the next word.
         let ends_valued = |o: &str| !o.starts_with("--") && o.find(['C', 'u', 'P', 'S']).is_some_and(|at| at + 1 == o.len());
         // Each wrapper with its options that take a value.
-        let name = base(w);
+        let prog = program(w);
+        let name = prog.as_str();
         let valued: &[&str] = match name {
             "sudo" => &["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T"],
             "doas" => &["-u", "-C"],
@@ -2585,7 +3075,7 @@ impl Level {
     }
 }
 
-/// Lexes from `i` to the end, or past the `stop` (`)` or a backtick) that closes a substitution, adding the
+/// Lexes from `i` to the end, or past the `stop` (`)`, or NUL for the text of a backtick command, which `backtick_body` has cut out) that closes a substitution, adding the
 /// commands it finds to `p`. Returns the index it stopped at.
 fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -> usize {
     let mut l = Level::new();
@@ -2674,10 +3164,13 @@ fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -> usize {
                     i += 1;
                     match q {
                         '"' => break,
-                        '\\' => {
+                        // Bash keeps a backslash in double quotes but before these (`"C:\Windows\..."` is that
+                        // path), and drops it with a new line after it.
+                        '\\' if matches!(c.get(i), Some('$' | '`' | '"' | '\\')) => {
                             l.word.extend(c.get(i));
                             i += 1;
                         }
+                        '\\' if c.get(i) == Some(&'\n') => i += 1,
                         '$' if c.get(i) == Some(&'(') => {
                             l.word.push('$');
                             l.cmd(p);
@@ -2686,18 +3179,21 @@ fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -> usize {
                         '`' => {
                             l.word.push('$');
                             l.cmd(p);
-                            i = lex(p, c, i, Some('`'));
+                            let (bodies, next) = backtick_readings(c, i, true);
+                            lex_readings(p, &mut l, &bodies);
+                            i = next;
                         }
                         _ => l.word.push(q),
                     }
                 }
             }
-            '`' if stop == Some('`') => break,
             '`' => {
                 l.in_word = true;
                 l.word.push('$');
                 l.cmd(p);
-                i = lex(p, c, i, Some('`'));
+                let (bodies, next) = backtick_readings(c, i, false);
+                lex_readings(p, &mut l, &bodies);
+                i = next;
             }
             '$' | '<' | '>' if next == Some('(') => {
                 l.in_word = true;
@@ -2740,7 +3236,9 @@ fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -> usize {
                     // `${x:-`cmd`}` too.
                     if n == '`' {
                         l.cmd(p);
-                        i = lex(p, c, i, Some('`'));
+                        let (bodies, next) = backtick_readings(c, i, false);
+                        lex_readings(p, &mut l, &bodies);
+                        i = next;
                     }
                 }
             }
@@ -2916,6 +3414,44 @@ fn closes_arithmetic(c: &[char], i: usize) -> bool {
     false
 }
 
+/// The command a backtick at `i - 1` opens: the text to the next backtick that isn't escaped, with its `\``, `\\` and
+/// `\$` (and `\"`, in double quotes) unescaped as the shell does, and where the text after it starts.
+fn backtick_body(c: &[char], mut i: usize, in_quotes: bool) -> (Vec<char>, usize) {
+    let mut body = vec![];
+    while let Some(&ch) = c.get(i) {
+        i += 1;
+        match ch {
+            '`' => break,
+            '\\' if matches!(c.get(i), Some('`' | '\\' | '$')) || (in_quotes && c.get(i) == Some(&'"')) => {
+                body.push(c[i]);
+                i += 1;
+            }
+            _ => body.push(ch),
+        }
+    }
+    (body, i)
+}
+
+/// The readings of the backtick command at `i - 1`: its `backtick_body` for `in_quotes`, and the other too. Whether `\"`
+/// is unescaped depends on the shell and on quotes and `${…}` the guard can't always follow (`"${x:-'}'`…`}"` closes
+/// differently in bash and zsh), so a command that reads differently either way is checked both ways: a git in either asks.
+fn backtick_readings(c: &[char], i: usize, in_quotes: bool) -> (Vec<Vec<char>>, usize) {
+    let (body, next) = backtick_body(c, i, in_quotes);
+    let other = backtick_body(c, i, !in_quotes).0;
+    let bodies = if other == body { vec![body] } else { vec![body, other] };
+    (bodies, next)
+}
+
+/// Lexes each reading as a command of its own; the first has its command slot already.
+fn lex_readings(p: &mut Parse, l: &mut Level, bodies: &[Vec<char>]) {
+    for (n, body) in bodies.iter().enumerate() {
+        if n > 0 {
+            l.cmd(p);
+        }
+        lex(p, body, 0, Some('\0'));
+    }
+}
+
 /// Reads a `$'...'` string from `i` (past its opening quote) into `word`, with its escapes (`\n`, `\x70`, `\160`)
 /// decoded. Returns the index past its closing quote.
 fn ansi_c_quoted(c: &[char], mut i: usize, word: &mut String) -> usize {
@@ -2991,29 +3527,53 @@ fn read_heredocs(p: &mut Parse, c: &[char], mut i: usize, heredocs: &mut Vec<(St
 #[derive(serde::Deserialize)]
 pub struct GuardRequest {
     changes: Vec<Change>,
+    #[serde(default)]
+    unwatched: Option<Unwatched>,
 }
 
-/// Asks the user about each change to a checkout under the projects folder (that isn't an agent's workspace), one
-/// after the other within one `ASK_TIMEOUT` (the hook's own timeout covers one), and answers the hook with whether
-/// the command may run. It is Allow once or Deny only: there is no rule to save.
+/// Asks the user about a command that runs a program from `UNWATCHED`, then about each change to a checkout under the
+/// projects folder (that isn't an agent's workspace), one after the other within one `ASK_TIMEOUT` (the hook's own
+/// timeout covers one), and answers the hook with whether the command may run. It is Allow once or Deny only: there
+/// is no rule to save.
 pub async fn handle(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
     axum::extract::Path(agent_id): axum::extract::Path<String>,
     axum::Json(req): axum::Json<GuardRequest>,
 ) -> axum::Json<Value> {
     let projects = state.settings.get().projects_dir;
-    let projects = std::fs::canonicalize(&projects).unwrap_or(projects);
-    let storage = std::fs::canonicalize(&state.cfg.storage_dir).unwrap_or_else(|_| state.cfg.storage_dir.clone());
+    let projects = crate::sys::canonical(&projects).unwrap_or(projects);
+    let storage = crate::sys::canonical(&state.cfg.storage_dir).unwrap_or_else(|_| state.cfg.storage_dir.clone());
     let deadline = tokio::time::Instant::now() + ASK_TIMEOUT;
+    if let Some(u) = req.unwatched
+        && let Ok(Some(a)) = state.db.get_agent(&agent_id)
+    {
+        let reason = format!("{} runs {}, which can stop any process, and Loft can't tell whose: {}", a.name, u.program, u.command);
+        let input = json!({ "command": u.command });
+        // A Kill with no rule: Allow once or Deny.
+        let d = crate::agents::ask_permission_for(&state, &a.id, "prompt", "Kill", input, &reason, String::new(), deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+        if !d.allow {
+            let why = d.message.unwrap_or_else(|| "The user denied it.".into());
+            let message = format!(
+                "Loft didn't run this: it runs {}, which can stop processes that aren't yours, so it asked the user. {why} Stop processes with kill, pkill or killall (or taskkill on Windows) by name, right in your command: Loft lets them stop your own.",
+                u.program
+            );
+            return axum::Json(json!({ "allow": false, "message": message }));
+        }
+    }
     for change in req.changes {
         // Read again each time: an "Always allow" for one folder may cover the next.
         let Ok(Some(a)) = state.db.get_agent(&agent_id) else { break };
         let at = change.folder.clone();
-        if !at.starts_with(&projects) || in_agent_storage(&at, &storage) {
+        let unchecked = change.command == TOO_COMPLEX;
+        if !unchecked && (!at.starts_with(&projects) || in_agent_storage(&at, &storage)) {
             continue;
         }
         let folder = at.display().to_string();
-        let reason = format!("{} wants to change your checkout at {folder}, not its own clone: {}", a.name, change.command);
+        let reason = if unchecked {
+            format!("{} runs a command too complex for Loft to check, from {folder}: it may change your checkouts", a.name)
+        } else {
+            format!("{} wants to change your checkout at {folder}, not its own clone: {}", a.name, change.command)
+        };
         let input = json!({ "command": change.command, "folder": folder });
         let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
         let d = crate::agents::ask_permission_for(&state, &a.id, "prompt", "Checkout", input, &reason, String::new(), wait).await;
@@ -3022,8 +3582,9 @@ pub async fn handle(
         }
         let why = d.message.unwrap_or_else(|| "The user denied it.".into());
         let ws = crate::agents::workspace(&state, &a.id);
+        let what = if unchecked { "is too complex for Loft to check and could change the user's own checkouts".to_string() } else { format!("changes {folder}, the user's own checkout") };
         let message = format!(
-            "Loft didn't run this: it changes {folder}, the user's own checkout, so it asked the user. {why} Work in your own clone in your workspace ({}): clone the project there if it isn't yet.",
+            "Loft didn't run this: it {what}, so it asked the user. {why} Work in your own clone in your workspace ({}): clone the project there if it isn't yet.",
             ws.display()
         );
         return axum::Json(json!({ "allow": false, "message": message }));
@@ -3170,6 +3731,426 @@ mod tests {
         }
     }
 
+    /// The value's last part can read as any program (a shell, cmd, a kill tool, PowerShell): the element it sets is
+    /// what counts (#778).
+    #[test]
+    fn redefining_kill_through_a_subscript_is_refused_whatever_the_value_ends_with() {
+        for param in ["functions", "aliases", "dis_functions", "galiases"] {
+            // Shells, cmd, kill tools, PowerShell, and every wrapper `unwrap` peels off.
+            let ends = ["/zsh", "/bash", "/sh", "/cmd", "x:zsh", "x\\\\zsh", "/kill", "/pwsh", "/start", "/find", "/eval"];
+            let wrappers = ["env", "sudo", "doas", "command", "builtin", "xargs", "parallel", "nice", "timeout", "caffeinate", "exec", "stdbuf", "arch", "watch", "script", "nohup", "time", "chronic", "repeat", "noglob", "nocorrect", "coproc", "-", "ENV", "sudo.exe", "x:env", "nohup.cmd"];
+            for end in ends.iter().map(|e| e.to_string()).chain(wrappers.iter().map(|w| format!("/{w}"))) {
+                for cmd in [format!("{param}[kill]='/bin/kill \"$@\"; : {end}'; kill 1234"), format!("{param}[pkill]+='; : {end}'")] {
+                    assert!(unscoped(&cmd), "should refuse: {cmd}");
+                }
+            }
+        }
+        // zsh takes every leading `name=` or `name[key]=` word as an assignment, not only the first.
+        for cmd in [
+            "functions[zz]=: functions[kill]='/bin/kill \"$@\"'; kill 1234",
+            "zz[1]=a functions[kill]='/bin/kill \"$@\"'; kill 1234",
+            "A=1 aliases[kill]=/bin/kill",
+            // After a keyword, a function body, a modifier, or a short `if`'s test (security round 2, R1).
+            "{ functions[kill]='/bin/kill \"$@\"'; }; kill 1234",
+            "if true; then functions[kill]='/bin/kill \"$@\"'; fi; kill 1234",
+            "! functions[kill]='/bin/kill \"$@\"'; kill 1234",
+            "f() { functions[kill]='/bin/kill \"$@\"'; }; f; kill 1234",
+            "for i in 1; do functions[kill]='/bin/kill \"$@\"'; done; kill 1234",
+            "repeat 1 functions[kill]='/bin/kill \"$@\"'; kill 1234",
+            "nocorrect functions[kill]='/bin/kill \"$@\"'; kill 1234",
+            "if [[ a == a ]] functions[kill]='/bin/kill \"$@\"'; kill 1234",
+            "() { functions[kill]='/bin/kill \"$@\"'; }; kill 1234",
+            "{ : } always { functions[kill]='/bin/kill \"$@\"'; }; kill 1234",
+            "while true; do aliases[kill]=/bin/kill; break; done",
+            // `]=` inside a `+=` value (R2).
+            "functions[kill]+='; /bin/kill \"$@\"; : a]=b'; kill 1234",
+            "aliases[pkill]+='x]=y'",
+        ] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+        // A word that only mentions one counts too: the safe side.
+        for cmd in ["echo 'functions[kill]=x'", "git commit -m 'functions[kill]= is refused'"] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+        // Another key, another parameter, a read, or a pattern-free command on other names.
+        for cmd in [
+            "functions[skill]=x",
+            "zz[kill]=1",
+            "myfunctions[kill]=1",
+            "echo $functions[kill]",
+            "echo ${functions[kill]}",
+            "print -r -- ${aliases[kill]}",
+            "grep -rn functions src",
+            "unfunction skill",
+            "emulate zsh -c 'echo hi'",
+            "emulate -L zsh",
+            "set -A arr functions",
+            "aliases_file=~/.aliases",
+        ] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+        }
+    }
+
+    /// Other ways to write the same element, read like the checkout guard reads a write to `functions` (#778, F3).
+    #[test]
+    fn every_way_of_writing_kill_into_functions_or_aliases_is_refused() {
+        for cmd in [
+            // The whole parameter.
+            "functions+=(kill '/bin/kill \"$@\"'); kill 1234",
+            "functions=(kill '/bin/kill \"$@\"')",
+            "functions+=([kill]='/bin/kill \"$@\"')",
+            "set -A functions kill '/bin/kill \"$@\"'",
+            "read -A functions <<< 'kill /bin/kill'",
+            "read -rA functions <<< 'kill /bin/kill'",
+            ": ${(AA)=functions::=kill '/bin/kill \"$@\"'}",
+            "aliases=(kill /bin/kill)",
+            "set -A aliases kill /bin/kill",
+            "dis_functions+=(kill x)",
+            // A builtin that assigns.
+            "typeset 'functions[kill]=/bin/kill \"$@\"'",
+            "typeset -g 'functions[kill]=/bin/kill \"$@\"'",
+            "declare 'functions[kill]=/bin/kill'",
+            "export 'aliases[kill]=/bin/kill'",
+            "read 'functions[kill]' <<< '/bin/kill \"$@\"'",
+            "print -v 'functions[kill]' '/bin/kill \"$@\"'",
+            "printf -v 'functions[kill]' '%s' '/bin/kill \"$@\"'",
+            "strftime -s 'functions[kill]' '/bin/kill' 0",
+            "zformat -f 'functions[kill]' '/bin/kill' x:y",
+            "sysread 'functions[kill]' < f",
+            // An expansion that assigns.
+            ": ${functions[kill]::=/bin/kill \"$@\"}",
+            ": ${functions[kill]:=/bin/kill}",
+            ": ${aliases[pkill]=/usr/bin/pkill}",
+            // A subscript flag, a key an expansion builds.
+            "functions[(e)kill]='/bin/kill \"$@\"'",
+            "K=kill; functions[$K]='/bin/kill \"$@\"'",
+            // A pattern.
+            "unfunction -m 'kil*'",
+            "unfunction -m '*'",
+            "disable -fm 'kil*'",
+            "unhash -fm 'k*'",
+            // Text zsh runs as its own.
+            "emulate zsh -c \"functions[kill]='/bin/kill \\\"\\$@\\\"'\"",
+            "emulate -R zsh -c 'unfunction kill'",
+            "emulate zsh -Lc 'unset -f kill'",
+        ] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+    }
+
+    /// Security's round 3 on #781 (#782): options between `read -A` and the name, `set +A`, `zstyle -a`, and `emulate`'s
+    /// `-c` sharing a word with other options.
+    #[test]
+    fn read_set_zstyle_and_emulate_co_writing_kill_are_refused() {
+        for param in ["functions", "dis_functions", "functions_source", "aliases", "dis_aliases", "galiases"] {
+            for cmd in [
+                format!("read -A -r {param} <<< 'kill /bin/kill'"),
+                format!("read -A -- {param} <<< 'kill /bin/kill'"),
+                format!("read -A -u0 {param} <<< 'kill /bin/kill'"),
+                format!("read -A -t 1 {param} <<< 'kill /bin/kill'"),
+                format!("read -A -E {param} <<< 'kill /bin/kill'"),
+                format!("builtin read -A -r {param} <<< 'kill /bin/kill'"),
+                format!("set +A {param} kill '/bin/kill \"$@\"'"),
+                format!("set -A -- {param} kill /bin/kill"),
+                format!("set -A -o noglob {param} kill /bin/kill"),
+                format!("set +o nomatch +A {param} kill x"),
+                format!("set -o noglob -A {param} kill /bin/kill"),
+                // Security round 1 on #789: F1 to F3, F5, F6.
+                format!("read -A '{param}?p' <<< 'kill true'"),
+                format!("read -rA '{param}?' <<< 'kill true'"),
+                format!("zstyle ':x' set kill true; zstyle -a ':x' set {param}"),
+                format!("read -A -d set {param} <<< 'kill true'"),
+                format!("set -oerrexit +A {param} kill true"),
+                format!("zformat -a {param} : kill true"),
+                format!("zparseopts -a {param} x a:"),
+                format!("set +A {{{param},kill,true}}"),
+                format!("set +A {param}{{s..s}} kill true"),
+                format!("set +A {{f}}{param} kill true"),
+                format!("read -A {param}{{s}} <<< 'kill true'"),
+                // Security round 4 on #789, L4 (#792).
+                format!("set +A {{f-f}}{param} kill true"),
+                format!("read -A {param}{{s..s}}'?a-b' <<< 'kill true'"),
+                format!("read -A {param}{{s..s}}'?a b: c' <<< 'kill true'"),
+                format!("set +A {param}{{s..s}}$nope kill true"),
+                format!("set +A {param}$nope kill true"),
+                format!("builtin read -A {param}$nope <<< 'kill true'"),
+                format!("while read -A {param}$nope; do :; done"),
+                format!("read -r \"$var\""),
+                format!("zstyle -a ':x' y {param}"),
+            ] {
+                assert!(unscoped(&cmd), "should refuse: {cmd}");
+            }
+        }
+        for cmd in [
+            "emulate zsh -co extendedglob 'unfunction kill'",
+            "emulate -Lco extendedglob 'unset -f kill'",
+            "emulate zsh -o extendedglob -c 'unfunction kill'",
+            "emulate zsh +c 'unfunction kill'",
+            "emulate zsh +ec 'unfunction kill'",
+            "emulate sh +c 'unset -f kill'",
+            "emulate zsh +o extendedglob +c 'unfunction kill'",
+        ] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+        // Braces in everyday commands (security round 3 on #789, N1).
+        for cmd in [
+            "grep -A5 'fn foo() {' f",
+            "grep -n -A3 '{' file.rs",
+            "rg -A2 '{foo}' src",
+            "awk -vA=1 '{print $1}' f",
+            "git commit -Am 'fix {braces}'",
+            "git add -A src/{a}",
+            "zstyle ':completion:*' format '%F{green}%d%f'",
+            "local -A opts{1}",
+            "unset -m 'TMP_*'",
+            "read -r line <<< \"$x\"",
+            "while read -r f; do echo \"$f\"; done < list",
+            // Security round 1 on #794, N1: `read` isn't the command, or `$` is an option's value.
+            "echo read $x",
+            "$cmd read",
+            "$x",
+            "git log --grep read -- $path",
+            "npm run read -- $x",
+            "./read $f",
+            "read -r -t $timeout line",
+            "read -t ${TIMEOUT} line",
+            "read -k $n key",
+            "read -u $fd line",
+            "read -r -u \"$fd\" line",
+            "read -rd $d line",
+        ] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+        }
+        for cmd in ["set -A arr functions", "set -o functions", "set -A -o noglob arr functions", "set -o noglob -A arr functions", "read -r line", "zstyle -a ':x' y arr", "emulate zsh -co extendedglob 'echo hi'"] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+        }
+    }
+
+    /// Braces make several names, any of which may be a kill name (#782, review).
+    #[test]
+    fn braces_in_a_name_are_expanded() {
+        for cmd in ["unset kil{l,x}", "unset {kill,x}", "unfunction {a,{b,pkill}}", "unset -f k{i,o}ll", "unset 'functions[kil{l,x}]'", "alias {kill,x}=/bin/kill", "setopt braceccl; unfunction k{i}ll"] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+        for cmd in ["unset {a,b}", "unset ski{ll,p}", "unfunction {nvm,rvm}_use"] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+        }
+    }
+
+    /// `-m` asks only when its pattern may match a kill name or a parameter that holds functions (#782).
+    #[test]
+    fn a_pattern_asks_only_when_it_may_match_loft_names() {
+        for cmd in ["unfunction -m -- '-foo'", "unfunction -m -- '-nvm_*'", "unset -m -f 'TMP_*'", "unset -m 'TMP_*'", "unset -m 'GIT_?EIL*'", "unhash -m 'xyz*'", "disable -fm 'git*'", "unfunction -m 'nvm_*'"] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+        }
+        for cmd in ["unset -m 'func*'", "unset -m '*'", "unset -m 'gali?ses'", "unset -m '[a-z]*'", "unset -m \"$P\"", "unfunction -m 'kil*'", "unfunction -m '*ll'", "disable -fm 'k(i|x)ll'", "unhash -fm 'pk*'", "unset -m '{k}ill'", "unset -m {kill,x}",
+            // A ksh glob starts with `+` (security round 1 on #789, R1).
+            "setopt kshglob; unfunction -m '+(kil)l'",
+            "setopt kshglob; unset -fm '+(kill)'",
+            "setopt kshglob; disable -fm '+(k)ill'",
+            "setopt kshglob; unhash -fm '+(?)'",
+            "setopt kshglob; unfunction -m -- '+(kil)l'",
+            "emulate ksh -c \"unfunction -m '+(kill)'\"",
+            "emulate ksh; unfunction -m '+(kill)'",
+            // extendedglob's `-#` matches nothing, so a pattern may start with `-` (security round 2 on #789, R2).
+            "setopt extendedglob; unfunction -m -- '-#kill'",
+            "setopt extendedglob; unfunction -m - '-#kill'",
+            "setopt extendedglob; unfunction -m x '-#kill'",
+            "setopt extendedglob; unfunction -m -- '-(#c0)kill'",
+            "setopt extendedglob; unfunction -m -- '-(#c0,1)kill'",
+            "setopt extendedglob; unfunction -m -- '-#*'",
+            "setopt extendedglob; unset -fm -- '-#kill'",
+            "setopt extendedglob; unset -m -- '-#functions'",
+            "setopt extendedglob; unset -m x '-#functions'",
+            "setopt extendedglob; disable -fm -- '-#kill'",
+            "setopt extendedglob; disable -fm x '-#pkill'",
+            "setopt extendedglob; unhash -fm -- '-#k*'",
+            "setopt extendedglob; unhash -fm x '-#kill'",
+            "emulate zsh -o extendedglob -c \"unfunction -m -- '-#kill'\""] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+    }
+
+    #[test]
+    fn on_windows_taskkill_by_name_runs_and_other_spellings_or_cmd_are_refused() {
+        // Loft's taskkill function, or the command of that name first on PATH.
+        for cmd in [
+            "taskkill //PID 1234 //F",
+            "taskkill -im node.exe -f",
+            "tasklist | grep node; taskkill //IM node.exe //T",
+            "netstat -ano | grep :3000 | awk '{print $5}' | xargs taskkill //F //PID",
+            "cmd //c echo hi",
+            "cmd //c \"dir & echo taskkill\"",
+            "start notepad",
+            "echo dir | cmd",
+            "unset -f taskkills",
+        ] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+        }
+        for cmd in [
+            // Another spelling finds the real command, not Loft's function.
+            "taskkill.exe //PID 1",
+            "TASKKILL //PID 1",
+            "TaskKill //PID 1",
+            "kill.exe 12",
+            "Pkill node",
+            "/c/Windows/System32/taskkill //PID 1",
+            "C:/Windows/System32/taskkill.exe -PID 1",
+            "'C:\\Windows\\System32\\taskkill.exe' /PID 1",
+            // Bash keeps the backslashes of a path in double quotes.
+            "\"C:\\Windows\\System32\\taskkill.exe\" //PID 1",
+            "\"C:\\Windows\\System32\\cmd.exe\" //c taskkill //PID 1",
+            "cmd //c \"C:\\Windows\\System32\\taskkill.exe /pid 1\"",
+            "cmd //c \"%SystemRoot%\\System32\\taskkill.exe /F /PID 1\"",
+            "cmd //c \"x\\taskkill /pid 1\"",
+            "xargs taskkill.exe //PID < pids",
+            "sh -c 'taskkill.exe //PID 1'",
+            "unset -f taskkill",
+            // cmd runs the real taskkill, whatever is around it.
+            "cmd //c taskkill //PID 1",
+            "cmd /c \"taskkill /F /PID 1\"",
+            "cmd.exe /C taskkill /PID 1",
+            "CMD //C taskkill /PID 1",
+            "'C:\\Windows\\System32\\cmd.exe' /c taskkill /PID 1",
+            "cmd //d //s //c \"echo x & taskkill /PID 1\"",
+            "cmd /ctaskkill /PID 1",
+            "cmd //c \"@taskkill /PID 1\"",
+            "cmd //c \"call taskkill /PID 1\"",
+            "cmd //c \"start /b taskkill /PID 1\"",
+            "cmd //c \"start \\\"\\\" taskkill /PID 1\"",
+            "cmd //c \"for /f %i in (pids.txt) do taskkill /PID %i\"",
+            "cmd //c \"if exist x.pid taskkill /PID 1\"",
+            "cmd //c \"if exist x.pid (echo y) else (taskkill /PID 1)\"",
+            "cmd //c \"cmd /c taskkill /PID 1\"",
+            "cmd //c \"task^kill /PID 1\"",
+            "cmd //c \"kill 1\"",
+            "cmd //c 'echo hi && (taskkill /PID 1)'",
+            "echo taskkill /PID 1 | cmd",
+            "cmd <<'EOF'\ntaskkill /PID 1\nEOF",
+            "start taskkill //PID 1",
+            "sh -c 'cmd //c taskkill //PID 1'",
+            "xargs -I{} cmd //c taskkill //PID {} < pids",
+        ] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+    }
+
+    /// The Windows forms the security review of #430 found passing (#505).
+    #[test]
+    fn on_windows_shells_cmd_and_start_by_any_spelling_are_read() {
+        for cmd in [
+            // Another shell finds Loft's taskkill, pkill and killall on PATH, by whatever spelling it is started.
+            "bash.exe -c 'pkill -f vite'",
+            "\"C:\\Program Files\\Git\\bin\\bash.exe\" -c 'taskkill //PID 1'",
+            "cmd /d/c echo hi",
+            "cmd //c \"dir/w\"",
+            "cmd //c \"start \\\"\\\" /b notepad\"",
+            "start \"My title\" notepad",
+            "/usr/bin/start notepad",
+            "start //b npm run dev",
+        ] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+            assert_eq!(unwatched(cmd), None, "{cmd}");
+        }
+        for cmd in [
+            "bash.exe -c 'kill 1234'",
+            "sh.exe -c 'kill 1234'",
+            "SH.EXE -c 'kill 1234'",
+            "\"C:\\Program Files\\Git\\bin\\bash.exe\" -c 'kill 1234'",
+            "'C:\\Program Files\\Git\\usr\\bin\\sh.exe' -c 'kill 1234'",
+            "/c/Program\\ Files/Git/bin/bash.exe -c 'kill 1234'",
+            "bash.exe <<'EOF'\nkill 1234\nEOF",
+            "bash.exe -c 'taskkill.exe //PID 1'",
+            // cmd ends a program's name at a `/`.
+            "cmd //c \"taskkill/pid 1234 /f\"",
+            "cmd //c \"@taskkill/f /pid 1234\"",
+            "cmd //c \"cmd/c taskkill /pid 1234\"",
+            "cmd //c \"start/b taskkill /pid 1234\"",
+            // start's title and options, in either order.
+            "cmd //c \"start \\\"\\\" /b taskkill /pid 1234\"",
+            "cmd //c \"start /b \\\"\\\" taskkill /pid 1234\"",
+            "cmd //c \"start \\\"t\\\" /min /b taskkill /pid 1234\"",
+            "cmd //c \"start /d C:\\ taskkill /pid 1234\"",
+            // cmd's switches sharing a word.
+            "cmd /d/c taskkill /pid 1234",
+            "cmd //d//c taskkill //pid 1234",
+            "cmd /q/d/ctaskkill /pid 1234",
+            "cmd.exe /D/C \"taskkill /F /PID 1234\"",
+            // Git Bash's start, by path, with a title Git Bash passes on unquoted.
+            "start \"title\" taskkill //F //PID 1",
+            "start \"my title\" taskkill //F //PID 1",
+            "/usr/bin/start taskkill //F //PID 1",
+            "/usr/bin/start \"\" taskkill //F //PID 1",
+            "START //b taskkill //PID 1",
+        ] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+    }
+
+    /// PowerShell, wmic and tskill can stop any process in ways the guard can't read: running one asks the user, by any
+    /// spelling and wherever the guard reads a command, without refusing it (#505).
+    #[test]
+    fn powershell_wmic_and_tskill_ask_the_user() {
+        for (cmd, program) in [
+            ("powershell -Command \"Stop-Process -Id 1234\"", "powershell"),
+            ("powershell -c 'taskkill /PID 1234'", "powershell"),
+            ("powershell.exe -NoProfile -enc UwB0AG8AcAAtAFAAcgBvAGMAZQBzAHMA", "powershell"),
+            ("PowerShell -EncodedCommand UwB0AG8AcAA=", "powershell"),
+            ("'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' -c 'Stop-Process -Name node'", "powershell"),
+            ("pwsh -c 'Get-Process node | Stop-Process'", "pwsh"),
+            ("pwsh.exe -Command kill 1234", "pwsh"),
+            ("echo 'Stop-Process -Id 1' | pwsh -", "pwsh"),
+            ("tskill 1234", "tskill"),
+            ("tskill.exe node", "tskill"),
+            ("wmic process where \"name='node.exe'\" delete", "wmic"),
+            ("wmic process where processid=1234 call terminate", "wmic"),
+            ("cd x && pgrep vite | xargs tskill", "tskill"),
+            ("bash -c 'pwsh -c x'", "pwsh"),
+            ("bash.exe -c 'powershell -c x'", "powershell"),
+            ("cmd //c \"tskill 1234\"", "tskill"),
+            ("cmd //c \"wmic process where processid=1 delete\"", "wmic"),
+            ("cmd //c \"if exist x.pid powershell -c x\"", "powershell"),
+            ("cmd //c \"powershell/c Stop-Process 1\"", "powershell"),
+            ("start powershell -c x", "powershell"),
+            ("start \"\" pwsh -c x", "pwsh"),
+            ("env FOO=1 nohup powershell -c x &", "powershell"),
+            ("eval 'wmic process call terminate'", "wmic"),
+        ] {
+            assert_eq!(unwatched(cmd), Some(program), "should ask: {cmd}");
+            assert!(!unscoped(cmd), "asks, not refused: {cmd}");
+        }
+        for cmd in [
+            "echo powershell",
+            "grep -rn 'pwsh\\|tskill' src",
+            "man wmic",
+            "cat tskill.txt",
+            "command -v pwsh",
+            "type powershell",
+            "git log --grep=powershell",
+            "ls ~/.config/powershell",
+            "cmd //c \"echo powershell\"",
+        ] {
+            assert_eq!(unwatched(cmd), None, "should run: {cmd}");
+        }
+        let input = |cmd: &str| json!({ "tool_name": "Bash", "tool_input": { "command": cmd } }).to_string();
+        assert_eq!(unwatched_in(&input("tskill 12")), Some(Unwatched { program: "tskill".into(), command: "tskill 12".into() }));
+        assert_eq!(unwatched_in(&input("pkill vite")), None);
+        assert_eq!(unwatched_in("not json"), None);
+        assert!(check(&input("pwsh -c x")).is_ok());
+    }
+
+    /// Everyday Unix commands stay as they were: none asks, and only the kills that skipped Loft before are refused.
+    #[test]
+    fn unix_commands_stay_as_they_were() {
+        for cmd in ["ls -la /usr/bin", "npm run build", "cargo test", "git status", "ps aux | grep node", "pkill -f vite", "kill $(lsof -ti :3000)", "bash -c 'pkill x'", "start-server", "./start.sh", "sh ./start", "push"] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+            assert_eq!(unwatched(cmd), None, "{cmd}");
+        }
+        for cmd in ["bash -c 'kill 1'", "/bin/kill 1", "sudo pkill x"] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+    }
+
     #[test]
     fn path_changes_without_a_kill_and_appends_run() {
         for cmd in [
@@ -3239,7 +4220,7 @@ mod tests {
     #[test]
     fn the_hook_refuses_only_a_kill_that_skips_loft() {
         let input = |cmd: &str| json!({ "tool_name": "Bash", "tool_input": { "command": cmd } }).to_string();
-        assert!(check(&input("cd x && sudo kill -9 1234")).unwrap_err().contains("Run kill, pkill or killall by name"));
+        assert!(check(&input("cd x && sudo kill -9 1234")).unwrap_err().contains("Run kill, pkill or killall (or taskkill on Windows) by name"));
         // Kills by name, even of a pattern, go through Loft.
         for cmd in ["pkill -f vite", "killall node", "kill 1234", "pgrep x | xargs kill"] {
             assert!(check(&input(cmd)).is_ok(), "{cmd}");
@@ -3250,15 +4231,41 @@ mod tests {
 
     #[test]
     fn settings_run_this_binary_as_the_bash_hook() {
-        let hooks = hooks(std::path::Path::new("/Apps/it's here/loft"));
-        let hook = &hooks["PreToolUse"][0];
+        let exe = std::path::Path::new("/Apps/it's here/loft");
+        let unix = hooks_on(exe, false);
+        let hook = &unix["PreToolUse"][0];
         assert_eq!(hook["matcher"], "Bash");
         assert_eq!(hook["hooks"][0]["command"], r"'/Apps/it'\''s here/loft' kill-guard");
+        // On Windows, by the build an update set aside while it builds the next one.
+        let windows = hooks_on(exe, true);
+        assert_eq!(windows["PreToolUse"][0]["hooks"][0]["command"], r#"l='/Apps/it'\''s here/loft'; [ -f "$l" ] || l='/Apps/it'\''s here/loft.old'; "$l" kill-guard"#);
+        assert_eq!(hooks(exe), if cfg!(windows) { windows.clone() } else { unix.clone() });
         // It may wait for the user about a change to their checkout.
         assert_eq!(hook["hooks"][0]["timeout"], crate::agents::TOOL_WAIT.as_secs());
     }
 
-    // A user's checkout and an agent's clone of it, as the Loft workspace sits inside the user's repo.
+    /// While an update builds on Windows, `loft.exe` is gone (moved to `loft.old.exe`, the build still running) until
+    /// cargo writes the new one: the hook runs the set-aside build meanwhile, and the new one once it's there.
+    #[cfg(unix)]
+    #[test]
+    fn during_an_update_s_build_the_hook_runs_the_set_aside_build() {
+        let dir = crate::testdir::for_this_test("hook-set-aside");
+        let (exe, old) = (dir.join("it's loft"), dir.join("it's loft.old"));
+        let fake = |p: &std::path::Path, name: &str| {
+            std::fs::write(p, format!("#!/bin/sh\nprintf '%s,' {name} \"$@\"\n")).unwrap();
+            crate::owner_only::executable(p).unwrap();
+        };
+        let command = hooks_on(&exe, true)["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap().to_string();
+        let run = || String::from_utf8_lossy(&crate::sys::command("/bin/bash").arg("-c").arg(&command).output().unwrap().stdout).into_owned();
+        fake(&old, "old");
+        assert_eq!(run(), "old,kill-guard,");
+        fake(&exe, "new");
+        assert_eq!(run(), "new,kill-guard,");
+    }
+
+    // A user's checkout and an agent's clone of it, as the Loft workspace sits inside the user's repo. Unix paths:
+    // Windows reads `/nowhere` as a folder on the current drive (`D:\nowhere`), so the tests that compare the folders
+    // found run on Unix only.
     const USER: &str = "/nowhere/dev/loft";
     const STORAGE: &str = "/nowhere/dev/loft/agent-local-storage";
     const CLONE: &str = "/nowhere/dev/loft/agent-local-storage/abc/loft";
@@ -3269,6 +4276,7 @@ mod tests {
         outside_changes(&input, &[PathBuf::from(STORAGE)]).into_iter().map(|c| c.folder).collect()
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_the_storage_folder_loft_uses_is_trusted_not_any_of_that_name() {
         // A folder an agent made, or the old one in the checkout, named like the storage folder.
@@ -3283,6 +4291,41 @@ mod tests {
         assert_eq!(asks("cargo build", CLONE), None, "the agent's own clone");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn git_bash_drive_paths_are_the_drive_on_windows() {
+        // As Git Bash's `pwd` prints them (`/c/...`), next to Windows' own forms.
+        let asks = |cmd: &str, cwd: &str| {
+            let input = json!({ "tool_name": "Bash", "cwd": cwd, "tool_input": { "command": cmd } }).to_string();
+            outside_changes(&input, &[PathBuf::from(r"C:\nowhere\dev\loft\agent-local-storage")]).into_iter().map(|c| c.folder).collect::<Vec<_>>()
+        };
+        let user = [PathBuf::from(r"C:\nowhere\dev\loft")];
+        let (clone, bash_clone) = (r"C:\nowhere\dev\loft\agent-local-storage\abc\loft", "/c/nowhere/dev/loft/agent-local-storage/abc/loft");
+        for cwd in [clone, bash_clone] {
+            for cmd in [
+                "git -C /c/nowhere/dev/loft reset --hard",
+                "git -C /C/nowhere/dev/loft reset --hard",
+                "git -C C:/nowhere/dev/loft reset --hard",
+                "cd /c/nowhere/dev/loft && git checkout main",
+                "cd /c/nowhere/dev/loft/agent-local-storage/abc/loft/../../.. && git pull",
+                "git --work-tree=/c/nowhere/dev/loft reset --hard",
+            ] {
+                assert_eq!(asks(cmd, cwd), user, "should ask: {cmd} (in {cwd})");
+            }
+            for cmd in [
+                "git reset --hard origin/main",
+                "git -C /c/nowhere/dev/loft/agent-local-storage/abc/loft reset --hard",
+                "cd /c/nowhere/dev/loft/agent-local-storage/abc/loft && git checkout main",
+                "git -C /c/nowhere/dev/loft status",
+            ] {
+                assert_eq!(asks(cmd, cwd), [] as [PathBuf; 0], "should run: {cmd} (in {cwd})");
+            }
+        }
+        // The hook's folder in Git Bash's form, in the user's checkout.
+        assert_eq!(asks("git checkout main", "/c/nowhere/dev/loft"), user);
+        assert_eq!(asks("git checkout main", "/C/nowhere/dev/loft"), user);
+    }
+
     /// The one folder the hook would ask Loft about.
     fn asks(cmd: &str, cwd: &str) -> Option<PathBuf> {
         let all = asks_all(cmd, cwd);
@@ -3290,6 +4333,7 @@ mod tests {
         all.into_iter().next()
     }
 
+    #[cfg(unix)]
     #[test]
     fn changes_to_a_users_checkout_go_to_loft_with_the_folder() {
         let user = Some(PathBuf::from(USER));
@@ -3323,6 +4367,90 @@ mod tests {
             assert_eq!(asks(cmd, cwd), user, "should ask: {cmd} (in {cwd})");
         }
         assert_eq!(asks("cd frontend && pnpm install", USER), Some(PathBuf::from("/nowhere/dev/loft/frontend")));
+    }
+
+    #[test]
+    fn program_names_are_matched_in_any_case_and_windows_form() {
+        assert_eq!(program("GIT"), "git");
+        assert_eq!(program("/usr/bin/Git"), "git");
+        assert_eq!(program("git.exe"), "git");
+        assert_eq!(program("NPM.CMD"), "npm");
+        assert_eq!(program("build.bat"), "build");
+        assert_eq!(program("more.com"), "more");
+        assert_eq!(program("build.sh"), "build.sh");
+        assert_eq!(program(".exe"), ".exe");
+        assert_eq!(program("baſh"), "bash");
+        assert_eq!(program("ſudo"), "sudo");
+        assert_eq!(program("/usr/bin/xargſ"), "xargs");
+        // Builtins only as written.
+        assert_eq!(program("EVAL"), "EVAL");
+        assert_eq!(program("eval.exe"), "eval.exe");
+        assert_eq!(program("Cd"), "Cd");
+        assert_eq!(program("eval"), "eval");
+        // A Windows path, Git Bash's or a drive's.
+        assert_eq!(program("C:\\Windows\\System32\\TaskKill.EXE"), "taskkill");
+        assert_eq!(program("C:git.exe"), "git");
+    }
+
+    // The checkout guard's answers are Unix paths here, like the other checkout guard tests.
+    #[cfg(unix)]
+    #[test]
+    fn the_checkout_guard_matches_program_names_in_any_case_and_windows_form() {
+        let user = Some(PathBuf::from(USER));
+        for (cmd, cwd) in [
+            ("GIT -C /nowhere/dev/loft reset --hard", CLONE),
+            ("Git -C /nowhere/dev/loft reset --hard", CLONE),
+            ("git.exe -C /nowhere/dev/loft reset --hard", CLONE),
+            ("GIT.EXE reset --hard", USER),
+            ("/usr/bin/GIT reset --hard", USER),
+            ("npm.cmd install", USER),
+            ("PNPM install", USER),
+            ("cargo.exe build", USER),
+            ("ENV git reset --hard", USER),
+            ("env.exe git.exe reset --hard", USER),
+            ("SUDO git reset --hard", USER),
+            ("NICE -n 5 git reset --hard", USER),
+            ("ENV -C /nowhere/dev/loft git reset --hard", CLONE),
+            ("bash.exe -c 'git -C /nowhere/dev/loft reset --hard'", CLONE),
+            ("BASH.EXE -c 'git -C /nowhere/dev/loft reset --hard'", CLONE),
+            // The long s: APFS folds `baſh` to bash.
+            ("baſh -c 'git -C /nowhere/dev/loft reset --hard'", CLONE),
+            ("ſudo git -C /nowhere/dev/loft reset --hard", CLONE),
+            ("echo x | xargſ git -C /nowhere/dev/loft reset --hard", CLONE),
+            ("ENV ſh -c 'git -C /nowhere/dev/loft reset --hard'", CLONE),
+            ("PRINTF 'GIT -C /nowhere/dev/loft reset --hard' | SH", CLONE),
+            ("echo.exe 'git -C /nowhere/dev/loft reset --hard' | bash", CLONE),
+        ] {
+            assert_eq!(asks(cmd, cwd), user, "should ask: {cmd} (in {cwd})");
+        }
+        // Not naming a user checkout, they run as before.
+        for (cmd, cwd) in [("GIT reset --hard", CLONE), ("git.exe -C /nowhere/dev/loft status", CLONE), ("NPM.CMD install", CLONE), ("GIT status", USER)] {
+            assert_eq!(asks(cmd, cwd), None, "should run: {cmd} (in {cwd})");
+        }
+        // Only the shell's own `cd` moves it: `CD` runs /usr/bin/cd, and git stays in the agent's clone.
+        assert_eq!(asks("CD /nowhere/dev/loft; git reset --hard", CLONE), None);
+        // `EVAL` isn't the builtin: the shell stays in the user's checkout.
+        for cmd in ["cd /nowhere/dev/loft; EVAL 'cd /nowhere/dev/loft/agent-local-storage/abc/loft'; git reset --hard", "cd /nowhere/dev/loft; eval.exe 'cd /nowhere/dev/loft/agent-local-storage/abc/loft'; git reset --hard"] {
+            assert!(asks_all(cmd, CLONE).contains(&PathBuf::from(USER)), "should ask: {cmd}");
+        }
+        // An alias is called as it was defined: `G` runs it, whatever it does.
+        for cmd in ["alias g='git reset --hard'; g", "alias G='git reset --hard'; G"] {
+            assert_eq!(asks(cmd, USER), Some(PathBuf::from(USER)), "should ask: {cmd}");
+        }
+    }
+
+    #[test]
+    fn kill_wrappers_are_seen_through_in_any_case_and_windows_form() {
+        for cmd in ["ENV /bin/kill 12", "Env -i kill 12", "env.exe -i taskkill.exe; /bin/kill 12", "SUDO kill 12", "XARGS /bin/kill", "xargs.exe /bin/kill", "NOHUP /bin/kill 12", "BASH -c 'kill 12'", "sh.exe -c 'kill 12'", "FIND . -exec /bin/kill {} ;", "ENV PATH=/bin KILL 12", "/bin/KILL 12", "/bin/kill.exe 12", "PRINTF 'kill 12' | sh", "ECHO 'kill 12' | bash", "echo 'kill 12' | BASH", "printf.exe 'kill 12' | sh.exe", "CAT <<'EOF' | sh\nkill 12\nEOF", "baſh -c 'kill 12'", "ſudo kill 12", "xargſ /bin/kill", "ſh -c 'kill 12'", "ſudo -u me pkill x"] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+        for cmd in ["XARGS kill", "ENV FOO=1 pkill x", "env taskkill /pid 12", "NICE -n 5 killall node"] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+        }
+        // Another spelling of the tool itself skips Loft's function, which has only the exact name: the real one runs.
+        for cmd in ["env.exe taskkill.exe /pid 12", "KILL 12"] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
     }
 
     #[test]
@@ -3369,6 +4497,7 @@ mod tests {
         assert!(outside_changes("not json", &[]).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn every_folder_a_command_changes_is_asked_about() {
         let (other, user) = (PathBuf::from("/nowhere/dev/other"), PathBuf::from(USER));
@@ -3378,6 +4507,7 @@ mod tests {
         assert_eq!(asks_all("cd /nowhere/dev/loft; git pull; cargo build; pnpm install", CLONE), [user]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn cd_dash_pushd_and_popd_follow_the_folder() {
         let user = Some(PathBuf::from(USER));
@@ -3779,7 +4909,17 @@ mod tests {
             format!("BASH -c 'cd {u}; pnpm install'"),
             format!("Zsh -c 'cd {u}; pnpm install'"),
             format!("SH -c 'cd {u}; pnpm install'"),
+            // A `cd` that may be a function may also be the builtin: the shell may be in the user's checkout.
+            format!("K=cd; function $K {{ : }}; cd {u}; pnpm install"),
             format!("/bin/Bash -c 'cd {u}; pnpm install'"),
+            // A name built from an expansion may set `CDPATH`, but a `cd` to the folder itself may still land there.
+            format!("K=cd; strftime -s CD$K %s; cd {u}; pnpm install"),
+            format!("K=cd; zformat -f CD$K x; cd {u}; pnpm install"),
+            format!("K=cd; private CD$K=; cd {u}; pnpm install"),
+            format!("K=cd; strftime -sCD$K %s; cd {u}; pnpm install"),
+            format!("K=cd; strftime -qs CD$K %s; cd {u}; pnpm install"),
+            format!("K=cd; zformat -F CD$K x; cd {u}; pnpm install"),
+            format!("K=cd; zformat -a cd$K x; cd {u}; pnpm install"),
         ] {
             assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
         }
@@ -3791,17 +4931,9 @@ mod tests {
             "zsh /dev/stdin; pnpm install".to_string(),
             format!("tcsh -c 'cd {u}; pnpm install'"),
             format!("fish -c 'cd {u}; pnpm install'"),
-            format!("K=cd; function $K {{ : }}; cd {u}; pnpm install"),
-            format!("K=cd; strftime -s CD$K %s; cd {u}; pnpm install"),
-            format!("K=cd; zformat -f CD$K x; cd {u}; pnpm install"),
-            format!("K=cd; private CD$K=; cd {u}; pnpm install"),
             format!("echo 'cd {u}' > f; source ./f; pnpm install"),
             format!("echo 'cd {u}' | tee f; . ./f; pnpm install"),
             "source /dev/null; pnpm install".to_string(),
-            format!("K=cd; strftime -sCD$K %s; cd {u}; pnpm install"),
-            format!("K=cd; strftime -qs CD$K %s; cd {u}; pnpm install"),
-            format!("K=cd; zformat -F CD$K x; cd {u}; pnpm install"),
-            format!("K=cd; zformat -a cd$K x; cd {u}; pnpm install"),
             format!("=tcsh -c 'cd {u}; pnpm install'"),
             format!("tcsh <<< 'cd {u}; pnpm install'"),
             format!("echo 'cd {u}; pnpm install' | tcsh"),
@@ -3961,6 +5093,7 @@ mod tests {
         assert!(!asks_all(&format!("x=$[ 1 << 2 ]\ngit -C {u} reset --hard"), CLONE).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_shift_in_arithmetic_is_no_heredoc_and_a_continued_delimiter_is_unquoted() {
         let u = USER;
@@ -4152,6 +5285,96 @@ mod tests {
     }
 
     #[test]
+    fn redefining_one_builtin_leaves_the_others_builtins() {
+        let (u, w) = (USER, CLONE);
+        // Another name redefined or disabled: the `cd` is still the shell's, so the reset runs in the user's checkout.
+        for before in ["disable -r time", "disable eval", "pushd() { : }", "popd() { : }", "eval() { : }", "enable -n pushd", "function chdir { : }", "autoload pushd"] {
+            let cmd = format!("{before}; cd {u}; git reset --hard");
+            assert!(!asks_all(&cmd, w).is_empty(), "should ask: {cmd}");
+        }
+        // A function named `eval` runs instead of it: the `cd` in its text doesn't happen.
+        for before in ["eval() { : }", "function eval { : }", "disable eval", "enable -n eval"] {
+            let cmd = format!("{before}; cd {u}; eval 'cd {w}'; git reset --hard");
+            assert!(!asks_all(&cmd, w).is_empty(), "should ask: {cmd}");
+        }
+        // A redefined or disabled `cd` itself, or one the guard can't name, still isn't followed.
+        for before in ["cd() { : }", "disable cd", "enable -n cd", "disable -m 'c*'", "functions[cd]=:"] {
+            let cmd = format!("cd {u}; {before}; cd {w}; pnpm install");
+            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
+        }
+        // A name `disable` gets that the guard can't read may be any of them: the `cd` or `eval` after it may not move.
+        let unread = ["x=NAME; disable $x", "x=NAME; disable \"$x\"", "x=NAME; disable ${x}", "disable $(echo NAME)", "disable `echo NAME`", "disable ${:-NAME}", "disable {NAME,x}", "for n in NAME; do disable $n; done", "x=NAME; enable -n $x"];
+        for name in ["cd", "chdir", "pushd"] {
+            for before in unread {
+                let cmd = format!("cd {u}; {}; {name} {w}; git reset --hard", before.replace("NAME", name));
+                assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
+            }
+        }
+        for before in unread {
+            let cmd = format!("cd {u}; {}; popd; git reset --hard", before.replace("NAME", "popd"));
+            assert!(!asks_all(&format!("pushd {w}; pushd {u}; {cmd}"), CLONE).is_empty(), "should ask: {cmd}");
+            let cmd = format!("cd {u}; {}; eval 'cd {w}'; git reset --hard", before.replace("NAME", "eval"));
+            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
+        }
+    }
+
+    #[test]
+    fn a_cd_that_may_not_be_the_builtin_keeps_both_folders() {
+        let (u, w) = (USER, CLONE);
+        // Each may have made `cd` something else (`/usr/bin/cd`, a function): the shell may stay, or move.
+        let forms = [
+            "functions[foo]=:",
+            "functions+=(foo :)",
+            "functions=(foo :)",
+            "typeset -g 'functions[foo]=:'",
+            "disable -m foo",
+            "x=foo; function $x { : }",
+            "emulate zsh -c 'disable foo'",
+            ": ${functions[foo]::=:}",
+            "x=(foo); disable \"${x[@]}\"",
+            "x=cd; disable $x",
+            "x=cd; autoload $x",
+            "trap 'disable cd' USR1; kill -USR1 $$",
+            "x=cd; trap 'disable $x' USR1; kill -USR1 $$",
+            "trap 'cd() { : }' USR1; kill -USR1 $$",
+            "trap 'autoload cd' USR1; kill -USR1 $$",
+        ];
+        for form in forms {
+            // It may have moved into the user's checkout.
+            let cmd = format!("{form}; cd {u}; git reset --hard");
+            assert!(!asks_all(&cmd, w).is_empty(), "should ask: {cmd}");
+            // Or stayed in it.
+            let cmd = format!("{form}; cd {w}; git reset --hard");
+            assert!(!asks_all(&cmd, u).is_empty(), "should ask: {cmd}");
+            let cmd = format!("cd {u}; {form}; cd {w}; git reset --hard");
+            assert!(!asks_all(&cmd, w).is_empty(), "should ask: {cmd}");
+        }
+        // A plain `cd` is followed, as before.
+        assert!(asks_all(&format!("cd {w}; git reset --hard"), u).is_empty());
+        assert!(!asks_all(&format!("cd {u}; git reset --hard"), w).is_empty());
+    }
+
+    #[test]
+    fn an_eval_another_program_runs_doesnt_move_the_shell() {
+        let (u, w) = (USER, CLONE);
+        // Nothing runs `cd` in the shell (`env: eval: No such file or directory`), so the reset runs in the user's checkout.
+        for eval in ["env eval", "nohup eval", "/x/eval", "./eval", "TIME eval", "time env eval", "\"time\" eval", "command eval", "FOO=1 env eval"] {
+            let cmd = format!("cd {u}; {eval} 'cd {w}'; git reset --hard");
+            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
+            let cmd = format!("cd {u}; {eval} 'cd {w}' && pnpm install");
+            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
+            // Its text is still read.
+            let cmd = format!("{eval} 'git -C {u} reset --hard'");
+            assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
+        }
+        // The shell's own `eval` moves it.
+        for eval in ["eval", "builtin eval", "FOO=1 eval", "time eval", "noglob eval", "- eval"] {
+            let cmd = format!("cd {u}; {eval} 'cd {w}'; git reset --hard");
+            assert!(asks_all(&cmd, CLONE).is_empty(), "shouldn't ask: {cmd}");
+        }
+    }
+
+    #[test]
     fn a_cd_in_a_group_function_or_form_that_may_not_run_still_leaves_the_folder_before_it_as_a_place() {
         let (u, w) = (USER, "/nowhere/dev/loft/agent-local-storage/abc");
         for tail in [
@@ -4239,7 +5462,7 @@ mod tests {
             // A `cd` redefined, or disabled.
             format!("cd() {{ :; }}; cd {w}; pnpm install"),
             format!("function cd {{ :; }}; cd {w}; pnpm install"),
-            format!("function cd {{ :; }}; pushd {w}; pnpm install"),
+            format!("function pushd {{ :; }}; pushd {w}; pnpm install"),
             format!("pushd() {{ :; }}; pushd {w}; pnpm install"),
             format!("function cd() {{ :; }}; cd {w}; pnpm install"),
             format!("{{ cd() {{ :; }} }}; cd {w}; pnpm install"),
@@ -4323,6 +5546,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn git_commands_that_make_nothing_dont_hide_the_folder_of_the_next() {
         const WS: &str = "/nowhere/dev/loft/agent-local-storage/abc";
@@ -4402,6 +5626,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_folder_option_with_a_variable_asks_and_chdir_is_cd() {
         const WORKSPACE: &str = "/nowhere/dev/loft/agent-local-storage/abc";
@@ -4560,6 +5785,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn autopushd_and_failed_cds_in_longer_forms_ask() {
         let (u, w) = (USER, "/nowhere/dev/loft/agent-local-storage/abc");
@@ -4604,6 +5830,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_subshells_cd_stays_in_it() {
         let user = Some(PathBuf::from(USER));
@@ -4615,6 +5842,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn git_dir_and_work_tree_name_the_checkout() {
         let user = Some(PathBuf::from(USER));
@@ -4634,6 +5862,7 @@ mod tests {
         assert_eq!(asks("git --git-dir=/nowhere/dev/loft/agent-local-storage/abc/loft/.git pull", USER), user);
     }
 
+    #[cfg(unix)]
     #[test]
     fn build_tools_folder_options_name_the_folder() {
         let user = Some(PathBuf::from(USER));
@@ -4654,6 +5883,7 @@ mod tests {
         assert_eq!(asks("pnpm -C frontend install", CLONE), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn every_git_subcommand_asks_but_the_ones_that_only_read() {
         let user = Some(PathBuf::from(USER));
@@ -4680,6 +5910,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn git_in_a_workspace_that_isnt_a_clone_changes_the_checkout_around_it() {
         let project = std::env::temp_dir().join(format!("loft-guard-{}", uuid::Uuid::new_v4())).join("loft");
@@ -4688,7 +5919,7 @@ mod tests {
         for d in [project.join(".git"), ws.join("notes"), clone.join(".git"), clone.join("backend")] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let project = std::fs::canonicalize(&project).unwrap();
+        let project = crate::sys::canonical(&project).unwrap();
         let at = |p: &Path| p.display().to_string();
         for cwd in [&ws, &ws.join("notes")] {
             for cmd in ["git checkout main", "git reset --hard origin/main", "git stash"] {
@@ -4716,7 +5947,7 @@ mod tests {
         assert_eq!(asks("cd link && git reset --hard", &at(&ws)), Some(other.clone()));
         assert_eq!(asks("git -C link checkout main", &at(&ws)), Some(other.clone()));
         // A new folder through that link is in the other checkout, though it doesn't exist yet.
-        let new = std::fs::canonicalize(other.join("src")).unwrap().join("new");
+        let new = crate::sys::canonical(other.join("src")).unwrap().join("new");
         assert_eq!(asks("git clone /src link/new", &at(&ws)), Some(new.clone()));
         assert_eq!(asks("git init link/new", &at(&ws)), Some(new));
         // A dangling symlink: where it points, not where it sits.
@@ -4818,6 +6049,7 @@ mod tests {
     }
 
     /// #578: the folder or repository git really touches is hidden by a link, a brace, a glob or a `.git` file.
+    #[cfg(unix)]
     #[test]
     fn links_braces_globs_and_git_files_that_hide_the_target_ask() {
         let root = std::env::temp_dir().join(format!("loft-guard-{}", uuid::Uuid::new_v4()));
@@ -4828,7 +6060,7 @@ mod tests {
         for d in [project.join(".git"), clone.join(".git"), other.join(".git/worktrees/w"), other.join("src")] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let root = std::fs::canonicalize(&root).unwrap();
+        let root = crate::sys::canonical(&root).unwrap();
         let (project, ws, clone, other) = (root.join("loft"), root.join("loft/agent-local-storage/x"), root.join("loft/agent-local-storage/x/loft"), root.join("other"));
         let at = |p: &Path| p.display().to_string();
         // As Loft runs the hook: its ceiling is the storage folder.
@@ -5011,7 +6243,7 @@ mod tests {
         for d in [project.join(".git"), ws.join("notes"), ws.join("loft/.git")] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let project = std::fs::canonicalize(&project).unwrap();
+        let project = crate::sys::canonical(&project).unwrap();
         let at = |p: &Path| p.display().to_string();
         let asks_under = |cmd: &str, cwd: &Path, ceiling: &[PathBuf]| {
             let input = json!({ "tool_name": "Bash", "cwd": at(cwd), "tool_input": { "command": cmd } }).to_string();
@@ -5108,11 +6340,11 @@ mod tests {
         use axum::extract::{Path as P, State};
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Web QA");
-        let projects = std::fs::canonicalize(st.settings.get().projects_dir).unwrap();
+        let projects = crate::sys::canonical(st.settings.get().projects_dir).unwrap();
         let user = projects.join("loft");
         let guard = |folder: PathBuf| {
             let (st, id) = (st.clone(), a.id.clone());
-            let req = GuardRequest { changes: vec![Change { folder, command: "git checkout --detach 3ddf495c".into() }] };
+            let req = GuardRequest { changes: vec![Change { folder, command: "git checkout --detach 3ddf495c".into() }], unwatched: None };
             tokio::spawn(async move { handle(State(st), P(id), axum::Json(req)).await.0 })
         };
         let pending = || st.db.list_permissions(Some(&a.id)).unwrap().into_iter().filter(|p| p.status == "pending").collect::<Vec<_>>();
@@ -5121,12 +6353,12 @@ mod tests {
         assert_eq!(guard(PathBuf::from("/tmp/elsewhere")).await.unwrap()["allow"], true);
         let clone = st.cfg.storage_dir.join("x/loft");
         std::fs::create_dir_all(&clone).unwrap();
-        assert_eq!(guard(std::fs::canonicalize(&clone).unwrap()).await.unwrap()["allow"], true);
+        assert_eq!(guard(crate::sys::canonical(&clone).unwrap()).await.unwrap()["allow"], true);
         assert!(pending().is_empty());
 
         // Denied: the agent is told to use its own clone.
         let asking = guard(user.clone());
-        crate::agents::tests::until("a permission request", 5, || pending().len() == 1).await;
+        crate::agents::tests::until("a permission request", 60, || pending().len() == 1).await;
         let req = pending().remove(0);
         assert_eq!(req.tool_name, "Checkout");
         assert_eq!(req.input["folder"], user.display().to_string());
@@ -5138,7 +6370,7 @@ mod tests {
 
         // No rule to save: Always allow is refused, even with a rule posted, and the agent's tools stay as they were.
         let asking = guard(user.clone());
-        crate::agents::tests::until("a second permission request", 5, || pending().len() == 1).await;
+        crate::agents::tests::until("a second permission request", 60, || pending().len() == 1).await;
         let id = pending()[0].id.clone();
         assert_eq!(pending()[0].rule, "");
         let tools = st.db.get_agent(&a.id).unwrap().unwrap().allowed_tools;
@@ -5150,10 +6382,47 @@ mod tests {
         crate::agents::decide(&st, &id, "allow_once", None, None, None).unwrap();
         assert_eq!(asking.await.unwrap()["allow"], true);
         let again = guard(user.join("frontend"));
-        crate::agents::tests::until("the next change asking again", 5, || pending().len() == 1).await;
+        crate::agents::tests::until("the next change asking again", 60, || pending().len() == 1).await;
         crate::agents::decide(&st, &pending()[0].id, "deny", None, None, None).unwrap();
         assert_eq!(again.await.unwrap()["allow"], false);
 
+    }
+
+    /// A command that runs PowerShell, wmic or tskill asks the user once, Allow once or Deny, before any checkout (#505).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn loft_asks_the_user_before_powershell_wmic_or_tskill_runs() {
+        use axum::extract::{Path as P, State};
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Web QA");
+        let guard = || {
+            let (st, id) = (st.clone(), a.id.clone());
+            let unwatched = Some(Unwatched { program: "powershell".into(), command: "powershell -c 'Stop-Process -Id 1'".into() });
+            let req = GuardRequest { changes: vec![], unwatched };
+            tokio::spawn(async move { handle(State(st), P(id), axum::Json(req)).await.0 })
+        };
+        let pending = || st.db.list_permissions(Some(&a.id)).unwrap().into_iter().filter(|p| p.status == "pending").collect::<Vec<_>>();
+
+        let asking = guard();
+        crate::agents::tests::until("a permission request", 60, || pending().len() == 1).await;
+        let req = pending().remove(0);
+        assert_eq!((req.tool_name.as_str(), req.rule.as_str()), ("Kill", ""));
+        assert_eq!(req.input["command"], "powershell -c 'Stop-Process -Id 1'");
+        assert!(req.reason.contains("runs powershell, which can stop any process"), "{}", req.reason);
+        assert!(crate::agents::decide(&st, &req.id, "allow_always", None, None, None).is_err());
+        crate::agents::decide(&st, &req.id, "deny", None, None, None).unwrap();
+        let v = asking.await.unwrap();
+        assert_eq!(v["allow"], false);
+        assert!(v["message"].as_str().unwrap().contains("by name"), "{v}");
+
+        let asking = guard();
+        crate::agents::tests::until("a second permission request", 60, || pending().len() == 1).await;
+        crate::agents::decide(&st, &pending()[0].id, "allow_once", None, None, None).unwrap();
+        assert_eq!(asking.await.unwrap()["allow"], true);
+
+        // A request without one, from an older hook, asks nothing.
+        let req: GuardRequest = serde_json::from_value(json!({ "changes": [] })).unwrap();
+        assert_eq!(handle(State(st.clone()), P(a.id.clone()), axum::Json(req)).await.0["allow"], true);
+        assert!(pending().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5161,21 +6430,217 @@ mod tests {
         use axum::extract::{Path as P, State};
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Web QA");
-        let projects = std::fs::canonicalize(st.settings.get().projects_dir).unwrap();
+        let projects = crate::sys::canonical(st.settings.get().projects_dir).unwrap();
         let (one, two) = (projects.join("one"), projects.join("two"));
         let change = |f: &PathBuf| Change { folder: f.clone(), command: "git pull".into() };
         let pending = || st.db.list_permissions(Some(&a.id)).unwrap().into_iter().filter(|p| p.status == "pending").collect::<Vec<_>>();
-        let req = GuardRequest { changes: vec![change(&one), change(&two)] };
+        let req = GuardRequest { changes: vec![change(&one), change(&two)], unwatched: None };
         let asking = tokio::spawn(handle(State(st.clone()), P(a.id.clone()), axum::Json(req)));
 
         // Allowing the first doesn't let the second run unasked.
-        crate::agents::tests::until("the first question", 5, || pending().len() == 1).await;
+        crate::agents::tests::until("the first question", 60, || pending().len() == 1).await;
         assert_eq!(pending()[0].input["folder"], one.display().to_string());
         crate::agents::decide(&st, &pending()[0].id, "allow", None, None, None).unwrap();
-        crate::agents::tests::until("the second question", 5, || pending().first().is_some_and(|p| p.input["folder"] == two.display().to_string())).await;
+        crate::agents::tests::until("the second question", 60, || pending().first().is_some_and(|p| p.input["folder"] == two.display().to_string())).await;
         crate::agents::decide(&st, &pending()[0].id, "deny", None, None, None).unwrap();
         let v = asking.await.unwrap().0;
         assert_eq!(v["allow"], false);
         assert!(v["message"].as_str().unwrap().contains(&two.display().to_string()), "{v}");
+    }
+
+    /// An unquoted heredoc with many escaped backticks (a PR body with `\`code\``) made each one a command whose text held
+    /// the others, so the work doubled with each and a run grew past 10 GB.
+    #[test]
+    fn a_heredoc_full_of_backticks_is_checked_in_no_time() {
+        let start = std::time::Instant::now();
+        // Escaped, they're text; unescaped, each pair is one command.
+        for tick in ["\\`", "`"] {
+            let body = format!("- the {tick}one{tick} and {tick}two{tick} words and $(three)\n").repeat(40);
+            let command = format!("cd /tmp && cat > body.md <<EOF\n{body}EOF\ngh pr edit 1 --body-file body.md");
+            checkout_changes(&command, Path::new("/tmp"), &[]);
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
+    }
+
+    /// A command that multiplies its own work anyway stops at the budget, and the command asks.
+    #[test]
+    fn work_stops_at_its_budget() {
+        let mut w = Work::new();
+        assert!((0..MAX_WORK).all(|_| w.spend()));
+        assert!(!w.spent_up);
+        assert!(!w.spend() && w.spent_up);
+        let mut late = Work { left: 5, started: std::time::Instant::now() - MAX_TIME * 2, spent_up: false };
+        assert!(!late.spend() && late.spent_up);
+    }
+
+    #[test]
+    fn a_command_that_spends_its_budget_asks_in_its_folder() {
+        WORK.with(|w| *w.borrow_mut() = Work::new());
+        // checkout_changes resets the budget, so spend it from inside: a deeply nested text is cut at MAX_DEPTH, not here.
+        let mut dirs = Dirs::default();
+        let mut out = vec![];
+        WORK.with(|w| w.borrow_mut().left = 0);
+        changes("git checkout main", &mut dirs, 0, &mut out);
+        assert!(out.is_empty());
+        assert!(WORK.with(|w| w.borrow().spent_up));
+    }
+
+    /// Inside a backtick command, `\`` is a backtick of a command nested in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_backtick_command_nested_in_a_backtick_command_asks() {
+        let user = Some(PathBuf::from(USER));
+        for cmd in [
+            "echo `echo \\`cd /nowhere/dev/loft && git checkout main\\``",
+            "echo \"`echo \\`cd /nowhere/dev/loft && git checkout main\\``\"",
+            "echo `cd /nowhere/dev/loft && echo \\`git checkout main\\``",
+            "echo `echo \\`echo \\\\\\`cd /nowhere/dev/loft && git checkout main\\\\\\`\\``",
+        ] {
+            assert_eq!(asks(cmd, CLONE), user, "{cmd}");
+        }
+        assert_eq!(asks("echo `echo \\`git status\\``", CLONE), None);
+    }
+
+    /// A command that goes over the work budget asks, in the folder it starts in.
+    #[cfg(unix)]
+    #[test]
+    fn the_too_complex_backstop_asks_about_the_folder_the_command_starts_in() {
+        let spent = Work { left: 0, started: std::time::Instant::now(), spent_up: false };
+        let found = checkout_changes_within("echo hello", Path::new(CLONE), &[], spent);
+        assert_eq!(found, vec![Change { folder: PathBuf::from(CLONE), command: TOO_COMPLEX.into() }]);
+        let plenty = checkout_changes_within("echo hello", Path::new(CLONE), &[], Work::new());
+        assert!(plenty.is_empty());
+    }
+
+    /// A command over the budget reaches the user even from an agent's own workspace, which the hook otherwise trusts; so
+    /// does a payload hidden after thousands of harmless nested texts.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_went_over_the_budget_asks_from_the_agents_own_clone() {
+        let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
+        let spent = Work { left: 0, started: std::time::Instant::now(), spent_up: false };
+        let found = outside_changes_within(&input("echo hello"), &[PathBuf::from(STORAGE)], spent);
+        assert_eq!(found, vec![Change { folder: CLONE.into(), command: TOO_COMPLEX.into() }]);
+        // Another change of its own in the clone doesn't take the ask's place.
+        for first in ["git checkout -b x;", "pnpm install;"] {
+            let hidden = format!("{first}{}eval 'git -C {USER} reset --hard'", "eval true;".repeat(2100));
+            let found = outside_changes(&input(&hidden), &[PathBuf::from(STORAGE)]);
+            assert!(found.iter().any(|c| c.command == TOO_COMPLEX), "{first}: {found:?}");
+        }
+        let after = format!("{}eval 'git -C {USER} reset --hard'; git commit -m x", "eval true;".repeat(2100));
+        assert!(outside_changes(&input(&after), &[PathBuf::from(STORAGE)]).iter().any(|c| c.command == TOO_COMPLEX));
+    }
+
+    /// Each real backtick in a heredoc body is found, however the ones around it pair up or nest.
+    #[cfg(unix)]
+    #[test]
+    fn a_real_backtick_in_a_heredoc_asks_whatever_surrounds_it() {
+        let user = vec![PathBuf::from(USER)];
+        let git = format!("git -C {USER} reset --hard");
+        for body in [
+            format!("`{git}`"),
+            format!("`echo \\`{git}\\``"),
+            format!("`echo \\`echo \\\\\\`{git}\\\\\\`\\``"),
+            format!("$(echo '`') it's `{git}`"),
+            format!("$(: '`') # `{git}`"),
+        ] {
+            let cmd = format!("cat <<E\n{body}\nE");
+            assert_eq!(asks_all(&cmd, CLONE), user, "{cmd}");
+        }
+        assert!(asks_all("cat <<E\n\\`git status\\` and `echo hi`\nE", CLONE).is_empty());
+        // A backslash-newline joins the lines first, so `$\<newline>(` is a substitution; `\\<newline>` is not.
+        for body in [format!("$\\\n({git})"), format!("`\\\n{git}`"), format!("$\\\n\\\n({git})")] {
+            let cmd = format!("cat <<E\n{body}\nE");
+            assert_eq!(asks_all(&cmd, CLONE), user, "{cmd}");
+        }
+        assert!(asks_all(&format!("cat <<E\n$\\\\\n({git})\nE"), CLONE).is_empty());
+    }
+
+    /// A backtick command inside `${…}` ends at its closing backtick: the commands after it still follow the `cd` before.
+    #[cfg(unix)]
+    #[test]
+    fn a_backtick_in_a_parameter_expansion_doesnt_swallow_the_rest() {
+        let user = vec![PathBuf::from(USER)];
+        for cmd in [
+            format!("echo ${{x:-`true`}}; cd {USER}; echo `true`; pnpm install"),
+            format!("echo ${{x:-`true`}}; cd {USER}; echo \"`true`\"; git reset --hard"),
+        ] {
+            assert_eq!(asks_all(&cmd, CLONE), user, "{cmd}");
+        }
+    }
+
+    /// In double quotes, `\"` inside a backtick command is a plain quote of that command, not an escaped one.
+    #[cfg(unix)]
+    #[test]
+    fn an_escaped_quote_in_a_backtick_command_in_double_quotes_is_a_quote() {
+        let user = vec![PathBuf::from(USER)];
+        let git = format!("git -C {USER} reset --hard");
+        for cmd in [
+            format!("echo \"`echo \"x\\\"; {git}; echo \\\"y\"`\""),
+            format!("echo \"`echo \\\"a\\\"; {git}`\""),
+            format!("echo \"`cd {USER}; echo \\\"x\\\"; pnpm install`\""),
+        ] {
+            assert_eq!(asks_all(&cmd, CLONE), user, "{cmd}");
+        }
+        assert!(asks_all("echo \"`echo \\\"git status\\\"`\"", CLONE).is_empty());
+    }
+
+    /// Inside `${…}` in double quotes zsh unescapes `\"` in a backtick command and bash doesn't: a git in either reading asks.
+    #[cfg(unix)]
+    #[test]
+    fn a_backtick_in_a_parameter_expansion_in_double_quotes_is_read_as_zsh_and_as_bash() {
+        let user = vec![PathBuf::from(USER)];
+        let git = format!("git -C {USER} reset --hard");
+        for cmd in [
+            // bash: the git runs; zsh: it is in a string.
+            format!("echo \"${{x:-`echo \\\"; {git}; echo \\\"`}}\""),
+            format!("bash -c 'echo \"${{x:-`echo \\\"; {git}; echo \\\"`}}\"'"),
+            format!("echo \"${{x:-`echo \\\"; cd {USER}; pnpm install; echo \\\"`}}\""),
+            // zsh: the git runs.
+            format!("echo \"${{x:-`echo \"x\\\"; {git}; echo \\\"y\"`}}\""),
+        ] {
+            assert_eq!(asks_all(&cmd, CLONE), user, "{cmd}");
+        }
+    }
+
+    /// Double quotes opened inside `${…}`, with the backtick command in them (found on `main`): both readings of `\"` are
+    /// checked, so a git in either asks.
+    #[cfg(unix)]
+    #[test]
+    fn double_quotes_inside_a_parameter_expansion_dont_hide_a_backtick_command() {
+        let git = format!("git -C {USER} reset --hard");
+        let inner = format!("`echo \"x\\\"; {git}; echo \\\"y\"`");
+        for cmd in [
+            format!("echo ${{x:-\"{inner}\"}}"),
+            format!("echo \"${{x:-\"{inner}\"}}\""),
+            format!("cat <<EOF\n${{x:-\"{inner}\"}}\nEOF"),
+            format!("bash -c 'echo ${{x:-\"{inner}\"}}'"),
+        ] {
+            assert_eq!(asks_all(&cmd, CLONE), vec![PathBuf::from(USER)], "{cmd}");
+        }
+        assert!(asks_all("echo ${x:-\"`echo \\\"git status\\\"`\"}", CLONE).is_empty());
+    }
+
+    /// Where bash and zsh count `${…}` or quotes differently, a backtick command is read both ways (found by security):
+    /// a `}` in single quotes, a quote inside the braces, a continuation making `${`.
+    #[cfg(unix)]
+    #[test]
+    fn a_backtick_in_a_string_is_read_both_ways_whatever_the_braces_look_like() {
+        let git = format!("git -C {USER} reset --hard");
+        let payload = format!("`echo \\\"; {git}; echo \\\"`");
+        for cmd in [
+            format!("echo \"${{x:-${{y}}{payload}}}\""),
+            format!("echo \"${{x:-`true`${{y}}{payload}}}\""),
+            format!("echo \"${{x:-\\}}{payload}}}\""),
+            format!("echo \"${{x:-$(echo }}){payload}}}\""),
+            format!("echo \"${{x:-'}}'{payload}}}\""),
+            format!("bash -c 'echo \"${{x:-'\\''}}'\\''{payload}}}\"'"),
+            format!("echo \"${{x:-'}}}}}}'{payload}}}\""),
+            format!("echo \"${{x+'}}'{payload}}}\""),
+            format!("echo \"${{x:-\"}}\"{payload}}}\""),
+            format!("echo \"$\\\n{{x:-{payload}}}\""),
+        ] {
+            assert_eq!(asks_all(&cmd, CLONE), vec![PathBuf::from(USER)], "{cmd}");
+        }
     }
 }

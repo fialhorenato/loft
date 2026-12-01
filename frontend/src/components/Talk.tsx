@@ -9,6 +9,7 @@ import { DRAFT_SET, loadDraft, saveDraft } from "../lib/draft";
 import { cx } from "../lib/format";
 import { loadLastAgent } from "../lib/lastAgent";
 import { errorText } from "../lib/useAction";
+import { openVoiceSetup, needsSetup } from "../lib/voiceSetup";
 import { appendDraft, chipLabel, chips, listeningLabel, micBlocked, next, OPEN_TALK, pcm16k, sections, START, starter, talkSession, type TalkSession } from "../lib/talk";
 
 /** How often the session ticks: the audio so far goes to the Mac to be transcribed. */
@@ -21,8 +22,13 @@ export function Talk() {
   const [wanted, setWanted] = useState<string | null>(null);
   useEffect(() => {
     const onOpen = (e: Event) => {
-      setWanted((e as CustomEvent<string | null>).detail);
-      setOpen(true);
+      const agent = (e as CustomEvent<string | null>).detail;
+      setWanted(agent);
+      // Windows and Linux without a voice model: set it up first. A status that can't be read opens Talk as before.
+      api.voiceStatus().then(
+        (v) => (needsSetup(v) ? openVoiceSetup(agent) : setOpen(true)),
+        () => setOpen(true),
+      );
     };
     window.addEventListener(OPEN_TALK, onOpen);
     return () => window.removeEventListener(OPEN_TALK, onOpen);
@@ -31,9 +37,9 @@ export function Talk() {
 }
 
 /** The microphone, turned into 16 kHz PCM blocks, and how loud it is. */
-type Recorder = { take: () => Uint8Array; stop: () => void };
+export type Recorder = { take: () => Uint8Array; stop: () => void };
 
-async function record(onLevel: (level: number) => void): Promise<Recorder> {
+export async function record(onLevel: (level: number) => void): Promise<Recorder> {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
   const ctx = new AudioContext();
   const source = ctx.createMediaStreamSource(stream);
@@ -346,7 +352,7 @@ function TalkDialog({ wanted, close }: { wanted: string | null; close: () => voi
 }
 
 /** Bars that rise with the voice. */
-function Bars({ level }: { level: number }) {
+export function Bars({ level }: { level: number }) {
   return (
     <div className="flex h-14 items-center justify-center gap-1" aria-hidden>
       {Array.from({ length: 21 }, (_, i) => {

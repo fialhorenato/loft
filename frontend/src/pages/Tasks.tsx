@@ -24,7 +24,7 @@ import { ErrorLine } from "../components/Callout";
 import { useAction } from "../lib/useAction";
 import { TaskStatus } from "../components/TaskStatus";
 import { taskStatus, toneText } from "../lib/taskStatus";
-import { boardIssues, NEEDS_YOU, parseBoard, withOpen, type DeliverySummary } from "../lib/specViews";
+import { boardIssues, NEEDS_YOU, parseBoard, standaloneOnStages, withOpen, type DeliverySummary } from "../lib/specViews";
 import { agentInGroup, groupAgents, groupProjects, inGroup, projectsOf, teamOf } from "../lib/team";
 
 /** Open or closed, as on GitHub: the green dot, or the purple check (grey when cancelled, like "not planned"). */
@@ -131,10 +131,11 @@ export default function TasksPage() {
     <div className="p-10 text-center text-[13px] text-fg-3">This Loft issue no longer exists.</div>
   ) : null;
   const unread = filtered.filter((t) => NEEDS_YOU.includes(t.status)).length;
-  const specs = useMemo(() => anyAgent.filter(isSpec), [anyAgent]);
+  // The stage columns: the specs, and the standalone tickets whose Delivery started (which leave the Issues column, see boardIssues).
+  const specs = useMemo(() => anyAgent.filter((t) => isSpec(t) || standaloneOnStages(t, deliveries)), [anyAgent, deliveries]);
   const kept = useMemo(() => boardSpecs(specs, deliveries, tasks ?? [], parseBoard(params), agentId), [specs, deliveries, tasks, params, agentId]);
   const issues = useMemo(() => boardIssues(filtered, deliveries, deliveriesLoaded, parseBoard(params), showClosed), [filtered, deliveries, deliveriesLoaded, params, showClosed]);
-  const count = `${issues.length} issues · ${kept.length === specs.length ? specs.length : `${kept.length} of ${specs.length}`} specs`;
+  const count = `${issues.length} issues · ${kept.length === specs.length ? specs.length : `${kept.length} of ${specs.length}`} ${specs.some((t) => !isSpec(t)) ? "specs and tickets" : "specs"}`;
 
   // The header with the filters the Issues and the specs share.
   const header = (
@@ -302,15 +303,15 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, to, 
       {t.state === "open" && t.github?.state === "closed" && ["in_progress", "blocked", "waiting_approval"].includes(t.status) && <ClosedOnGithubCard task={t} />}
       {(t.status === "blocked" || t.status === "failed") && <StuckCard task={t} agents={agents} />}
       {isSpec(t) && <SpecPanel spec={t} tasks={tasks} deliveries={deliveries} agentById={agentById} openTicket={openTicket} />}
-      {isStandaloneTicket(t) && <DeliveryCard key={t.id} task={t} />}
-      {isDeliverableSpec(t) && <SpecDeliveryCard key={t.id} task={t} />}
+      {isStandaloneTicket(t) && <DeliveryCard key={t.id} task={t} agentById={agentById} />}
+      {isDeliverableSpec(t) && <SpecDeliveryCard key={t.id} task={t} agentById={agentById} />}
       {t.state === "open" && !t.agent_id && !isSpec(t) && !isStandaloneTicket(t) && agents.length > 0 && <HandOffCard key={t.id} task={t} agents={agents} />}
       {t.state === "open" && !t.github && <PublishCard task={t} repo={repos[t.project]} onEdit={() => setEditAsked((n) => n + 1)} />}
       {t.github && <OwnedBy task={t} agent={agent} deps={deps} />}
 
       {agent && (
         <Link to={`/agents/${agent.id}`} className="panel flex items-center gap-3 p-3 transition-colors hover:bg-white/[0.03]">
-          <Sticker avatar={agent.avatar} lead={agent.role === "lead"} size={36} />
+          <Sticker avatar={agent.avatar} lead={agent.role === "lead"} shared={!!agent.shared_by} size={36} />
           <div className="min-w-0 flex-1">
             <div className="text-[13.5px]">{agent.name}</div>
             <div className="truncate font-mono text-[11px] text-fg-3">{agent.running ? agent.status_text || "Working…" : "Open conversation"}</div>
@@ -377,7 +378,7 @@ function OwnedBy({ task: t, agent, deps }: { task: Task; agent?: Agent; deps: Ta
       <section className="panel p-4">
         <div className="eyebrow mb-2">In Loft</div>
         <Fact label="Status"><TaskStatus status={t.status} /></Fact>
-        <Fact label="Agent">{agent ? <><Sticker avatar={agent.avatar} lead={agent.role === "lead"} size={18} /> {agent.name}</> : <span className="text-fg-3">nobody yet</span>}</Fact>
+        <Fact label="Agent">{agent ? <><Sticker avatar={agent.avatar} lead={agent.role === "lead"} shared={!!agent.shared_by} size={18} /> {agent.name}</> : <span className="text-fg-3">nobody yet</span>}</Fact>
         <Fact label="Priority">{t.priority}</Fact>
         <Fact label="When done">closes #{g.number} on GitHub</Fact>
         <div className="mt-2 font-mono text-[10.5px] text-fg-3">Who works on it, its progress, priority and notes stay in Loft.</div>
@@ -438,7 +439,7 @@ function ThreadEntry({ c, agent }: { c: TaskComment; agent?: Agent }) {
   return (
     <li className="flex gap-3">
       {agent ? (
-        <Sticker avatar={agent.avatar} lead={agent.role === "lead"} size={26} />
+        <Sticker avatar={agent.avatar} lead={agent.role === "lead"} shared={!!agent.shared_by} size={26} />
       ) : c.author === "github" ? (
         <span className="flex size-[26px] shrink-0 items-center justify-center rounded-full bg-white/[0.08] font-mono text-[10px] text-fg-2">gh</span>
       ) : (

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -38,12 +38,15 @@ pub struct Delivery {
     /// step's call: see `resume_to`), "paused" (the user paused it: see `resume_to`), "ready" (Loft marked the spec PR ready; a plan kept in Loft waits for
     /// Merge), "merged" (a plan kept in Loft, merged) or "settled" (the PR was found ready, merged or closed).
     pub state: String,
-    /// While stalled or paused: the state it goes back to ("running", "final_review" or "final_fixes").
+    /// While stalled or paused: the state it goes back to ("running", "final_review" or "final_fixes", or "ready"
+    /// for a Billing block or an infrastructure failure on the ready PR's CI).
     #[serde(default)]
     pub resume_to: String,
     /// Why it stalled: "usage_limit" (the plan's usage limit; see `stall_resets_at`), "api_error" (529, overloaded
-    /// or a 5xx from the API), "run_failed" (any other error), "no_call" (the run ended without its call) or
-    /// "restart" (the run was lost when Loft restarted).
+    /// or a 5xx from the API), "run_failed" (any other error), "no_call" (the run ended without its call),
+    /// "restart" (the run was lost when Loft restarted), "billing" (a Billing block: see `billing`), "infra" (its CI
+    /// failed twice for GitHub's infrastructure: see `infra`) or "ci_queued" (a CI job sat queued too long: see
+    /// `ci_queued_since`), among others.
     #[serde(default)]
     pub stall_reason: String,
     /// For a "usage_limit" stall: when the limit frees (RFC 3339), read from the run's error or, failing that,
@@ -83,13 +86,53 @@ pub struct Delivery {
     /// The agent building the current ticket: the team's Dev, or the planner without one.
     #[serde(default)]
     pub dev: String,
-    /// Changes rounds of the final Code Review of the whole spec PR.
+    /// Changes rounds of the final Code Review of the whole spec PR, and then, once it's ready, of its CI.
     #[serde(default)]
     pub final_rounds: u32,
+    /// After Loft marked the spec PR (or a standalone ticket's PR) ready: "following" while Loft follows its CI,
+    /// which must be green before the Delivery is done, and "fixing" while the Dev fixes a red one (the
+    /// Delivery is in its final fixes, or stalled, paused or waiting for the user in them). Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub final_ci: String,
+    /// Since when Loft follows the ready PR's CI (RFC 3339): a commit with no check waits for one from then.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub final_ci_since: String,
+    /// The last commit of the fix the Dev submitted for a red CI on the ready PR: Loft follows the CI once the
+    /// PR's head includes it. Empty before any fix.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub final_ci_fix: String,
+    /// The short SHA of the ready PR's commit that passed with no CI run although the repo has workflows: a line on
+    /// the card. Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub final_no_ci: String,
+    /// The GitHub Actions workflow runs of its branch (the spec branch, or a standalone ticket's), by run id, with
+    /// the minutes each took: what the Delivery spent on Actions so far. See `crate::actions`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub actions_runs: std::collections::BTreeMap<String, crate::actions::RunMinutes>,
     /// After Reopen delivery: the spec branch's newest commit when it reopened. Its commits passed a final
     /// review already, so the next one reviews only what came after. Empty before any reopen.
     #[serde(default)]
     pub reviewed_to: String,
+    /// A ticket started while its spec PR was ready for review: whether Loft put the PR back to draft, and the
+    /// card's line saying so (or why GitHub refused). Cleared when the PR is marked ready again or reopened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_again: Option<DraftAgain>,
+    /// On a private repo: what the workflow check found when the spec was published or the Delivery started,
+    /// while there's something to warn about. See `crate::workflows`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflows: Option<crate::workflows::Check>,
+    /// The last Billing block on its CI: GitHub refused to run its jobs because the owner's payments failed or its
+    /// spending limit was reached. Kept after Resume re-runs the jobs, so their old checks aren't taken for a new block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing: Option<BillingBlock>,
+    /// The last CI failure that wasn't the code's but GitHub's infrastructure (a job cancelled with no newer run,
+    /// failed to start, stale, or failed with no log), and Loft's re-run of it. A second one on the same commit stalls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infra: Option<InfraFailure>,
+    /// While a job of the CI Loft follows sits queued with none running: since when (RFC 3339), the later of when it
+    /// queued and when the CI last moved, or when Resume gave it another `CI_QUEUE_MINUTES`. Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ci_queued_since: String,
     /// The notes of the last changes verdict (a ticket's reviewer, or the final Code Review): Resume on a
     /// ticket or final review waiting for the user hands them to the Dev.
     #[serde(default)]
@@ -155,7 +198,8 @@ impl Delivery {
             if self.stall_ask.as_ref().is_some_and(|a| a.ticket == Some(n)) {
                 self.stall_ask = None;
             }
-            if self.stalled_on.is_empty() {
+            // A Billing block or an infrastructure failure waits for the user's Resume, whatever its tickets do meanwhile.
+            if self.stalled_on.is_empty() && !ci_stall(&self.stall_reason) {
                 self.unstall();
             }
         }
@@ -169,6 +213,59 @@ pub struct LeadResumed {
     pub at: String,
     /// The stall reason it resumed.
     pub reason: String,
+}
+
+/// See [`Delivery::draft_again`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DraftAgain {
+    /// The PR is a draft again; false when GitHub refused, so it stayed ready for review.
+    pub ok: bool,
+    pub text: String,
+}
+
+/// Whether a Delivery stalled for `reason` stalled on its CI for something only the user can fix (a Billing block, an
+/// infrastructure failure twice, or a job queued too long without starting): Resume re-runs the failed jobs, or gives
+/// the queued ones more time.
+pub fn ci_stall(reason: &str) -> bool {
+    matches!(reason, "billing" | "infra" | "ci_queued")
+}
+
+/// See [`Delivery::infra`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InfraFailure {
+    /// The commit whose CI failed.
+    pub head: String,
+    /// The workflow runs of the failed jobs: a re-run re-runs their failed jobs.
+    pub runs: Vec<i64>,
+    /// The failed check runs: a re-run gives its jobs new ones.
+    pub checks: Vec<i64>,
+    /// When Loft (or Resume) asked GitHub to re-run them (RFC 3339); empty while the Delivery is stalled for it.
+    #[serde(default)]
+    pub rerun_at: String,
+}
+
+/// See [`Delivery::billing`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BillingBlock {
+    /// The owner's billing page on GitHub.
+    pub url: String,
+    /// The workflow runs whose jobs GitHub refused: Resume re-runs their failed jobs.
+    pub runs: Vec<i64>,
+    /// The refused check runs (each an Actions job): a re-run gives its jobs new ones.
+    pub checks: Vec<i64>,
+    /// When Resume asked GitHub to re-run them (RFC 3339); empty while the block waits for the user.
+    #[serde(default)]
+    pub rerun_at: String,
+}
+
+/// A project setting changed from Loft's default: its value, who changed it (an agent's id, empty for the user, and
+/// the name it had then) and when (RFC 3339).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectSetting {
+    pub value: Value,
+    pub changed_by: String,
+    pub changed_by_name: String,
+    pub changed_at: String,
 }
 
 /// What the agent whose run stalled a Delivery asked at the end of that run: Needs you shows it with the stall.
@@ -216,6 +313,10 @@ pub struct DeliveryTicket {
     /// submitted to a team with no reviewers. Empty otherwise: cleared when the CI passes or a changes round starts.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ci_since: String,
+    /// The commit its CI passed on with no CI at all although the repo has active workflows: no check showed up
+    /// within the CI grace (a workflow's `paths` filter can skip a commit). Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub no_ci: String,
     /// In a plan kept in Loft: the ticket's Loft issue (`number` is then its place in the plan).
     #[serde(default)]
     pub id: String,
@@ -272,7 +373,8 @@ pub struct Agent {
     pub effort: String,
     /// Minutes between autonomous runs. 0 disables the heartbeat.
     pub interval_minutes: i64,
-    /// Windows when autonomous wake-ups are held (e.g. working hours). Empty runs around the clock.
+    /// Working hours: the windows when it may wake up on its own, and outside them it waits. Empty runs around the clock.
+    /// (Named for when they meant the pauses.)
     #[serde(default)]
     pub quiet_hours: Vec<QuietWindow>,
     /// `/loop`: a prompt Loft sends again every interval until it's stopped.
@@ -300,7 +402,7 @@ pub struct Agent {
     /// run of that Session, so saving a memory doesn't break the prompt cache. Clear and Compact drop it.
     #[serde(default)]
     pub memory_index: Option<String>,
-    /// What it does in its team: "lead", "dev", "code_reviewer", "qa", "security" or "custom"
+    /// What it does in its team: "lead", "dev", "code_reviewer", "qa", "security", "designer" or "custom"
     /// (`planning::ROLES`). A team (the agents sharing a group, `Agent::team`) has at most one Lead. Set from the
     /// template it came from; agents saved before these roles get one once at startup.
     #[serde(default)]
@@ -322,6 +424,10 @@ pub struct Agent {
     /// Tokens in the Claude session's context as of its last reply. None until a run reports one.
     #[serde(default)]
     pub context_tokens: Option<u64>,
+    /// The `/goal` condition active in its Claude session, as its runs last showed it: set by `/goal`, gone when
+    /// the goal passes or is cleared. None when there's none.
+    #[serde(default)]
+    pub goal: Option<String>,
     pub last_run_at: Option<String>,
     /// When its last run ended, so the idle time survives a restart. None until a run ends.
     #[serde(default)]
@@ -338,6 +444,10 @@ pub struct Agent {
     /// The agent that created this one, if an agent did. None when the user did.
     #[serde(default)]
     pub created_by: Option<String>,
+    /// Hosted, in an org: the member who shared it with the org (org.rs). Its memories and files are then the org's,
+    /// and every member has a copy. None: it's this member's own.
+    #[serde(default)]
+    pub shared_by: Option<String>,
     /// When the last run the user started (by a message or a schedule) ended with a reply or an error.
     #[serde(default)]
     pub replied_at: Option<String>,
@@ -376,12 +486,12 @@ impl Agent {
     }
 }
 
-/// A weekly window with no autonomous wake-ups, in this Mac's local time.
+/// A weekly window when an agent may wake up on its own, in this Mac's local time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuietWindow {
     /// Days the window starts on, 0 = Monday … 6 = Sunday.
     pub days: Vec<u8>,
-    /// "HH:MM". An end at or before the start runs past midnight; equal times cover the whole day.
+    /// "HH:MM". An end before the start runs past midnight; equal times cover the whole day.
     pub start: String,
     pub end: String,
 }
@@ -412,6 +522,24 @@ pub struct TaskComment {
     pub text: String,
     pub meta: Value,
     pub created_at: String,
+}
+
+/// A chat message kept in Saved: a copy of its text with where it came from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedItem {
+    pub id: i64,
+    pub title: String,
+    pub tag: String,
+    /// The message as Markdown.
+    pub content: String,
+    /// The agent whose chat it was saved from, and its name then: it may be deleted since.
+    pub agent_id: String,
+    pub agent_name: String,
+    pub message_id: i64,
+    pub created_at: String,
+    pub updated_at: Option<String>,
+    /// The pull request of its last export to a project's docs (`pull_requests.id`), if any.
+    pub export_pr: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -475,6 +603,8 @@ pub struct PullRequest {
     /// clean | dirty | blocked | behind | unstable | has_hooks | draft | unknown
     pub mergeable_state: String,
     pub merge_methods: Vec<String>,
+    /// The method the card's Merge uses: the project's merge method, when the repo allows it (#468).
+    pub merge_method: String,
     pub head_ref: String,
     pub head_sha: String,
     pub base_ref: String,
@@ -507,6 +637,15 @@ pub struct PullRequest {
     /// What the files changed at `kind_sha` make this PR: ios | ui | backend | docs (it decides the verdicts it needs).
     pub kind: String,
     pub kind_sha: String,
+    /// Some head of this PR touched `.github/workflows/` or `.github/actions/` (also renamed from there): on a branch of
+    /// the repo those run with its secrets on push, so the card and Needs you flag it (#701). Sticky: a later head that
+    /// reverts the change, or a files read that fails, never clears it. More files than one page lists counts as
+    /// touching them. None: not read yet, as for a PR stored before it existed, so its files are read once more.
+    pub changes_workflows: Option<bool>,
+    /// What the workflow and action changes were, last time a head had some: a hash of those files' names, status and
+    /// blob shas (the head itself when there were more files than one page lists). Needs you keys its item by it, so a
+    /// dismissed warning comes back when they change again, and not on every push of the same change.
+    pub workflows_key: String,
     /// Commits on the base branch the head doesn't have, from GitHub's compare; 0 when up to date or unknown.
     pub behind_by: i64,
     /// The head commit Loft marked ready, so it is done once and a draft the user chose to keep isn't flipped again.
@@ -669,6 +808,11 @@ CREATE TABLE IF NOT EXISTS memories (
     updated_at TEXT
 );
 CREATE INDEX IF NOT EXISTS memories_agent ON memories(agent_id, id);
+CREATE TABLE IF NOT EXISTS handoffs (
+    id TEXT PRIMARY KEY,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS permissions (
     id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL,
@@ -776,6 +920,43 @@ DROP TABLE IF EXISTS paired_clients;
 CREATE TABLE IF NOT EXISTS agent_devices (
     agent_id TEXT PRIMARY KEY,
     udid TEXT NOT NULL
+);
+-- Each project's settings changed from Loft's default (project_settings.rs): the value as JSON, and who changed it
+-- and when. `changed_by` is the agent's id, empty for the user.
+CREATE TABLE IF NOT EXISTS project_settings (
+    project TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    changed_by TEXT NOT NULL,
+    changed_by_name TEXT NOT NULL,
+    changed_at TEXT NOT NULL,
+    PRIMARY KEY(project, key)
+);
+-- Each GitHub repo's Actions minutes in a month (actions.rs): `data` is its runs read so far and its own facts, as JSON.
+-- `month` is `YYYY-MM`, in UTC.
+CREATE TABLE IF NOT EXISTS actions_months (
+    repo TEXT NOT NULL,
+    month TEXT NOT NULL,
+    data TEXT NOT NULL,
+    PRIMARY KEY(repo, month)
+);
+-- Each GitHub owner's Actions quota and warnings (actions.rs), as JSON.
+CREATE TABLE IF NOT EXISTS actions_owners (
+    owner TEXT PRIMARY KEY,
+    data TEXT NOT NULL
+);
+-- Saved: chat messages kept for good (saved.rs). Independent of messages and agents: deleting either keeps them.
+CREATE TABLE IF NOT EXISTS saved_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    content TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    agent_name TEXT NOT NULL,
+    message_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT,
+    export_pr TEXT
 );
 "#;
 
@@ -886,6 +1067,23 @@ fn message_from_row(r: &Row) -> rusqlite::Result<Message> {
     })
 }
 
+const SAVED_COLS: &str = "id, title, tag, content, agent_id, agent_name, message_id, created_at, updated_at, export_pr";
+
+fn saved_from_row(r: &Row) -> rusqlite::Result<SavedItem> {
+    Ok(SavedItem {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        tag: r.get(2)?,
+        content: r.get(3)?,
+        agent_id: r.get(4)?,
+        agent_name: r.get(5)?,
+        message_id: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+        export_pr: r.get(9)?,
+    })
+}
+
 fn memory_from_row(r: &Row) -> rusqlite::Result<Memory> {
     Ok(Memory {
         id: r.get(0)?,
@@ -899,10 +1097,26 @@ fn memory_from_row(r: &Row) -> rusqlite::Result<Memory> {
 }
 
 impl Db {
+    /// A database several Lofts open at once (a shared agent's memories, org.rs): each waits its turn to write.
+    pub fn open_shared(path: &Path) -> Result<Self> {
+        let db = Self::open(path)?;
+        db.0.lock().unwrap().busy_timeout(std::time::Duration::from_secs(10))?;
+        Ok(db)
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
+        // It holds chats and device tokens: owner-only, with the -wal and -shm SQLite keeps beside it.
+        for ext in ["", "-wal", "-shm"] {
+            let mut f = path.as_os_str().to_owned();
+            f.push(ext);
+            let f = Path::new(&f);
+            if f.is_file() {
+                crate::owner_only::file(f).with_context(|| format!("couldn't make {} owner-only", f.display()))?;
+            }
+        }
         // Roster order the user sets by dragging; kept out of `data` so status saves can't clobber it.
         let has_position: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('agents') WHERE name = 'position'", [], |r| r.get(0))?;
         if !has_position {
@@ -931,6 +1145,11 @@ impl Db {
         let has_updated: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('memories') WHERE name = 'updated_at'", [], |r| r.get(0))?;
         if !has_updated {
             conn.execute("ALTER TABLE memories ADD COLUMN updated_at TEXT", [])?;
+        }
+        // Saved items made before export had no PR of their own.
+        let has_export: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('saved_items') WHERE name = 'export_pr'", [], |r| r.get(0))?;
+        if !has_export {
+            conn.execute("ALTER TABLE saved_items ADD COLUMN export_pr TEXT", [])?;
         }
         // FYIs used to wait in the agent's `data`; move any still there to their table, once.
         conn.execute_batch(
@@ -977,6 +1196,21 @@ impl Db {
              WHERE json_type(data, '$.projects') IS NULL",
             [],
         )?;
+        // Schedule windows used to say when an agent pauses; now they say when it works. Each agent's pause
+        // windows become the matching working windows, once (the database's user_version marks it).
+        if conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? < 1 {
+            let rows: Vec<(String, String)> = {
+                let mut st = conn.prepare("SELECT id, data FROM agents WHERE json_array_length(data, '$.quiet_hours') > 0")?;
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (id, data) in rows {
+                let Ok(mut v) = serde_json::from_str::<Value>(&data) else { continue };
+                let Ok(paused) = serde_json::from_value::<Vec<QuietWindow>>(v["quiet_hours"].clone()) else { continue };
+                v["quiet_hours"] = serde_json::to_value(crate::schedule::pauses_to_working(&paused))?;
+                conn.execute("UPDATE agents SET data = ?1 WHERE id = ?2", params![v.to_string(), id])?;
+            }
+            conn.pragma_update(None, "user_version", 1)?;
+        }
         // Agents saved before the six roles get one, once: the `lead` flag becomes Lead, and the rest come
         // from their old role, name and title. The user can change it.
         let unroled: Vec<(Value, &str)> = {
@@ -1666,7 +1900,17 @@ impl Db {
                 current: None,
                 dev: String::new(),
                 final_rounds: 0,
+                final_ci: String::new(),
+                final_ci_since: String::new(),
+                final_ci_fix: String::new(),
+                final_no_ci: String::new(),
+                actions_runs: Default::default(),
                 reviewed_to: String::new(),
+                draft_again: None,
+                billing: None,
+                infra: None,
+                ci_queued_since: String::new(),
+                workflows: None,
                 last_notes: String::new(),
                 migrated: true,
                 standalone: false,
@@ -1726,6 +1970,74 @@ impl Db {
         Ok(())
     }
 
+    // ---- project settings ----------------------------------------------
+
+    /// The settings `project` changed from Loft's default, by key.
+    pub fn project_settings(&self, project: &str) -> Result<HashMap<String, ProjectSetting>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT key, value, changed_by, changed_by_name, changed_at FROM project_settings WHERE project = ?1")?;
+        let rows = st.query_map([project.trim()], |r| {
+            let value: String = r.get(1)?;
+            Ok((r.get::<_, String>(0)?, ProjectSetting { value: serde_json::from_str(&value).unwrap_or(Value::Null), changed_by: r.get(2)?, changed_by_name: r.get(3)?, changed_at: r.get(4)? }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
+    }
+
+    /// The projects whose `key` is saved as `value`.
+    pub fn projects_with_setting(&self, key: &str, value: &Value) -> Result<Vec<String>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT project FROM project_settings WHERE key = ?1 AND value = ?2")?;
+        let rows = st.query_map(params![key, serde_json::to_string(value)?], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
+    }
+
+    pub fn set_project_setting(&self, project: &str, key: &str, s: &ProjectSetting) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO project_settings (project, key, value, changed_by, changed_by_name, changed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![project.trim(), key, serde_json::to_string(&s.value)?, s.changed_by, s.changed_by_name, s.changed_at],
+        )?;
+        Ok(())
+    }
+
+    // ---- Actions minutes per owner ----------------------------------
+
+    /// What was read of `repo`'s Actions minutes in `month`, as JSON.
+    pub fn actions_month(&self, repo: &str, month: &str) -> Result<Option<String>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT data FROM actions_months WHERE repo = ?1 AND month = ?2", params![repo, month], |r| r.get(0)).optional()?)
+    }
+
+    /// Every repo read in `month`: (repo, data as JSON), by repo.
+    pub fn actions_months(&self, month: &str) -> Result<Vec<(String, String)>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT repo, data FROM actions_months WHERE month = ?1 ORDER BY repo")?;
+        let rows = st.query_map([month], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Saves `repo`'s month, and forgets its months before it.
+    pub fn save_actions_month(&self, repo: &str, month: &str, data: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("INSERT OR REPLACE INTO actions_months (repo, month, data) VALUES (?1, ?2, ?3)", params![repo, month, data])?;
+        c.execute("DELETE FROM actions_months WHERE repo = ?1 AND month < ?2", params![repo, month])?;
+        Ok(())
+    }
+
+    /// Every owner's quota and warnings: (owner, data as JSON), by owner.
+    pub fn actions_owners(&self) -> Result<Vec<(String, String)>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT owner, data FROM actions_owners ORDER BY owner")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn save_actions_owner(&self, owner: &str, data: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("INSERT OR REPLACE INTO actions_owners (owner, data) VALUES (?1, ?2)", params![owner, data])?;
+        Ok(())
+    }
+
     pub fn delete_delivery(&self, repo: &str, spec: i64) -> Result<()> {
         let c = self.0.lock().unwrap();
         c.execute("DELETE FROM deliveries WHERE repo = ?1 AND spec = ?2", params![repo, spec])?;
@@ -1768,6 +2080,18 @@ impl Db {
     pub fn mark_cancelled(&self, agent_id: &str, id: i64) -> Result<()> {
         let c = self.0.lock().unwrap();
         c.execute("UPDATE messages SET meta = json_set(meta, '$.cancelled', json('true')) WHERE agent_id = ?1 AND id = ?2", params![agent_id, id])?;
+        Ok(())
+    }
+
+    /// Marks a queued message as sent into the run in progress (Send now), or not any more when it went back to the queue.
+    pub fn mark_sent_now(&self, agent_id: &str, id: i64, sent: bool) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        let sql = if sent {
+            "UPDATE messages SET meta = json_set(meta, '$.sent_now', json('true')) WHERE agent_id = ?1 AND id = ?2"
+        } else {
+            "UPDATE messages SET meta = json_remove(meta, '$.sent_now') WHERE agent_id = ?1 AND id = ?2"
+        };
+        c.execute(sql, params![agent_id, id])?;
         Ok(())
     }
 
@@ -1878,6 +2202,94 @@ impl Db {
     pub fn delete_memory(&self, agent_id: &str, id: i64) -> Result<bool> {
         let c = self.0.lock().unwrap();
         Ok(c.execute("DELETE FROM memories WHERE agent_id = ?1 AND id = ?2", params![agent_id, id])? > 0)
+    }
+
+    // ---- hand-offs (org.rs) ---------------------------------------------
+
+    pub fn save_handoff(&self, h: &crate::org::Handoff) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "INSERT INTO handoffs (id, data, created_at) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+            params![h.id, serde_json::to_string(h)?, h.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_handoff(&self, id: &str) -> Result<Option<crate::org::Handoff>> {
+        let c = self.0.lock().unwrap();
+        let data: Option<String> = c.query_row("SELECT data FROM handoffs WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        Ok(match data {
+            Some(d) => Some(serde_json::from_str(&d)?),
+            None => None,
+        })
+    }
+
+    /// Newest first.
+    pub fn list_handoffs(&self) -> Result<Vec<crate::org::Handoff>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT data FROM handoffs ORDER BY created_at DESC LIMIT 200")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(|r| r.ok()).filter_map(|d| serde_json::from_str(&d).ok()).collect())
+    }
+
+    // ---- saved --------------------------------------------------------
+
+    pub fn add_saved(&self, title: &str, tag: &str, content: &str, agent_id: &str, agent_name: &str, message_id: i64) -> Result<SavedItem> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "INSERT INTO saved_items (title, tag, content, agent_id, agent_name, message_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![title, tag, content, agent_id, agent_name, message_id, now()],
+        )?;
+        let id = c.last_insert_rowid();
+        Ok(c.query_row(&format!("SELECT {SAVED_COLS} FROM saved_items WHERE id = ?1"), [id], saved_from_row)?)
+    }
+
+    /// Newest first. `query` matches the title or content, ignoring case; `tag` matches exactly, ignoring case.
+    pub fn list_saved(&self, query: &str, tag: &str) -> Result<Vec<SavedItem>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare(&format!(
+            "SELECT {SAVED_COLS} FROM saved_items
+             WHERE (?1 = '' OR instr(lower(title), lower(?1)) > 0 OR instr(lower(content), lower(?1)) > 0)
+               AND (?2 = '' OR lower(tag) = lower(?2))
+             ORDER BY created_at DESC, id DESC"
+        ))?;
+        let rows = st.query_map(params![query, tag], saved_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Every tag in use, sorted.
+    pub fn saved_tags(&self) -> Result<Vec<String>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT DISTINCT tag FROM saved_items WHERE tag != '' ORDER BY lower(tag)")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn get_saved(&self, id: i64) -> Result<Option<SavedItem>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row(&format!("SELECT {SAVED_COLS} FROM saved_items WHERE id = ?1"), [id], saved_from_row).optional()?)
+    }
+
+    /// Sets the title, tag and content and stamps `updated_at`; None when there's no such item.
+    pub fn update_saved(&self, id: i64, title: &str, tag: &str, content: &str) -> Result<Option<SavedItem>> {
+        let c = self.0.lock().unwrap();
+        if c.execute("UPDATE saved_items SET title = ?2, tag = ?3, content = ?4, updated_at = ?5 WHERE id = ?1", params![id, title, tag, content, now()])? == 0 {
+            return Ok(None);
+        }
+        Ok(Some(c.query_row(&format!("SELECT {SAVED_COLS} FROM saved_items WHERE id = ?1"), [id], saved_from_row)?))
+    }
+
+    /// Records the pull request of the item's latest export.
+    pub fn set_saved_export(&self, id: i64, pr_id: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("UPDATE saved_items SET export_pr = ?2 WHERE id = ?1", params![id, pr_id])?;
+        Ok(())
+    }
+
+    /// False when there was no such item.
+    pub fn delete_saved(&self, id: i64) -> Result<bool> {
+        let c = self.0.lock().unwrap();
+        Ok(c.execute("DELETE FROM saved_items WHERE id = ?1", [id])? > 0)
     }
 
     // ---- permissions --------------------------------------------------
@@ -2268,6 +2680,27 @@ mod tests {
         db.update_agent("a", |a| a.group = "Acme".into()).unwrap();
         drop(db);
         assert_eq!(Db::open(&path).unwrap().get_agent("a").unwrap().unwrap().group, "Acme", "migrated once");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pause_windows_become_working_windows_once() {
+        let path = crate::testdir::for_this_test("working-hours").join("working-hours.db");
+        let paused = vec![QuietWindow { days: vec![0, 1, 2, 3, 4], start: "09:00".into(), end: "17:00".into() }];
+        {
+            let db = Db::open(&path).unwrap();
+            let mut a = agent("a");
+            a.quiet_hours = paused.clone();
+            db.save_agent(&a).unwrap();
+            db.save_agent(&agent("b")).unwrap();
+            db.0.lock().unwrap().pragma_update(None, "user_version", 0).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let working = db.get_agent("a").unwrap().unwrap().quiet_hours;
+        assert_eq!(working, crate::schedule::pauses_to_working(&paused));
+        assert!(db.get_agent("b").unwrap().unwrap().quiet_hours.is_empty(), "no windows still means any time");
+        drop(db);
+        assert_eq!(Db::open(&path).unwrap().get_agent("a").unwrap().unwrap().quiet_hours, working, "migrated once");
         let _ = std::fs::remove_file(&path);
     }
 

@@ -41,7 +41,7 @@ pub fn keychain_service(config_dir: Option<&std::path::Path>) -> String {
 /// when that is set), else `.credentials.json` in the config folder.
 pub async fn credentials() -> Result<Value> {
     let dir = crate::sessions::config_dir();
-    let out = tokio::process::Command::new("security").args(["find-generic-password", "-s", &keychain_service(dir.as_deref()), "-w"]).output().await;
+    let out = crate::sys::async_command("security").args(["find-generic-password", "-s", &keychain_service(dir.as_deref()), "-w"]).output().await;
     let raw = match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         _ => std::fs::read_to_string(crate::sessions::claude_dir().join(".credentials.json")).context("no Claude Code login found; run `claude` and log in")?,

@@ -18,6 +18,7 @@ use crate::avatar::Avatar;
 use crate::db::{Agent, QuietWindow, now};
 use crate::repos;
 use crate::state::{AppState, Event};
+use crate::sys::Canonical;
 
 #[derive(Debug)]
 pub struct ApiError(pub StatusCode, pub String);
@@ -57,6 +58,23 @@ fn agent_json(state: &AppState, a: &Agent) -> Value {
 
 // ---- meta -------------------------------------------------------------
 
+/// What this server supports, for clients (the iOS app, the web) to tell.
+const FEATURES: [&str; 21] = ["tasks", "voice", "activity", "idempotent_messages", "voice_clean", "system", "grill", "run_watchdog", "task_comments", "push", "needs_you", "plans", "mentions", "voice_brief", "backups", "workspaces", "clean_picker", "agent_devices", "left_processes", "reply", "saved"];
+
+/// The Mac-only features: the web app hides each one the server doesn't list. Voice isn't one: Windows and Linux
+/// transcribe with whisper.cpp (whisper.rs).
+pub const MAC_ONLY: [&str; 4] = ["simulator", "mac_access", "terminal_login", "herdr"];
+
+/// Whether Loft runs on a Mac: the Mac-only features and their background work (Mac access's watcher, the Simulator's
+/// tidier) exist only then.
+pub const ON_MAC: bool = cfg!(target_os = "macos");
+
+/// The features a server on `os` (as `std::env::consts::OS` names it) offers.
+pub fn features(os: &str) -> Vec<&'static str> {
+    let mac_only = if os == "macos" { &MAC_ONLY[..] } else { &[] };
+    FEATURES.iter().chain(mac_only).copied().collect()
+}
+
 pub async fn info(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "projects_dir": state.settings.boot().projects_dir,
@@ -64,8 +82,9 @@ pub async fn info(State(state): State<AppState>) -> Json<Value> {
         "github_token": crate::github::token(&state).is_some(),
         "version": env!("CARGO_PKG_VERSION"),
         "host": crate::tailnet::host(),
-        // Lets clients (the iOS app) tell what this server supports.
-        "features": ["tasks", "activity", "idempotent_messages", "voice_clean", "system", "grill", "run_watchdog", "task_comments", "push", "needs_you", "plans", "mentions", "voice_brief", "backups", "workspaces", "clean_picker", "agent_devices", "left_processes", "reply"],
+        // `macos`, `linux` or `windows`.
+        "platform": std::env::consts::OS,
+        "features": features(std::env::consts::OS),
     }))
 }
 
@@ -112,10 +131,9 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     let mut s: crate::settings::Settings = serde_json::from_value(merged).map_err(|e| bad(e.to_string()))?;
     // Where relay keys and push text go is only changed through `PUT /api/push`, with its checks.
     s.push.relay_url = state.settings.get().push.relay_url;
-    // Older clients don't know the global auto-publish switch: they keep it.
-    if s.auto_publish_all.is_none() {
-        s.auto_publish_all = state.settings.get().auto_publish_all;
-    }
+    // Older clients still send the GitHub publishing Settings had: it's each project's own now (#467), so it's dropped.
+    let now = state.settings.get();
+    (s.auto_publish_all, s.auto_publish, s.comment_approval, s.comment_approval_default) = (now.auto_publish_all, now.auto_publish, now.comment_approval, now.comment_approval_default);
     // Backups hold every chat and the GitHub token: never where agents or a repo can reach them. Only a
     // new folder is checked, so one that went bad since (a backup reports that) never blocks the rest.
     if s.backup_dir != state.settings.get().backup_dir
@@ -224,6 +242,15 @@ fn check_new_projects(state: &AppState, a: &Agent, ps: &[String]) -> Result<(), 
     Ok(())
 }
 
+/// A group name as typed, trimmed: at most 100 characters, with no control characters. "" is no group.
+pub fn group_name(v: &str) -> Result<String, String> {
+    let g = v.trim();
+    if g.chars().count() > 100 || g.chars().any(char::is_control) {
+        return Err("group must be at most 100 characters, with no control characters".into());
+    }
+    Ok(g.into())
+}
+
 /// Apply editable fields from a JSON patch onto an agent.
 fn apply_patch(state: &AppState, a: &mut Agent, p: &Value) -> Result<(), ApiError> {
     let str_field = |k: &str| p.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -234,11 +261,7 @@ fn apply_patch(state: &AppState, a: &mut Agent, p: &Value) -> Result<(), ApiErro
         a.name = v.trim().into();
     }
     if let Some(v) = str_field("group") {
-        let g = v.trim();
-        if g.chars().count() > 100 || g.chars().any(char::is_control) {
-            return Err(bad("group must be at most 100 characters, with no control characters"));
-        }
-        a.group = g.into();
+        a.group = group_name(&v).map_err(bad)?;
     }
     if let Some(v) = p.get("projects") {
         let raw: Vec<String> = serde_json::from_value(v.clone()).map_err(|_| bad("projects must be a list of strings"))?;
@@ -285,7 +308,7 @@ fn apply_patch(state: &AppState, a: &mut Agent, p: &Value) -> Result<(), ApiErro
         a.fresh_context = v;
     }
     if let Some(v) = p.get("role") {
-        a.role = v.as_str().filter(|r| crate::planning::is_role(r)).ok_or_else(|| bad("role must be one of lead, dev, code_reviewer, qa, security or custom"))?.into();
+        a.role = v.as_str().filter(|r| crate::planning::is_role(r)).ok_or_else(|| bad("role must be one of lead, dev, code_reviewer, qa, security, designer or custom"))?.into();
     }
     if let Some(v) = str_field("permission_mode") {
         const MODES: &[&str] = &["default", "acceptEdits", "auto", "bypassPermissions", "dontAsk", "plan", "manual"];
@@ -341,7 +364,7 @@ fn apply_patch(state: &AppState, a: &mut Agent, p: &Value) -> Result<(), ApiErro
 
 /// Makes `a` its group's only Lead (its team: `Agent::team`): any other Lead in the group becomes Custom.
 /// Returns the agent the role moved from.
-fn take_lead(state: &AppState, a: &Agent) -> Result<Option<Agent>, ApiError> {
+pub fn take_lead(state: &AppState, a: &Agent) -> Result<Option<Agent>, ApiError> {
     if a.role != "lead" {
         return Ok(None);
     }
@@ -404,6 +427,7 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
         status_text: String::new(),
         session_id: None,
         context_tokens: None,
+        goal: None,
         last_run_at: None,
         last_run_ended_at: None,
         next_run_at: None,
@@ -416,8 +440,19 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
         read_at: None,
         builtin: false,
         created_by,
+        shared_by: None,
     };
     apply_patch(state, &mut a, p)?;
+    // The project's team defaults, for what the patch leaves out.
+    for (field, v) in crate::project_settings::team_defaults(state, &a.project) {
+        if p.get(field).is_none() {
+            match field {
+                "model" => a.model = v,
+                "effort" => a.effort = v,
+                _ => a.subagent_model = v,
+            }
+        }
+    }
     std::fs::create_dir_all(workspace(state, &id)).map_err(anyhow::Error::from)?;
     std::fs::write(
         workspace(state, &id).join("README.md"),
@@ -437,7 +472,16 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
 
 pub async fn update_agent(State(state): State<AppState>, Path(id): Path<String>, Json(p): Json<Value>) -> ApiResult<Value> {
     let mut a = state.db.get_agent(&id)?.ok_or_else(not_found)?;
+    let before = (!crate::org::can_edit(&a)).then(|| a.clone());
     apply_patch(&state, &mut a, &p)?;
+    // A shared agent's setup is its sharer's and the owners' (org.rs); anyone keeps their own copy's schedule.
+    if let Some(b) = before {
+        if crate::org::shared_part_changed(&b, &a) {
+            return Err(bad("This agent is shared with your org: only whoever shared it, or an owner, can change its setup."));
+        }
+    } else if a.shared_by.is_some() {
+        crate::org::publish(&a);
+    }
     state.db.save_agent(&a)?;
     emit_agent(&state, &a);
     let moved = take_lead(&state, &a)?;
@@ -469,8 +513,16 @@ pub struct DeleteOpts {
 }
 
 pub async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<DeleteOpts>) -> ApiResult<Value> {
-    if state.db.get_agent(&id)?.ok_or_else(not_found)?.builtin {
+    let a = state.db.get_agent(&id)?.ok_or_else(not_found)?;
+    if a.builtin {
         return Err(ApiError(StatusCode::FORBIDDEN, "Loft's own agent can't be deleted.".into()));
+    }
+    // A shared agent goes for everyone (org.rs): only whoever shared it, or an owner, can delete it.
+    if a.shared_by.is_some() {
+        if !crate::org::can_edit(&a) {
+            return Err(ApiError(StatusCode::FORBIDDEN, "This agent is shared with your org: only whoever shared it, or an owner, can delete it.".into()));
+        }
+        crate::org::unshare(&state, &id).map_err(|e| bad(e.to_string()))?;
     }
     agents::stop(&state, &id);
     // With the processes it left running (detached servers), so nothing of it keeps running.
@@ -538,7 +590,9 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
         meta["reply_to"] = r;
     }
     let grill = m.meta.as_ref().and_then(|v| v.get("grill")).filter(|g| g.is_object());
-    let meta = match crate::grill::on_user_message(&state, &agent, m.text.trim(), grill, meta)? {
+    // A grill on a private repo asks its CI mode: GitHub says which repos are, before the grill starts.
+    let private = if crate::grill::starts_grill(m.text.trim(), grill) { crate::grill::private_projects(&state, &agent).await } else { vec![] };
+    let meta = match crate::grill::on_user_message_with(&state, &agent, m.text.trim(), grill, meta, &private)? {
         crate::grill::Routed::Normal(meta) => meta,
         crate::grill::Routed::Handled { message, wake } => {
             if let Some(p) = wake {
@@ -567,7 +621,8 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
     if !refs.is_empty() {
         meta["task_refs"] = json!(refs);
     }
-    let tags = crate::tags::resolve(&state, &agent, &text);
+    let mut tags = crate::tags::resolve(&state, &agent, &text);
+    tags.extend(crate::tags::resolve_saved(&state, &text));
     if !tags.is_empty() {
         meta["tags"] = json!(tags);
     }
@@ -608,6 +663,20 @@ pub async fn mark_read(State(state): State<AppState>, Path(id): Path<String>) ->
 /// run takes it. `ok` is false when a run already took it.
 pub async fn cancel_queued_message(State(state): State<AppState>, Path((id, message)): Path<(String, i64)>) -> ApiResult<Value> {
     Ok(Json(json!({ "ok": agents::cancel_queued(&state, &id, message)? })))
+}
+
+/// `POST /api/agents/{id}/messages/{message}/send-now`: Send now, a queued message (the user's or another agent's)
+/// into the agent's run in progress. `ok` is false when it stays queued: a run that's ending, or a quiet one.
+pub async fn send_queued_now(State(state): State<AppState>, Path((id, message)): Path<(String, i64)>) -> ApiResult<Value> {
+    Ok(Json(json!({ "ok": agents::send_now(&state, &id, message)? })))
+}
+
+/// `POST /api/agents/{id}/goal/clear`: the Goal active button. Sends `/goal clear` as the user's message, into the
+/// run in progress when there is one (Send now), or as the next run.
+pub async fn clear_goal(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    state.db.get_agent(&id)?.ok_or_else(not_found)?;
+    let message = agents::clear_goal(&state, &id);
+    Ok(Json(json!({ "ok": message.is_some(), "message": message })))
 }
 
 pub async fn stop_agent(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
@@ -739,6 +808,8 @@ pub(crate) async fn resume_from(state: &AppState, id: &str, dir: std::path::Path
         a.session_id = Some(s.id.clone());
         a.session_cost_usd = total;
         a.context_tokens = s.context_tokens;
+        // The goal of that Session isn't known until its next run shows it.
+        a.goal = None;
         a.grill_briefed = false;
         a.memory_index = None;
     })?.ok_or_else(not_found)?;
@@ -767,7 +838,7 @@ pub async fn redraw_avatar(State(state): State<AppState>, Path(id): Path<String>
 // ---- memories ---------------------------------------------------------
 
 pub async fn list_memories(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
-    Ok(Json(json!(state.db.list_memories(&id)?)))
+    Ok(Json(json!(crate::org::memories(&state, &id).list_memories(&id)?)))
 }
 
 #[derive(Deserialize)]
@@ -787,13 +858,13 @@ pub async fn add_memory(State(state): State<AppState>, Path(id): Path<String>, J
     }
     // A memory added with only a title keeps the title as its body too.
     let content = if m.content.trim().is_empty() { title } else { m.content.trim() };
-    let mem = state.db.add_memory(&id, title, content, m.tags.trim())?;
+    let mem = crate::org::memories(&state, &id).add_memory(&id, title, content, m.tags.trim())?;
     state.emit(Event::Memory { agent_id: id });
     Ok(Json(json!(mem)))
 }
 
 pub async fn delete_memory(State(state): State<AppState>, Path((id, mid)): Path<(String, i64)>) -> ApiResult<Value> {
-    state.db.delete_memory(&id, mid)?;
+    crate::org::memories(&state, &id).delete_memory(&id, mid)?;
     state.emit(Event::Memory { agent_id: id });
     Ok(Json(json!({ "ok": true })))
 }
@@ -844,7 +915,7 @@ fn walk(root: &FsPath, dir: &FsPath, depth: usize, out: &mut Vec<Value>) {
         let meta = e.metadata().ok();
         let is_dir = p.is_dir();
         out.push(json!({
-            "path": p.strip_prefix(root).unwrap_or(&p).to_string_lossy(),
+            "path": crate::sys::forward_slashes(p.strip_prefix(root).unwrap_or(&p)),
             "dir": is_dir,
             "depth": depth,
             "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
@@ -892,7 +963,7 @@ pub async fn list_dir(State(state): State<AppState>, Path(id): Path<String>, Que
     let _ = std::fs::create_dir_all(&ws);
     let projects = &state.settings.boot().projects_dir;
     let (dir, entries) = ls(&agents::at_base(&state, &a), &[&ws, projects], q.path.as_deref().unwrap_or("")).map_err(bad)?;
-    let shown = projects.canonicalize().ok().and_then(|r| dir.strip_prefix(r).ok().map(|d| d.display().to_string())).unwrap_or_else(|| dir.display().to_string());
+    let shown = crate::sys::forward_slashes(projects.canonical().ok().and_then(|r| dir.strip_prefix(r).ok()).unwrap_or(&dir));
     Ok(Json(json!({ "dir": shown, "entries": entries })))
 }
 
@@ -909,9 +980,13 @@ pub async fn find_files(State(state): State<AppState>, Path(id): Path<String>, Q
 }
 
 fn ls(base: &FsPath, roots: &[&FsPath], path: &str) -> Result<(std::path::PathBuf, Vec<Value>), String> {
+    // A share (`\\host\share`) would be reached over the network just to resolve it, before the check below refuses it.
+    if crate::sys::remote_or_device(path) {
+        return Err("That's outside the projects folder".into());
+    }
     // Resolved for real (`..`, symlinks, absolute paths) before checking where it landed.
-    let dir = base.join(path).canonicalize().map_err(|_| format!("No folder {path}"))?;
-    if !roots.iter().any(|root| root.canonicalize().is_ok_and(|r| dir.starts_with(r))) {
+    let dir = base.join(path).canonical().map_err(|_| format!("No folder {path}"))?;
+    if !roots.iter().any(|root| root.canonical().is_ok_and(|r| dir.starts_with(r))) {
         return Err("That's outside the projects folder".into());
     }
     let mut out: Vec<(bool, String)> = std::fs::read_dir(&dir)
@@ -942,15 +1017,16 @@ pub async fn refresh_pull_request(State(state): State<AppState>, Path(id): Path<
 
 #[derive(Deserialize)]
 pub struct MergeBody {
+    /// None: the project's merge method (#468).
     method: Option<String>,
 }
 
 pub async fn merge_pull_request(State(state): State<AppState>, Path(id): Path<String>, Json(b): Json<MergeBody>) -> ApiResult<Value> {
-    let method = b.method.unwrap_or_else(|| "squash".into());
-    if !["squash", "merge", "rebase"].contains(&method.as_str()) {
+    let method = b.method.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    if method.as_deref().is_some_and(|m| !["squash", "merge", "rebase"].contains(&m)) {
         return Err(bad("method must be squash | merge | rebase"));
     }
-    let pr = crate::prs::merge(&state, &id, &method).await.map_err(|e| bad(e.to_string()))?;
+    let pr = crate::prs::merge(&state, &id, method.as_deref()).await.map_err(|e| bad(e.to_string()))?;
     Ok(Json(json!(pr)))
 }
 
@@ -1054,13 +1130,13 @@ pub async fn open_editor(
                 "This loft runs on another machine. Set its SSH host in Settings to open workspaces with VS Code Remote-SSH.".into(),
             ));
         }
-        let host = host.trim();
-        let url = format!("vscode://vscode-remote/ssh-remote+{host}{}", dir.display());
+        let url = remote_ssh_url(host.trim(), &dir.to_string_lossy(), cfg!(windows));
         return Ok(Json(json!({ "ok": true, "path": dir, "url": url })));
     }
 
     let run = |bin: &str, args: Vec<std::ffi::OsString>| {
-        let mut cmd = tokio::process::Command::new(bin);
+        // On Windows `code` is `code.cmd`, in VS Code's install folder when it isn't on PATH.
+        let mut cmd = crate::sys::async_command(crate::sys::program(bin));
         cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
         cmd
     };
@@ -1088,8 +1164,51 @@ pub async fn open_editor(
     }
 }
 
+/// The VS Code link that opens folder `dir` of the machine `host` over Remote-SSH. A folder of a `windows` host
+/// (`C:\x`) goes as `/C:/x`, as VS Code names them; characters a URL can't hold as they are are percent-encoded.
+fn remote_ssh_url(host: &str, dir: &str, windows: bool) -> String {
+    let mut path = if windows { dir.replace('\\', "/") } else { dir.to_string() };
+    let b = path.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        path.insert(0, '/');
+    }
+    let mut encoded = String::new();
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/!$&'()*+,;=:@".contains(&byte) {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    format!("vscode://vscode-remote/ssh-remote+{host}{encoded}")
+}
+
 #[cfg(test)]
+// Most of these fake commands with shell scripts, which run on Unix only.
+#[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 pub(crate) mod tests {
+    #[test]
+    fn mac_only_features_are_offered_on_a_mac_only() {
+        let mac = super::features("macos");
+        assert!(super::MAC_ONLY.iter().all(|f| mac.contains(f)), "{mac:?}");
+        for os in ["linux", "windows"] {
+            let elsewhere = super::features(os);
+            assert!(super::MAC_ONLY.iter().all(|f| !elsewhere.contains(f)), "{os}: {elsewhere:?}");
+            assert!(elsewhere.contains(&"tasks") && elsewhere.contains(&"reply"), "{os}: the rest stays");
+            assert!(elsewhere.contains(&"voice"), "{os}: voice is offered everywhere");
+        }
+    }
+
+    #[test]
+    fn the_remote_ssh_link_names_the_folder_as_vs_code_does() {
+        assert_eq!(super::remote_ssh_url("box", "/Users/me/loft/ws", false), "vscode://vscode-remote/ssh-remote+box/Users/me/loft/ws");
+        assert_eq!(super::remote_ssh_url("box", r"/home/me/a\b", false), "vscode://vscode-remote/ssh-remote+box/home/me/a%5Cb");
+        let url = |dir: &str| super::remote_ssh_url("box", dir, true);
+        assert_eq!(url(r"C:\Users\me\loft\ws"), "vscode://vscode-remote/ssh-remote+box/C:/Users/me/loft/ws");
+        assert_eq!(url("D:/work/ws"), "vscode://vscode-remote/ssh-remote+box/D:/work/ws");
+        assert_eq!(url(r"C:\Users\Zé Silva\a#b?c%d"), "vscode://vscode-remote/ssh-remote+box/C:/Users/Z%C3%A9%20Silva/a%23b%3Fc%25d");
+    }
+
     #[tokio::test]
     async fn a_lagging_subscriber_gets_a_resync() {
         let (tx, rx) = tokio::sync::broadcast::channel(2);
@@ -1141,6 +1260,7 @@ pub(crate) mod tests {
         assert!(v.get("title").is_none() && v["name"] == "Ana", "{v}");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn settings_never_return_the_github_token_and_only_accept_a_runnable_claude_command() {
         use axum::{Json, extract::State};
@@ -1198,6 +1318,7 @@ pub(crate) mod tests {
         assert_eq!(card["cost_usd"], 255.0, "the agent card still counts 14 days");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn deleting_an_agent_with_purge_files_removes_its_workspace_and_without_it_keeps_it() {
         use axum::extract::{Path, Query, State};
@@ -1308,6 +1429,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_agent_from_the_new_agent_dialog_starts_with_fresh_context_always() {
+        // The dialog sends no fresh_context (#495): every role, Lead included, starts Always.
+        let st = crate::tasks::tests::state();
+        for role in ["lead", "dev", "code_reviewer", "qa", "security", "designer", "custom"] {
+            let body = serde_json::json!({ "name": role, "group": "Acme", "projects": [], "role": role, "personality": "", "prompt": "Do it.", "model": "sonnet", "interval_minutes": 0 });
+            let (a, _) = super::new_agent(&st, uuid::Uuid::new_v4().to_string(), &body, None).unwrap();
+            assert_eq!((a.role.as_str(), a.fresh_context.as_str()), (role, "always"));
+        }
+    }
+
+    #[test]
     fn every_fresh_context_option_stays_settable_on_a_new_agent() {
         let st = crate::tasks::tests::state();
         let (mut a, _) = super::new_agent(&st, uuid::Uuid::new_v4().to_string(), &serde_json::json!({ "name": "Dev", "role": "dev" }), None).unwrap();
@@ -1324,7 +1456,7 @@ pub(crate) mod tests {
         let st = crate::tasks::tests::state();
         let (mut a, _) = super::new_agent(&st, uuid::Uuid::new_v4().to_string(), &serde_json::json!({ "name": "Planner" }), None).unwrap();
         assert_eq!(a.role, "custom", "a new agent is Custom");
-        for role in ["dev", "code_reviewer", "qa", "security", "custom"] {
+        for role in ["dev", "code_reviewer", "qa", "security", "designer", "custom"] {
             apply_patch(&st, &mut a, &serde_json::json!({ "role": role })).unwrap();
             assert_eq!(a.role, role);
         }
@@ -1336,6 +1468,17 @@ pub(crate) mod tests {
     async fn patch(st: &crate::state::AppState, id: &str, p: serde_json::Value) -> Result<serde_json::Value, super::ApiError> {
         use axum::extract::{Path, State};
         super::update_agent(State(st.clone()), Path(id.into()), axum::Json(p)).await.map(|j| j.0)
+    }
+
+    #[tokio::test]
+    async fn a_never_wakes_window_survives_a_save() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Dev");
+        let never = serde_json::json!([{ "days": [], "start": "00:00", "end": "00:00" }]);
+        patch(&st, &a.id, serde_json::json!({ "quiet_hours": never })).await.unwrap();
+        // The Inspector sends it back unchanged with every save.
+        patch(&st, &a.id, serde_json::json!({ "quiet_hours": never, "name": "Dev 2" })).await.unwrap();
+        assert_eq!(serde_json::to_value(&st.db.get_agent(&a.id).unwrap().unwrap().quiet_hours).unwrap(), never);
     }
 
     #[tokio::test]
@@ -1527,7 +1670,8 @@ pub(crate) mod tests {
     }
 }
 
-#[cfg(test)]
+// Unix only: it uses symlinks.
+#[cfg(all(test, unix))]
 mod ls_tests {
     use super::ls;
 
@@ -1574,7 +1718,7 @@ mod find_tests {
     }
 
     fn git(dir: &FsPath, args: &[&str]) {
-        assert!(std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().status.success(), "git {args:?}");
+        assert!(crate::sys::command("git").arg("-C").arg(dir).args(args).output().unwrap().status.success(), "git {args:?}");
     }
 
     #[tokio::test]
@@ -1614,6 +1758,7 @@ mod find_tests {
         assert!(find(&st, &a.id, "").await.is_empty());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn outside_git_it_walks_the_workspace_skipping_the_noise() {
         let st = crate::tasks::tests::state();
@@ -1645,5 +1790,22 @@ mod find_tests {
         for q in ["head", "config", ".git"] {
             assert!(find(&st, &a.id, q).await.iter().all(|(p, _)| !p.contains(".git")), "nothing from a clone's .git for {q:?}");
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod ls_windows_tests {
+    /// A share is refused by its name, never resolved: a host that doesn't exist would answer "No folder" only after
+    /// Windows tried to reach it.
+    #[test]
+    fn shares_and_device_paths_are_refused_before_they_are_resolved() {
+        let root = crate::testdir::for_this_test("ls_windows");
+        let base = root.join("projects/work");
+        std::fs::create_dir_all(&base).unwrap();
+        let projects = root.join("projects");
+        for p in [r"\\loft-test-no-such-host.invalid\share", "//loft-test-no-such-host.invalid/share", r"\\?\UNC\loft-test-no-such-host.invalid\share", r"\\?\C:\Windows", r"\\.\C:\Windows"] {
+            assert_eq!(super::ls(&base, &[&projects], p).unwrap_err(), "That's outside the projects folder", "{p}");
+        }
+        assert!(super::ls(&base, &[&projects], "").is_ok());
     }
 }

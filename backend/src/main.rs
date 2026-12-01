@@ -1,3 +1,4 @@
+mod actions;
 mod agents;
 mod apns;
 mod api;
@@ -7,6 +8,7 @@ mod commands;
 mod db;
 mod delivery;
 mod file_search;
+mod folders;
 mod devices;
 mod git_check;
 mod github;
@@ -19,6 +21,10 @@ mod planning;
 mod ports;
 mod guard;
 mod herdr;
+#[cfg(windows)]
+mod job;
+mod hosted;
+mod org;
 mod kill_guard;
 mod lead_delivery;
 mod chat_commands;
@@ -29,11 +35,14 @@ mod mac_access;
 mod mcp;
 mod mentions;
 mod mirror;
+mod owner_only;
 mod processes;
+mod project_settings;
 mod prs;
 mod push;
 mod signin;
 mod reply;
+mod saved;
 mod sccache;
 mod repos;
 mod schedule;
@@ -45,6 +54,7 @@ mod simulator;
 mod state;
 mod storage;
 mod sweep;
+mod sys;
 mod system;
 mod tailnet;
 mod tags;
@@ -54,6 +64,8 @@ mod testdir;
 mod updater;
 mod uploads;
 mod voice;
+mod whisper;
+mod workflows;
 mod usage;
 
 use std::path::PathBuf;
@@ -76,6 +88,8 @@ fn main() -> anyhow::Result<()> {
         Some(signing::ARG) => signing::cli(),
         _ => {}
     }
+    // Before any thread starts: read once, and kept from everything Loft runs (see updater::take_restart_by_exit).
+    updater::take_restart_by_exit();
     serve()
 }
 
@@ -83,6 +97,11 @@ fn main() -> anyhow::Result<()> {
 fn api_routes() -> Router<AppState> {
     Router::new()
         .route("/info", get(api::info))
+        .route("/hosted/idle", get(hosted::idle))
+        .route("/hosted/org", get(org::info))
+        .route("/hosted/handoff", post(org::receive))
+        .route("/hosted/handoffs/{id}", post(org::decide))
+        .route("/agents/{id}/share", post(org::set_shared))
         .route("/update", get(api::update_status))
         .route("/usage", get(api::usage))
         .route("/claude/login", get(login::get))
@@ -91,6 +110,7 @@ fn api_routes() -> Router<AppState> {
         .route("/system/mac-access", post(mac_access::check))
         .route("/system/https", get(tailnet::https))
         .route("/settings", get(api::get_settings).put(api::put_settings))
+        .route("/folders/suggest", get(folders::suggest_route))
         .route("/backups", get(backup::get).post(backup::now))
         .route("/restart", post(api::restart))
         .route("/events", get(api::events))
@@ -100,7 +120,13 @@ fn api_routes() -> Router<AppState> {
         .route("/projects/lead-delivery", get(lead_delivery::get_route).put(lead_delivery::put_route))
         .route("/projects", post(new_project::create))
         .route("/projects/check", get(new_project::check))
+        .route("/project-settings", get(project_settings::get).put(project_settings::put))
+        .route("/project-settings/branches", get(project_settings::branches))
+        .route("/project-settings/merge-methods", get(project_settings::merge_methods))
+        .route("/project-settings/reviewer", post(project_settings::create_reviewer))
+        .route("/project-settings/apply-team", post(project_settings::apply_team))
         .route("/agents", get(api::list_agents).post(api::create_agent))
+        .route("/agent-templates", get(setup::templates_route))
         .route("/agents/summary", get(api::agents_summary))
         .route("/agents/order", put(api::reorder_agents))
         .route("/agents/{id}", get(api::get_agent).patch(api::update_agent).delete(api::delete_agent))
@@ -126,6 +152,8 @@ fn api_routes() -> Router<AppState> {
         .route("/agents/{id}/run", post(api::run_now))
         .route("/agents/{id}/stop", post(api::stop_agent))
         .route("/agents/{id}/messages/{message}/cancel", post(api::cancel_queued_message))
+        .route("/agents/{id}/messages/{message}/send-now", post(api::send_queued_now))
+        .route("/agents/{id}/goal/clear", post(api::clear_goal))
         .route("/agents/{id}/read", post(api::mark_read))
         .route("/agents/{id}/commands", get(commands::list))
         .route("/agents/{id}/restart", post(api::restart_agent))
@@ -159,22 +187,33 @@ fn api_routes() -> Router<AppState> {
         .route("/activity", get(tasks::activity))
         .route("/needs-you", get(needs_you::list))
         .route("/needs-you/seen", post(needs_you::mark_seen))
+        .route("/needs-you/dismiss-all", post(needs_you::dismiss_all))
         .route("/needs-you/{id}/dismiss", post(needs_you::dismiss_item))
         .route("/voice/clean", post(voice::clean))
         .route("/voice/brief", post(voice::brief))
         .route("/voice/transcribe", post(voice::transcribe))
         .route("/voice/status", get(voice::status))
+        .route("/voice/model", put(whisper::choose).delete(whisper::remove))
+        .route("/voice/engine", get(whisper::engine_status).put(whisper::engine_set))
+        .route("/voice/model/download", post(whisper::download))
+        .route("/voice/model/cancel", post(whisper::cancel))
         .route("/devices", get(devices::list).post(devices::register))
         .route("/devices/{token}", axum::routing::patch(devices::update).delete(devices::remove))
         .route("/devices/{token}/test", post(devices::test))
         .route("/push", get(devices::status).put(devices::configure))
         .route("/push/signin", post(signin::start))
+        .route("/saved", get(saved::list).post(saved::create))
+        .route("/saved/{id}", get(saved::get).put(saved::update).delete(saved::delete))
+        .route("/saved/{id}/export", post(saved::export))
         .route("/permissions", get(api::list_permissions))
         .route("/permissions/{id}", post(api::decide_permission))
         .route("/pull-requests", get(api::list_pull_requests))
         .route("/pull-requests/{id}/refresh", post(api::refresh_pull_request))
         .route("/pull-requests/{id}/merge", post(api::merge_pull_request))
         .route("/github/budget", get(github::budget))
+        .route("/actions/accounts", get(actions::accounts_get))
+        .route("/actions/accounts/{account}", put(actions::set_plan))
+        .route("/actions/project", get(actions::project))
         // Herdr UI: Loft's agents in the Herdr terminal multiplexer (herdr.rs, herdr/ at the root).
         .route("/herdr", get(herdr::status))
         .route("/herdr/setup", post(herdr::setup_local))
@@ -202,6 +241,8 @@ fn app(state: &AppState, dist: &std::path::Path) -> Router {
         // visits read and drive the API from their browser.
         .fallback_service(ServeDir::new(dist).fallback(ServeFile::new(dist.join("index.html"))))
         .layer(compression())
+        // Hosted, one Loft per member: only loft-gate and the member's own processes get in (org.rs).
+        .layer(axum::middleware::from_fn(org::require_instance))
         .with_state(state.clone())
 }
 
@@ -219,8 +260,7 @@ async fn serve() -> anyhow::Result<()> {
     let root = std::env::var("LOFT_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf());
-    let data_dir = root.join(".loft");
-    std::fs::create_dir_all(&data_dir)?;
+    let data_dir = settings::data_dir(&root)?;
     let db = db::Db::open(&data_dir.join("loft.db"))?;
     // Agents' workspaces live outside any repo (ADR 0005); an older install's move out of the checkout, before any run.
     let chosen = storage::chosen(&root, &data_dir, storage::data_home)?;
@@ -264,11 +304,14 @@ async fn serve() -> anyhow::Result<()> {
     state.rt.lock().unwrap().workspaces_not_moved = not_moved;
     setup::ensure_loft(&state);
     {
-        let with_repo: Vec<String> = repos::list(&state, false).await.into_iter().filter(|r| r.github.is_some()).map(|r| r.name).collect();
-        if let Err(e) = state.settings.migrate_github_settings(&with_repo) {
+        // GitHub publishing moved from Settings to each project's Project settings: the projects there now inherit it.
+        let projects: Vec<String> = repos::list(&state, false).await.into_iter().map(|r| r.name).collect();
+        if let Err(e) = project_settings::migrate_github_settings(&state, &projects) {
             tracing::warn!("GitHub settings migration: {e}");
         }
     }
+    // The cache that filled while sccache was on by default isn't trusted (#757).
+    sccache::reset_once(state.settings.dir()).await;
     // Before any run starts: the runs Deliveries were waiting on were lost with the last process.
     delivery::stall_lost_runs(&state);
     tokio::spawn(agents::scheduler(state.clone()));
@@ -278,21 +321,34 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(prs::backfill(state.clone()));
     tokio::spawn(delivery::track_open_prs(state.clone()));
     tokio::spawn(agents::backfill_context(state.clone()));
-    tokio::spawn(updater::updater(state.clone(), root.clone()));
+    tokio::spawn(updater::clear_set_aside());
+    // Hosted machines get new versions from the control plane, never by pulling and building on the machine.
+    if !hosted::on() {
+        tokio::spawn(updater::updater(state.clone(), root.clone()));
+    }
     tokio::spawn(system::sampler(state.clone()));
     tokio::spawn(grill::sweeper(state.clone()));
     tokio::spawn(needs_you::watcher(state.clone()));
     tokio::spawn(agents::quiet_watcher(state.clone()));
     tokio::spawn(processes::pruner(state.cfg.storage_dir.clone()));
-    tokio::spawn(mac_access::watcher(state.clone()));
-    let port = state.cfg.port;
-    tokio::task::spawn_blocking(move || tailnet::check_https(port));
+    // macOS folder access belongs to a Mac, Tailscale's HTTPS name to the user's own machine; a hosted machine has neither.
+    if api::ON_MAC && !hosted::on() {
+        tokio::spawn(mac_access::watcher(state.clone()));
+    }
+    if !hosted::on() {
+        let port = state.cfg.port;
+        tokio::task::spawn_blocking(move || tailnet::check_https(port));
+    }
     tokio::spawn(mirror::poller(state.clone()));
     tokio::spawn(delivery::ci_poller(state.clone()));
+    tokio::spawn(actions::poller(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(sweep::scheduler(state.clone()));
-    tokio::spawn(simulator::tidier(state.clone()));
+    if api::ON_MAC && !hosted::on() {
+        tokio::spawn(simulator::tidier(state.clone()));
+    }
     tokio::spawn(processes::idle_stopper(state.clone()));
+    tokio::spawn(org::syncer(state.clone()));
 
     // Serve the built frontend when present (production mode).
     let app = app(&state, &root.join("frontend").join("dist"));
@@ -407,6 +463,9 @@ mod tests {
             assert_eq!(encoding(&r), None, "{path}");
         }
         assert!(get("/api/info", "").send().await.unwrap().content_length().unwrap() < 1024, "/api/info isn't small any more");
+        let info: serde_json::Value = get("/api/info", "").send().await.unwrap().json().await.unwrap();
+        assert_eq!(info["platform"], std::env::consts::OS);
+        assert_eq!(info["features"].as_array().unwrap().iter().any(|f| f == "simulator"), cfg!(target_os = "macos"), "{info}");
 
         // The event stream's first message arrives right away, uncompressed.
         let mut r = get("/api/events", "gzip, br").send().await.unwrap();

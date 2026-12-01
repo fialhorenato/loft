@@ -4,16 +4,17 @@ import remarkGfm from "remark-gfm";
 import { Link, useLocation } from "react-router";
 import { permCard } from "../../lib/pending";
 import {
-  AlertCircle, ArrowUp, Brain, ChevronRight, Clock, Copy, FolderPlus, Hourglass, ImagePlus, Info, ListTodo, Loader2, Mic, Play, Plus, RefreshCw, RotateCcw, Square, Wrench, X,
+  AlertCircle, ArrowUp, Brain, ChevronRight, Clock, Copy, FolderPlus, Hourglass, ImagePlus, Info, ListTodo, Loader2, Mic, Play, Plus, RefreshCw, RotateCcw, SendHorizontal, Square, Wrench, X,
 } from "lucide-react";
 import { api, roleLabel, type Agent, type GrillSession, type Message, type PermissionRequest, type PullRequest } from "../../lib/api";
-import { cx, fmtInterval, fmtQuiet, fmtSchedule } from "../../lib/format";
+import { cx, fmtInterval, fmtQuiet, fmtSchedule, shortToolName } from "../../lib/format";
 import { Callout, ErrorLine, ResultLine } from "../../components/Callout";
 import { ActionButton } from "../../components/ActionButton";
 import { errorText, useAction } from "../../lib/useAction";
 import { fmtClock, fmtDate, fmtDateTime, fmtDuration, fmtDayTime, nextRunText } from "../../lib/time";
 import { useNow } from "../../lib/useNow";
 import { Sticker } from "../../components/Sticker";
+import { memberLabel, useOrg } from "../../lib/org";
 import { PermissionCard } from "./PermissionCard";
 import { PullRequestCard } from "./PullRequestCard";
 import { MessagePrs, PrsContext } from "./TaggedPrs";
@@ -32,9 +33,11 @@ import { runWatch } from "../../lib/runWatch";
 import { RunIndicator } from "../../components/RunTimer";
 import { lastFinishedRun } from "../../lib/runTimer";
 import { useAutoGrow } from "../../lib/autoGrow";
-import { formatCombo, loadCombo, openShortcut } from "../../lib/shortcuts";
+import { openShortcut } from "../../lib/shortcuts";
 import { EMPTY_DRAFT, loadDraft } from "../../lib/draft";
 import { openTalk } from "../../lib/talk";
+import { needsSetup } from "../../lib/voiceSetup";
+import { useWhisper } from "../../hooks/voice";
 import { useDraft } from "../../lib/useDraft";
 import { filterCommands, parseLoop, terminalNote } from "../../lib/commands";
 import { useCommands } from "../../lib/useCommands";
@@ -46,13 +49,17 @@ import { useMention } from "../../components/MentionMenu";
 import { useTagMenu } from "../../components/TagMenu";
 import { commandAt, completeCommand, highlightParts, splitCommand, enterOnMenu, stillPicked, type CommandWord } from "../../lib/commandHighlight";
 import { FyiMark } from "./FyiMark";
-import { CANCELLED_MARK, QUEUED_MARK, sendState, taskText } from "../../lib/agentMessage";
+import { GoalChip } from "./GoalChip";
+import { CANCELLED_MARK, QUEUED_MARK, SENT_NOW_MARK, sendState, taskText } from "../../lib/agentMessage";
 import { teamBadge, teamOf } from "../../lib/team";
 import { CHAT_LOADING_LINES, chatLoadingLine } from "../../lib/chatLoading";
-import { HoverTip } from "../../components/HoverTip";
+import { HoverTip, Tip } from "../../components/HoverTip";
 import { QuoteBlock, QuoteChip, ReplyButton, useLongPress } from "./Quote";
+import { SaveButton } from "./SaveMessage";
+import { linkedMessage } from "../../lib/saved";
 import { AnswerCard } from "./AnswerCard";
 import { answerCard } from "../../lib/answerCard";
+import { useOffered } from "../../hooks/useOffered";
 import { QUOTE_GONE_NOTE, jumpStep, messageAnchor, quotable, quoteGone, quoteOf, replyLabel, replyOf, copiedToBox } from "../../lib/reply";
 
 type Item =
@@ -94,7 +101,8 @@ function reachable(href: string | undefined) {
   return href.replace(LOOPBACK, `$1${host}`);
 }
 
-const MD_COMPONENTS: Components = {
+/** How chat Markdown renders links: issue links as chips, others reachable from the phone, external ones in a new tab. */
+export const MD_COMPONENTS: Components = {
   a: ({ node: _node, href: raw, children, ...rest }) => {
     const task = raw && TASK_LINK.exec(raw);
     if (task) return <TaskChip id={task[1]} />;
@@ -133,8 +141,10 @@ export function Chat({
 }) {
   const { text, setText, attachments, setAttachments, images, taskId, setTaskId, reply, setReply, putDraft, removeImage } = useDraft(agent.id);
   const commands = useCommands(agent.id, !!agent.running);
+  const offers = useOffered();
   const commandNames = useMemo(() => commands.map((c) => c.name), [commands]);
   const sending = useAction();
+  const voiceSetup = needsSetup(useWhisper().status);
   const stop = useAction();
   const wake = useAction();
   const clear = useAction();
@@ -490,6 +500,14 @@ export function Chat({
     jumpTo.current = null;
     if (!flash(id)) setCmdNote(QUOTE_GONE_NOTE);
   }, [showEarlier]);
+  // A link to a message (a saved item's back-link, `#msg-<id>`): jump to it once the chat has loaded.
+  const linked = useRef<string | null>(null);
+  useEffect(() => {
+    const id = linkedMessage(location.hash);
+    if (id == null || loading || linked.current === location.hash) return;
+    linked.current = location.hash;
+    onJump(id);
+  }, [location.hash, loading, onJump]);
 
   const running = !!agent.running;
   // Re-render every 30 s so the "for N min" counts move while nothing else does.
@@ -511,7 +529,7 @@ export function Chat({
       )}
       {/* header */}
       <div className="flex items-center gap-4 border-b border-line px-6 py-4 max-md:gap-3 max-md:px-4 max-md:py-3">
-        <Sticker avatar={agent.avatar} lead={agent.role === "lead"} size={52} className="max-md:!size-9" />
+        <Sticker avatar={agent.avatar} lead={agent.role === "lead"} shared={!!agent.shared_by} size={52} className="max-md:!size-9" />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <h2 className="min-w-[7ch] truncate text-[17px] font-medium tracking-tight">{agent.name}</h2>
@@ -527,12 +545,14 @@ export function Chat({
               </HoverTip>
             )}
           </div>
-          <div className="mt-1 flex min-w-0 items-center gap-3">
+          {/* Wraps on a phone when the Goal active chip leaves no room for the context size. */}
+          <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
             <StatusPill agent={agent} elapsed />
+            <GoalChip agent={agent} />
             {/* The schedule and run time are details: on a phone the context size gets the room, to warn. */}
             <span
               className="flex shrink-0 items-center gap-1 font-mono text-[11px] text-fg-3 max-md:hidden"
-              title={agent.interval_minutes && agent.quiet_hours?.length ? `Paused ${fmtQuiet(agent.quiet_hours)}` : undefined}
+              title={agent.interval_minutes && agent.quiet_hours?.length ? fmtQuiet(agent.quiet_hours) : undefined}
             >
               <Clock className="size-3" /> {fmtSchedule(agent)}
               {agent.next_run_at && agent.interval_minutes > 0 && <> · {nextRunText(agent.next_run_at)}</>}
@@ -542,37 +562,42 @@ export function Chat({
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {running ? (
-            <ActionButton
-              variant="secondary"
-              title="Stop"
-              icon={<Square className="size-3 fill-current" />}
-              pending={stop.busy}
-              pendingLabel={<span className="max-sm:hidden">Stopping…</span>}
-              onClick={() => act(stop, () => api.stop(agent.id))}
-            >
-              <span className="max-sm:hidden">Stop</span>
-            </ActionButton>
+            <Tip name="Stop the run">
+              <ActionButton
+                variant="secondary"
+                aria-label="Stop"
+                icon={<Square className="size-3 fill-current" />}
+                pending={stop.busy}
+                pendingLabel={<span className="max-sm:hidden">Stopping…</span>}
+                onClick={() => act(stop, () => api.stop(agent.id))}
+              >
+                <span className="max-sm:hidden">Stop</span>
+              </ActionButton>
+            </Tip>
           ) : (
-            <ActionButton
-              variant="secondary"
-              title="Wake: run an autonomous check-in now"
-              icon={<Play className="size-3 fill-current" />}
-              pending={wake.busy}
-              pendingLabel={<span className="max-sm:hidden">Waking…</span>}
-              onClick={() => act(wake, () => api.run(agent.id))}
-            >
-              <span className="max-sm:hidden">Wake</span>
-            </ActionButton>
+            <Tip name="Wake: run a check-in now">
+              <ActionButton
+                variant="secondary"
+                aria-label="Wake"
+                icon={<Play className="size-3 fill-current" />}
+                pending={wake.busy}
+                pendingLabel={<span className="max-sm:hidden">Waking…</span>}
+                onClick={() => act(wake, () => api.run(agent.id))}
+              >
+                <span className="max-sm:hidden">Wake</span>
+              </ActionButton>
+            </Tip>
           )}
-          <ActionButton
-            variant="ghost"
-            title="Clear context (/clear). Memory is kept."
-            icon={<RotateCcw className="size-3.5" />}
-            pending={clear.busy}
-            aria-label={clear.busy ? "Clearing context…" : "Clear context"}
-            onClick={() => clearContext()}
-            disabled={running}
-          />
+          <Tip name="Clear context (/clear): memory is kept">
+            <ActionButton
+              variant="ghost"
+              icon={<RotateCcw className="size-3.5" />}
+              pending={clear.busy}
+              aria-label={clear.busy ? "Clearing context…" : "Clear context"}
+              onClick={() => clearContext()}
+              disabled={running}
+            />
+          </Tip>
           {headerActions}
         </div>
       </div>
@@ -627,7 +652,7 @@ export function Chat({
           {loading && items.length === 0 && <ChatLoading agent={agent} />}
           {!loading && (items.length === 0 || fresh) && (
             <div className="flex flex-col items-center py-16 text-center">
-              <Sticker avatar={agent.avatar} lead={agent.role === "lead"} size={112} className="animate-rise" />
+              <Sticker avatar={agent.avatar} lead={agent.role === "lead"} shared={!!agent.shared_by} size={112} className="animate-rise" />
               <div className="mt-5 font-serif text-[30px] leading-tight">Say hello to {agent.name}.</div>
               <p className="mt-2 max-w-md text-[13.5px] text-fg-2">
                 It works inside its own workspace, keeps long-term memory, and asks you before it uses anything it hasn't been granted.
@@ -769,18 +794,21 @@ export function Chat({
               </div>
             )}
             <div className="flex items-end gap-2">
-              <button className="btn-ghost size-8 shrink-0 justify-center p-0" onClick={() => picker.current?.click()} aria-label="Attach images or videos" title="Attach images or videos">
-                <Plus className="size-4" />
-              </button>
-              <button
-                className={cx("btn-ghost size-8 shrink-0 justify-center p-0", (pickingTask || taskId) && "text-accent")}
-                onClick={() => setPickingTask((p) => !p)}
-                aria-label={ATTACH}
-                title={ATTACH}
-                aria-expanded={pickingTask}
-              >
-                <ListTodo className="size-4" />
-              </button>
+              <Tip up left name="Attach images or videos" className="shrink-0">
+                <button className="btn-ghost size-8 justify-center p-0" onClick={() => picker.current?.click()} aria-label="Attach images or videos">
+                  <Plus className="size-4" />
+                </button>
+              </Tip>
+              <Tip up left name={ATTACH} off={pickingTask} className="shrink-0">
+                <button
+                  className={cx("btn-ghost size-8 justify-center p-0", (pickingTask || taskId) && "text-accent")}
+                  onClick={() => setPickingTask((p) => !p)}
+                  aria-label={ATTACH}
+                  aria-expanded={pickingTask}
+                >
+                  <ListTodo className="size-4" />
+                </button>
+              </Tip>
               <input
                 ref={picker}
                 type="file"
@@ -856,14 +884,20 @@ export function Chat({
                     watch?.kind === "waiting" ? `${agent.name} is waiting on a background task. Sending stops it.`
                     : running ? `${agent.name} is working. Your message will be delivered next.`
                     : grill?.round != null && !grill.waiting && grill.state !== "ended" ? `Answer in the cards above. A message here goes to ${agent.name} as chat.`
-                    : `Message ${agent.name}… (/ for commands, @ to mention, # to tag)`
+                    : `Message ${agent.name}…`
                   }
-                  className={cx("relative block w-full resize-none bg-transparent py-1.5 text-[14px] outline-none placeholder:text-fg-3", highlighted && "text-transparent caret-fg")}
+                  // One line, cut with an ellipsis, so a long agent name doesn't wrap and clip on a phone. Chrome draws the
+                  // ellipsis only with text-ellipsis on the textarea itself; typed text still wraps.
+                  className={cx("relative block w-full resize-none text-ellipsis bg-transparent py-1.5 text-[14px] outline-none placeholder:truncate placeholder:text-fg-3", highlighted && "text-transparent caret-fg")}
                 />
               </div>
-              <button className="btn-ghost size-8 justify-center p-0" onClick={() => openTalk(agent.id)} aria-label="Talk" title={`Talk to ${agent.name}`}>
-                <Mic className="size-4" />
-              </button>
+              {offers.voice && (
+                <button className="btn-ghost relative size-8 justify-center p-0" onClick={() => openTalk(agent.id)} aria-label={voiceSetup ? "Set up voice" : "Talk"} title={voiceSetup ? "Set up voice" : `Talk to ${agent.name}`}>
+                  <Mic className="size-4" />
+                  {/* Windows and Linux without a voice model: the mic opens "Set up voice". */}
+                  {voiceSetup && <span aria-hidden className="absolute right-1 top-1 size-2 rounded-full bg-warn" />}
+                </button>
+              )}
               <ActionButton
                 className="size-8 justify-center p-0"
                 icon={<ArrowUp className="size-4" />}
@@ -877,15 +911,16 @@ export function Chat({
           </div>
           <ErrorLine error={shownError} className="mt-2" />
           <ResultLine said={cmdNote ? { ok: true, text: cmdNote } : null} className="mt-2 truncate" />
-          <div className="mt-2 font-mono text-[10.5px] text-fg-3">@ agents and files · # specs, issues and PRs</div>
-          <div className="mt-2 flex justify-between font-mono text-[10.5px] text-fg-3">
-            {/* Mouse down keeps focus in the chat box, so it returns there when the search or sheet closes. */}
-            <span className="max-md:hidden">
-              ↵ send · ⇧↵ newline · / commands ·{" "}
-              <button type="button" className="hover:text-fg-2 focus-visible:text-fg-2" onMouseDown={(e) => e.preventDefault()} onClick={() => openShortcut("switcher")}>{formatCombo(loadCombo("switcher"))} search</button> ·{" "}
-              <button type="button" className="hover:text-fg-2 focus-visible:text-fg-2" onMouseDown={(e) => e.preventDefault()} onClick={() => openShortcut("sheet")}>? shortcuts</button>
+          {/* One line of the keys people need; ↵, ⇧↵ and ⌘K are in the shortcuts sheet. The session id is in the side panel. */}
+          <div className="mt-2 flex items-center justify-between gap-4 font-mono text-[10.5px] text-fg-3">
+            <span className="flex items-center gap-1.5 max-md:hidden">
+              <Key k="/" /> commands · <Key k="@" /> mention · <Key k="#" /> tag ·{" "}
+              {/* Mouse down keeps focus in the chat box, so it returns there when the sheet closes. */}
+              <button type="button" className="flex items-center gap-1.5 hover:text-fg-2 focus-visible:text-fg-2" onMouseDown={(e) => e.preventDefault()} onClick={() => openShortcut("sheet")}>
+                <Key k="?" /> all shortcuts
+              </button>
             </span>
-            <span>{agent.session_id ? `session ${agent.session_id.slice(0, 8)}` : "new session"} · <span title="API list-price equivalent">est. ${agent.total_cost_usd.toFixed(2)} spent</span></span>
+            <span className="ml-auto" title="API list-price equivalent">est. ${agent.total_cost_usd.toFixed(2)} spent</span>
           </div>
         </div>
       </div>
@@ -907,7 +942,7 @@ function MessageTasks({ m }: { m: Message }) {
 
 /** Chips for the specs and issues a message tags with `#`: kind and title, opening the item. Its PRs get cards (MessagePrs). */
 function MessageTags({ m }: { m: Message }) {
-  const tags: { tag: string; kind: "spec" | "issue"; title: string; url?: string | null; task_id?: string }[] = (m.meta?.tags ?? []).filter((t: { kind: string }) => t.kind !== "pr");
+  const tags: { tag: string; kind: "spec" | "issue" | "saved"; title: string; url?: string | null; task_id?: string; saved_id?: number }[] = (m.meta?.tags ?? []).filter((t: { kind: string }) => t.kind !== "pr");
   if (!tags.length) return null;
   const cls = "chip max-w-full gap-1.5 text-[12px] hover:bg-white/[0.08]";
   return (
@@ -919,7 +954,9 @@ function MessageTags({ m }: { m: Message }) {
             <span className="truncate">{t.title}</span>
           </>
         );
-        return t.task_id ? (
+        return t.kind === "saved" ? (
+          <Link key={t.tag} to={`/saved/${t.saved_id}`} title={t.tag} className={cls}>{inner}</Link>
+        ) : t.task_id ? (
           <Link key={t.tag} to={`/issues/${t.task_id}`} title={t.tag} className={cls}>{inner}</Link>
         ) : (
           <a key={t.tag} href={t.url ?? undefined} target="_blank" rel="noopener noreferrer" title={t.tag} className={cls}>{inner}</a>
@@ -946,7 +983,7 @@ function ChatLoading({ agent }: { agent: Agent }) {
   }, [agent.id]);
   return (
     <div className="flex flex-col items-center py-16 text-center" role="status" aria-live="polite">
-      <Sticker avatar={agent.avatar} lead={agent.role === "lead"} size={112} className="animate-rise" />
+      <Sticker avatar={agent.avatar} lead={agent.role === "lead"} shared={!!agent.shared_by} size={112} className="animate-rise" />
       <div className="mt-6 flex items-center gap-2.5 text-[14px] text-fg-2">
         <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden />
         <span key={turn} className="animate-rise">{chatLoadingLine(agent.name, start, turn)}</span>
@@ -968,9 +1005,12 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
   const canReply = quotable(m) && !m.meta?.cancelled;
   const longPress = useLongPress(() => onReply(m));
   const press = canReply ? longPress : {};
-  const replyButton = canReply && <ReplyButton onReply={() => onReply(m)} label={replyLabel(m, agent.name)} />;
+  const reply = canReply && <ReplyButton onReply={() => onReply(m)} label={replyLabel(m, agent.name)} />;
+  const save = canReply && !!m.content?.trim() && <SaveButton agentId={agent.id} m={m} />;
   const cancel = useAction();
+  const sendNow = useAction();
   // The footer's status on a message waiting in the queue, yours or another agent's: Cancel, or Copy to box once cancelled.
+  // Either can also be sent now, into the run in progress (an agent's still reads as from that agent).
   const sender = m.meta?.from_agent ? (findAgent(agents, m.meta.from_agent.id)?.name ?? m.meta.from_agent.name) : null;
   const status =
     agent.queued_messages?.includes(m.id) ? (
@@ -981,8 +1021,15 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
         <button type="button" className="msg-act text-warn hover:bg-warn/[0.12] hover:text-warn" aria-label={sender ? `Cancel this queued message from ${sender}` : "Cancel this queued message"} disabled={cancel.busy} onClick={() => void cancel.run(() => api.cancelQueued(agent.id, m.id)).then((r) => r && !r.ok && cancel.setError("The agent already took this message"))}>
           <X className="size-3.5" aria-hidden /> Cancel
         </button>
-        {cancel.error && <span className="px-1 text-bad">{cancel.error}</span>}
+        <button type="button" className="msg-act text-accent hover:bg-accent/[0.12] hover:text-accent" aria-label={sender ? `Send this message from ${sender} now` : undefined} title="Deliver it into the run in progress now, instead of when it ends" disabled={sendNow.busy || cancel.busy} onClick={() => void sendNow.run(() => api.sendNow(agent.id, m.id)).then((r) => r && !r.ok && sendNow.setError("This run takes no more messages: it waits for the next one"))}>
+          <SendHorizontal className="size-3.5" aria-hidden /> Send now
+        </button>
+        {(cancel.error || sendNow.error) && <span className="px-1 text-bad">{cancel.error || sendNow.error}</span>}
       </>
+    ) : m.meta?.sent_now ? (
+      <span className="flex items-center gap-1 px-1 text-accent">
+        <SendHorizontal className="size-3" aria-hidden /> {SENT_NOW_MARK}
+      </span>
     ) : m.meta?.cancelled ? (
       <>
         <span className="px-1">{CANCELLED_MARK}</span>
@@ -1065,6 +1112,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
   }
   if (m.kind === "thinking") return <Thinking m={m} />;
   if (m.meta?.grill?.role === "round") return <GrillRound m={m} agentId={agent.id} session={grill} />;
+  if (m.role === "user" && m.meta?.from_member) return <HandoffBubble m={m} agent={agent} />;
   if (m.role === "user" && m.meta?.from_agent) {
     const from = findAgent(agents, m.meta.from_agent.id);
     return (
@@ -1080,9 +1128,9 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
           <div className="mt-1.5">
             <MessageTasks m={m} />
           </div>
-          <MessageFooter m={m} side="right" reply={replyButton} status={status} />
+          <MessageFooter m={m} side="right" reply={<>{save}{reply}</>} status={status} />
         </div>
-        {from && <Sticker avatar={from.avatar} lead={from.role === "lead"} size={26} className="mt-5" />}
+        {from && <Sticker avatar={from.avatar} lead={from.role === "lead"} shared={!!from.shared_by} size={26} className="mt-5" />}
       </div>
     );
   }
@@ -1116,7 +1164,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
           <div className="font-mono text-[10.5px] text-fg-3">→ {m.meta.mentions_only ? "sent to" : "also sent to"} {m.meta.mentions.map((x: { name: string }) => x.name).join(", ")}</div>
         )}
         {m.meta?.mentioned_in && <div className="font-mono text-[10.5px] text-fg-3">mentioned in {m.meta.mentioned_in.name}'s chat</div>}
-        <MessageFooter m={m} side="right" reply={replyButton} status={status} />
+        <MessageFooter m={m} side="right" reply={<>{save}{reply}</>} status={status} />
       </div>
     );
   }
@@ -1132,7 +1180,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
   const replier = m.meta?.mention_reply ? findAgent(agents, m.meta.from_agent?.id) : undefined;
   return (
     <div id={messageAnchor(m.id)} className="flex gap-3 pt-1" {...press}>
-      <Sticker avatar={(replier ?? agent).avatar} lead={(replier ?? agent).role === "lead"} size={26} className="mt-0.5" />
+      <Sticker avatar={(replier ?? agent).avatar} lead={(replier ?? agent).role === "lead"} shared={!!(replier ?? agent).shared_by} size={26} className="mt-0.5" />
       <div className="min-w-0 flex-1">
       <div className={cx("prose-chat min-w-0", m.meta?.subagent && "border-l border-line pl-3 text-fg-2", replier && "border-l-2 border-accent/30 pl-3")}>
         {m.meta?.mention_reply && (
@@ -1141,13 +1189,13 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, on
         <Markdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>{m.content}</Markdown>
       </div>
       <MessagePrs text={m.content ?? ""} project={agent.project} className="mt-2" />
-      <MessageFooter m={m} side="left" reply={replyButton} />
+      <MessageFooter m={m} side="left" reply={<>{reply}{save}</>} />
       </div>
     </div>
   );
 });
 
-/** A message's footer, its last line: its status with an action, the time, and Reply. Yours (right) end with Reply,
+/** A message's footer, its last line: its status with an action, the time, Save and Reply. Yours (right) end with Reply,
  * so it stays on the last line when the footer wraps; the agent's (left) start with it. */
 function MessageFooter({ m, side, reply, status }: { m: Message; side: "left" | "right"; reply: React.ReactNode; status?: React.ReactNode }) {
   const time = <time dateTime={m.created_at} title={fmtDateTime(m.created_at)} className="px-1 tabular-nums">{fmtClock(m.created_at)}</time>;
@@ -1164,10 +1212,10 @@ function SentToAgent({ use, result, agent, agents }: { use: Message; result?: Me
   const state = sendState(result?.content, agents);
   return (
     <div className="flex gap-3 pt-1">
-      <Sticker avatar={agent.avatar} lead={agent.role === "lead"} size={26} className="mt-5" />
+      <Sticker avatar={agent.avatar} lead={agent.role === "lead"} shared={!!agent.shared_by} size={26} className="mt-5" />
       <div className="flex min-w-0 max-w-[80%] flex-col items-start">
         <div className={cx("mb-1 flex items-center gap-1.5 font-mono text-[10.5px] uppercase tracking-wider text-fg-3", !result && "animate-pulse-soft")}>
-          {agent.name} → {to && <Sticker avatar={to.avatar} lead={to.role === "lead"} size={16} />} {to?.name ?? use.meta?.input?.agent}
+          {agent.name} → {to && <Sticker avatar={to.avatar} lead={to.role === "lead"} shared={!!to.shared_by} size={16} />} {to?.name ?? use.meta?.input?.agent}
         </div>
         <div className="whitespace-pre-wrap [overflow-wrap:anywhere] rounded-2xl rounded-tl-md border border-line bg-white/[0.04] px-4 py-2.5 text-[14px]">{use.meta?.input?.text}</div>
         {state && (
@@ -1200,7 +1248,7 @@ function ToolRow({ use, result }: { use: Message; result?: Message }) {
   const name: string = use.meta?.name ?? "tool";
   const isErr = result?.meta?.is_error;
   const pending = !result;
-  const shortName = name.startsWith("mcp__loft__") ? name.slice(15) : name.replace(/^mcp__/, "").replace("__", " › ");
+  const shortName = shortToolName(name);
   return (
     <div className="pl-9">
       <button
@@ -1211,7 +1259,7 @@ function ToolRow({ use, result }: { use: Message; result?: Message }) {
         )}
       >
         <Wrench className={cx("size-3.5 shrink-0", pending ? "animate-pulse-soft text-accent" : isErr ? "text-bad" : "text-fg-3")} />
-        <span className="shrink-0 font-mono text-[11.5px] text-fg-2">{shortName}</span>
+        <span className="max-w-[60%] shrink-0 truncate font-mono text-[11.5px] text-fg-2" title={name}>{shortName}</span>
         <span className="truncate text-[12.5px] text-fg-3">{use.content}</span>
         {use.meta?.subagent && <span className="chip ml-1 shrink-0 py-0 text-[10px]">subagent</span>}
         <ChevronRight className={cx("ml-auto size-3 shrink-0 text-fg-3 transition", open && "rotate-90")} />
@@ -1290,3 +1338,35 @@ function ScheduleList({ list, cancelling, onCancel }: { list: NonNullable<Agent[
 
 /** Loft commands that answer with a notice: they show or change a setting, or show usage. */
 const INFO_COMMANDS = ["/model", "/effort", "/cost", "/status", "/login"];
+
+/**
+ * Hosted, in an org: a hand-off from a colleague's copy of this shared agent, or the answer to one this copy sent
+ * (org.rs). Shown as from the colleague, with the hand-off's risk and how it was approved.
+ */
+function HandoffBubble({ m, agent }: { m: Message; agent: Agent }) {
+  const org = useOrg();
+  const h = m.meta?.handoff ?? {};
+  const who = m.meta?.from_member?.name || memberLabel(org, m.meta?.from_member?.id ?? "");
+  const label =
+    h.kind === "reply"
+      ? `${who}'s ${agent.name} → you · answer to your hand-off`
+      : `${who}'s ${agent.name} → ${agent.name} · hand-off`;
+  const how = h.kind === "reply" ? null : `${h.risk ?? "?"} risk · ${h.auto ? "approved automatically" : "approved by you"}`;
+  return (
+    <div className="flex justify-end gap-3 pt-2">
+      <div className="flex max-w-[80%] flex-col items-end">
+        <div className="mb-1 flex items-center gap-1.5 font-mono text-[10.5px] uppercase tracking-wider text-fg-3">{label}</div>
+        <div id={messageAnchor(m.id)} className="whitespace-pre-wrap [overflow-wrap:anywhere] rounded-2xl rounded-tr-md border border-line bg-white/[0.04] px-4 py-2.5 text-[14px]">
+          {m.content}
+        </div>
+        {how && <div className="mt-1 font-mono text-[10.5px] text-fg-3">{how}</div>}
+      </div>
+      <Sticker avatar={agent.avatar} shared size={26} className="mt-5" />
+    </div>
+  );
+}
+
+/** A key in the chat box's hint line. */
+function Key({ k }: { k: string }) {
+  return <kbd className="rounded border border-b-2 border-line-strong bg-ink-850 px-1 font-mono text-[10px] text-fg-2">{k}</kbd>;
+}

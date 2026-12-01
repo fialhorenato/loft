@@ -7,6 +7,7 @@ import { api, portalHome, type PushDevice, type PushStatus } from "../lib/api";
 import { cx } from "../lib/format";
 import { relTime } from "../lib/time";
 import { usePoll } from "../hooks/usePoll";
+import { useMachine } from "../hooks/useOffered";
 import { errorText, useAction } from "../lib/useAction";
 
 /** Settings → Push notifications: which path pushes take (the user's own APNs key, the Loft relay with a relay key, or none), the phones registered, and a test push. */
@@ -18,6 +19,7 @@ const WHERE: Record<PushStatus["path"], string> = {
 };
 
 export function PushSettings() {
+  const mac = useMachine();
   const [status, setStatus] = useState<PushStatus | null>(null);
   const [devices, setDevices] = useState<PushDevice[]>([]);
   const [keyId, setKeyId] = useState("");
@@ -141,7 +143,7 @@ export function PushSettings() {
         {status.relay_key ? (
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-mono text-[11.5px] text-fg-3">
-              A relay key is stored on this Mac (owner-only, never shown).{!status.relay_url && " The relay isn't set up: add its address below."}
+              A relay key is stored on this {mac} (owner-only, never shown).{!status.relay_url && " The relay isn't set up: add its address below."}
             </span>
             <ActionButton type="button" variant="secondary" pending={removeRelayKey.busy} pendingLabel="Removing…" disabled={busy} onClick={() => change(removeRelayKey, { remove_relay_key: true }, "Relay key removed.")}>
               Remove relay key
@@ -237,7 +239,7 @@ export function PushSettings() {
             <KeyRound className="size-3.5" /> {status.key_present ? "Replace key…" : "Choose .p8 file…"}
           </button>
           <span className="font-mono text-[11.5px] text-fg-3">
-            {file ? file.name : status.key_present ? "A key is stored on this Mac (owner-only, never shown)." : "No key yet."}
+            {file ? file.name : status.key_present ? `A key is stored on this ${mac} (owner-only, never shown).` : "No key yet."}
           </span>
           <input
             ref={picker}

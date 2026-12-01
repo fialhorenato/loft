@@ -1,0 +1,236 @@
+# Builds and tests the backend and the web app on Linux and Windows, side by side, for pull requests into develop
+# (spec PRs included) or into a spec branch that touch them. No macOS: the team's agents test on a Mac already. Alongside, a fresh checkout
+# runs setup.sh (in Git Bash on Windows), answered through stdin, and start.sh (scripts/test-setup.sh): only when what
+# it tests changed (the scripts, the updater, Cargo.* or this workflow), since its release builds are the slow part.
+#
+# The Rust caches (debug for the tests, release for setup) are keyed by system and Cargo.lock and saved only on pushes
+# to develop, so pull requests only read them; after such a push, only the newest cache of each kind is kept.
+# Actions are pinned by commit, and checkouts keep no credentials while the branch's code runs.
+name: CI
+
+on:
+  pull_request:
+    branches: [develop, 'spec/**']
+    paths:
+      - backend/**
+      - frontend/**
+      - scripts/**
+      - setup.sh
+      - start.sh
+      - dev.sh
+      - site/install.sh
+      - .github/workflows/ci.yml
+  push:
+    branches: [develop]
+    paths:
+      - backend/**
+      - frontend/**
+      - scripts/**
+      - setup.sh
+      - start.sh
+      - dev.sh
+      - site/install.sh
+      - .github/workflows/ci.yml
+  workflow_dispatch:
+    inputs:
+      setup:
+        description: Run setup.sh and start.sh too (scripts/test-setup.sh)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Whether the setup job runs: the files the pull request or the push changed, from the API (no checkout). When they
+  # can't be listed (a new branch, an API error, a push of more files than the compare lists), it runs. Besides the
+  # scripts, it runs for the backend files only it checks end to end: the restart by exit (updater.rs, and main.rs
+  # taking LOFT_RESTART_BY_EXIT out of the environment) and loft.db made owner-only at start (settings.rs, owner_only.rs).
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      setup: ${{ steps.filter.outputs.setup }}
+    steps:
+      - name: Does it touch what setup tests?
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          ASKED: ${{ inputs.setup }}
+        run: |
+          setup=true
+          case "$EVENT" in
+            pull_request) files=$(gh api --paginate "repos/$GH_REPO/pulls/$PR/files" --jq '.[].filename') || files="" ;;
+            push) [[ $BEFORE =~ ^0+$ ]] || files=$(gh api "repos/$GH_REPO/compare/$BEFORE...$AFTER" --jq 'if (.files // [] | length) < 300 then (.files // [])[].filename else empty end') || files="" ;;
+            workflow_dispatch) [ "$ASKED" = false ] && setup=false; files="" ;;
+          esac
+          if [ -n "${files:-}" ]; then
+            setup=false
+            while read -r f; do
+              case "$f" in
+                scripts/*|setup.sh|start.sh|dev.sh|site/install.sh|backend/src/updater.rs|backend/src/main.rs|backend/src/owner_only.rs|backend/src/settings.rs|backend/Cargo.*|.github/workflows/ci.yml) setup=true ;;
+              esac
+            done <<< "$files"
+          fi
+          echo "setup=$setup" | tee -a "$GITHUB_OUTPUT"
+
+  test:
+    name: ${{ matrix.os == 'windows-latest' && 'Windows' || 'Linux' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Rust stable
+        run: rustup update stable --no-self-update && rustup default stable
+
+      # Some tests commit in throwaway repos, as on a machine where git knows the user.
+      - name: Git identity
+        run: |
+          git config --global user.name "Loft CI"
+          git config --global user.email "ci@loft.invalid"
+
+      - name: Restore the Rust cache
+        id: rust-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            backend/target
+          key: rust-${{ runner.os }}-${{ hashFiles('backend/Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-
+
+      # One cargo command: the tests build the binary too (tests/arguments.rs runs it).
+      - name: Backend tests
+        working-directory: backend
+        run: cargo test --locked
+
+      # Voice (whisper.cpp) is an optional feature: the tests above run without it, these with it (the runners have CMake and LLVM).
+      - name: Voice tests, with the whisper feature
+        working-directory: backend
+        run: cargo test --locked --features whisper whisper
+
+      - name: Web build and tests
+        run: |
+          . scripts/frontend-pm.sh
+          cd frontend
+          fe_install
+          fe run build
+          fe test
+
+      - name: Save the Rust cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/develop' && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            backend/target
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+
+  setup:
+    name: ${{ matrix.os == 'windows-latest' && 'Windows' || 'Linux' }} setup
+    needs: changes
+    if: needs.changes.outputs.setup == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Rust stable
+        run: rustup update stable --no-self-update && rustup default stable
+
+      # Its own cache: setup.sh and start.sh build release, the test job debug.
+      - name: Restore the release cache
+        id: release-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            backend/target
+          key: rust-release-${{ runner.os }}-${{ hashFiles('backend/Cargo.lock') }}
+          restore-keys: rust-release-${{ runner.os }}-
+
+      # Quick, before the release builds: whether the build turns voice on (scripts/voice-feature.sh).
+      - name: Voice build flag
+        run: bash scripts/test-voice-feature.sh
+
+      - name: setup.sh and start.sh
+        run: bash scripts/test-setup.sh
+
+      - name: Save the release cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/develop' && steps.release-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            backend/target
+          key: ${{ steps.release-cache.outputs.cache-primary-key }}
+
+  prune-caches:
+    name: Keep the newest Rust caches
+    needs: [test, setup]
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Delete all but the newest Rust cache of each kind and system
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for kind in rust-Linux rust-Windows rust-release-Linux rust-release-Windows; do
+            gh cache list --key "$kind-" --sort created_at --order desc --limit 100 --json id --jq '.[1:][].id' |
+              while read -r id; do
+                echo "Deleting cache $id ($kind)"
+                gh cache delete "$id"
+              done
+          done
