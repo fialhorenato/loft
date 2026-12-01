@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import { ArrowDown, ArrowUp, ChevronRight, Loader2, TriangleAlert } from "lucide-react";
 import { api, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type WorkspaceSizes } from "../lib/api";
 import { fmtDuration } from "../lib/time";
-import { canCheck, cleanState, unlockToCheck, cleanType, cx, filterClean, fmtBytes, chosenRows, gitCheckText, inBatches, initialTicks, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/format";
+import { afterCheck, canCheck, cleanState, unlockToCheck, cleanType, cx, filterClean, fmtBytes, chosenRows, gitCheckText, inBatches, initialTicks, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/format";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { errorText, useAction } from "../lib/useAction";
@@ -233,7 +233,9 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
   };
   // An idle agent's leftover processes sit in the table before its first row.
   const shownAgents = new Set<string>();
-  const shown = filterClean(items, filter);
+  // A main clone found safe is deletable, as the API leaves it without `defer`.
+  const rows = items.map((i) => afterCheck(i, checks.get(i.path)));
+  const shown = filterClean(rows, filter);
   const sorted = sortClean(shown, sort, name);
   const chosen = chosenRows(shown, inside, ticked);
   const total = chosen.reduce((n, i) => n + i.bytes, 0);

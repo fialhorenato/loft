@@ -1,7 +1,7 @@
 // Run with `pnpm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, gitCheckText, oneLine, shownCommand } from "../src/lib/format.ts";
+import { afterCheck, chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, gitCheckText, oneLine, shownCommand } from "../src/lib/format.ts";
 
 const item = (o: Partial<{ label: string; blocked: string; opens: boolean; ticked: boolean; to_check: boolean; path: string }> = {}) => ({
   agent: "a", path: "/s/a/loft", rel: "loft", name: "loft", kind: "clone" as const, bytes: 1, changed: "", command: "rm -rf /s/a/loft",
@@ -166,4 +166,18 @@ test("a deferred preview's clone is locked until its check: the page unlocks it,
   assert.equal(selectable([open], checks).length, 0, "when it finds unpushed work");
   checks.set(open.path, { state: "safe", lines: [] });
   assert.equal(selectable([open], checks).length, 1);
+});
+
+test("a main clone found safe becomes selectable and tickable; before, or when unsafe, it stays kept", () => {
+  const main = item({ label: "main clone of loft", opens: true });
+  const safe = { state: "safe" as const, lines: [] };
+  assert.equal(cleanState(main, 0, safe).locked, true, "kept until checked");
+  assert.equal(selectable([main], new Map([[main.path, safe]])).length, 0);
+  const after = afterCheck(main, safe);
+  assert.equal(cleanState(after, 0, safe).locked, false);
+  assert.equal(cleanState(after, 0, safe).text, "Deletable · checked");
+  assert.deepEqual(selectable([after], new Map([[main.path, safe]])).map((i) => i.path), [main.path]);
+  assert.equal(afterCheck(main, { state: "unsafe", lines: [] }), main);
+  assert.equal(afterCheck(main, null), main);
+  assert.equal(afterCheck(main), main);
 });
