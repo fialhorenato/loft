@@ -2558,16 +2558,18 @@ fn writes_kill_function(words: &[String]) -> bool {
                 || w.split("${").skip(1).any(|e| e.trim_start_matches(['+', '=', '~', '^']).strip_prefix(&format!("{p}[")).is_some_and(|r| kill_key(r) && r.split_once(']').is_some_and(|(_, a)| assigns(a))))
                 || [format!("{p}="), format!("{p}+=")].iter().any(|o| start.starts_with(o.as_str()))
                 || (w.contains("${") && ["=", ":=", "::="].iter().any(|o| w.contains(&format!("{p}{o}"))))
-                || (names(w, p) && i > 0 && words[i - 1].starts_with(['-', '+']) && words[i - 1].contains('A'))
-                || (names(w, p) && names_written(&words[..i]))
+                || (names(w, p, false) && i > 0 && words[i - 1].starts_with(['-', '+']) && words[i - 1].contains('A'))
+                || (names(w, p, true) && names_written(&words[..i]))
         })
     })
 }
 
 /// Whether word `w` names parameter `p`: through braces (`{functions,x}`; too many to read may), and up to `read`'s
-/// prompt (`functions?prompt`).
-fn names(w: &str, p: &str) -> bool {
-    expand_braces(w, &mut 64).map_or(true, |ws| ws.iter().any(|w| brace_left(w) || w.split('?').next() == Some(p)))
+/// prompt (`functions?prompt`). With `left`, a name-shaped word with a brace `expand_braces` leaves may too
+/// (`function{s..s}`); not for any command, where `grep -A3 '{'` or `git add -A src/{a}` would ask.
+fn names(w: &str, p: &str, left: bool) -> bool {
+    let shaped = |w: &str| w.chars().all(|c| c.is_ascii_alphanumeric() || "_{}.,?".contains(c));
+    expand_braces(w, &mut 64).map_or(true, |ws| ws.iter().any(|w| (left && shaped(w) && brace_left(w)) || w.split('?').next() == Some(p)))
 }
 
 /// Whether a word still has a brace after `expand_braces`, which may make other words (`setopt braceccl`'s `k{i}ll`, a
@@ -3858,6 +3860,19 @@ mod tests {
             "emulate zsh +o extendedglob +c 'unfunction kill'",
         ] {
             assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+        // Braces in everyday commands (security round 3 on #789, N1).
+        for cmd in [
+            "grep -A5 'fn foo() {' f",
+            "grep -n -A3 '{' file.rs",
+            "rg -A2 '{foo}' src",
+            "awk -vA=1 '{print $1}' f",
+            "git commit -Am 'fix {braces}'",
+            "git add -A src/{a}",
+            "zstyle ':completion:*' format '%F{green}%d%f'",
+            "local -A opts{1}",
+        ] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
         }
         for cmd in ["set -A arr functions", "set -o functions", "set -A -o noglob arr functions", "set -o noglob -A arr functions", "read -r line", "zstyle -a ':x' y arr", "emulate zsh -co extendedglob 'echo hi'"] {
             assert!(!unscoped(cmd), "should run: {cmd}");
