@@ -98,6 +98,14 @@ public struct CleanItem: Codable, Hashable, Identifiable {
         guard let check else { return ("Check git first", false) }
         return (check.state == "safe" ? "Deletable · checked" : check.lines.joined(separator: " · "), false)
     }
+    /// A clone a check found safe is deletable, even a main clone: its "main clone of X" label, which keeps it from
+    /// being ticked, goes (the agent clones it again), as the preview does when it runs the check itself.
+    public func afterCheck(_ check: GitCheck?) -> CleanItem {
+        guard canCheck, check?.state == "safe", !label.isEmpty else { return self }
+        var i = self
+        i.label = ""
+        return i
+    }
     /// The preview locks a clone until it is checked, for a client that doesn't check; Clean does, row by row, so it
     /// takes the lock off and `tickable(after:)` waits for a safe check instead.
     public static func unlockingToCheck(_ items: [CleanItem]) -> [CleanItem] {

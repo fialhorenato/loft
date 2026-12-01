@@ -177,7 +177,9 @@ struct CleanSheet: View {
         })
     }
 
-    private func row(_ i: CleanItem, depth: Int) -> some View {
+    private func row(_ item: CleanItem, depth: Int) -> some View {
+        // A main clone found safe is deletable, as the preview leaves it without `defer`.
+        let i = item.afterCheck(checks[item.path] ?? nil)
         let on = ticked.contains(i.path)
         return HStack(alignment: .top, spacing: 8) {
             if i.opens {

@@ -41,6 +41,13 @@ final class CleanCheckTests: XCTestCase {
         XCTAssertFalse(item("build", blocked: "Working").tickable(after: nil))
     }
 
+    func testAMainCloneFoundSafeBecomesDeletable() {
+        let main = item("clone", label: "main clone of loft", opens: true, toCheck: true)
+        XCTAssertFalse(main.afterCheck(unsafe).tickable(after: unsafe))
+        XCTAssertTrue(main.afterCheck(safe).tickable(after: safe))
+        XCTAssertEqual(item("folder", label: "reports and notes").afterCheck(safe).label, "reports and notes")
+    }
+
     func testStatusSaysCheckingThenWhatTheCheckFound() {
         let clone = item("clone", toCheck: true)
         XCTAssertEqual(clone.status(checking: true, check: nil).text, "Checking git…")

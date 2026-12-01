@@ -186,8 +186,10 @@ struct CleanSheet: View {
         })
     }
 
-    private func row(_ i: CleanItem, depth: Int) -> some View {
-        let check = checks[i.path] ?? nil
+    private func row(_ item: CleanItem, depth: Int) -> some View {
+        let check = checks[item.path] ?? nil
+        // A main clone found safe is deletable, as the preview leaves it without `defer`.
+        let i = item.afterCheck(check)
         let status = i.status(checking: checks[i.path] != nil && check == nil, check: check)
         let unsafe = status.locked || check.map { $0.state != "safe" } == true
         return HStack(alignment: .top, spacing: 10) {
