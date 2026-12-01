@@ -1179,11 +1179,9 @@ fn reads_state(all: &[String]) -> (bool, bool) {
     for (i, w) in all.iter().enumerate() {
         let start = w.trim_start_matches(['$', '{', '"', '\'']);
         opaque |= ["options+=", "options=", "functions+=", "functions="].iter().any(|n| start.starts_with(n));
-        // `functions[` or `options[` anywhere in a word may name an element something writes (`x=functions[cd]=0`,
-        // `(( 1,functions[cd]=0 ))`, `strftime -s 'functions[f]'`). A read has `$` or `{` before it (`$functions[f]`,
-        // `${options[errexit]}`), and a name that ends in the letters (`myfunctions[1]`, `.options[0]`) is another word.
+        // `functions[` or `options[` anywhere in a word may name an element something writes (see `element_writes`).
         for n in ["functions[", "options["] {
-            opaque |= w.match_indices(n).any(|(p, _)| !w[..p].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '$' | '{' | '.' | '_')));
+            opaque |= element_writes(w, n).next().is_some();
         }
         // `${name=…}`, `${name:=…}`, `${name::=…}` with a name that isn't a plain identifier, the `(P)` flag, and an assignment
         // after a nested `}`.
@@ -2105,6 +2103,13 @@ fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
     let mut f = Found::default();
     // A command that only assigns, PATH among them (`PATH=/bin; ...`, `path+=(/bin)`).
     f.path |= cmds[i].words.iter().all(|w| assignment(w).is_some()) && cmds[i].words.iter().any(|w| sets_path(w));
+    // zsh's `functions[kill]='/bin/kill "$@"'` redefines Loft's kill, and `aliases[kill]=...` points the name
+    // elsewhere. Read from every word before anything reads one as a program (the value's last part can look like any:
+    // `...; : /zsh`, `...; : /env`), and in every form that writes it.
+    if writes_kill_function(&cmds[i].words) {
+        f.unscoped = true;
+        return f;
+    }
     let mut runs = vec![cmds[i].words.clone()];
     while let Some(words) = runs.pop() {
         let mut bypass = false;
@@ -2151,14 +2156,28 @@ fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
         match base(name) {
             _ if prog == "find" => runs.extend(find_execs(args)),
             "eval" => f.add(scan(&args.join(" "), depth + 1, shell)),
+            // `emulate zsh -c 'unfunction kill'` runs its text as zsh's own. `-c` may share its word with other options
+            // (`-co extendedglob 'text'`, `+c`), so every word after it is scanned.
+            "emulate" => {
+                if let Some(c) = args.iter().position(|a| a.starts_with(['-', '+']) && a[1..].contains('c')) {
+                    for text in &args[c + 1..] {
+                        f.add(scan(text, depth + 1, shell));
+                    }
+                }
+            }
             // Removing or replacing Loft's functions, or pointing the name at the real command.
             // Only a name that is exactly kill, pkill or killall counts: `unset skills` or `alias skillcheck=...`
             // stop nothing.
             "unset" | "unfunction" | "unhash" | "disable" | "enable" | "alias" | "hash" | "functions" => {
                 let maps = matches!(base(name), "alias" | "hash");
+                let mut pattern = false;
                 let mut it = args.iter();
                 while let Some(a) = it.next() {
-                    if a.starts_with(['-', '+']) {
+                    // After `-m`, every word is a pattern, whatever it starts with (ksh's `+(kill)`, extendedglob's
+                    // `-#kill`); an option word (`-f`, `--`) matches no kill name.
+                    if !pattern && a.starts_with(['-', '+']) {
+                        // The names are patterns (`unfunction -m 'kil*'`, `disable -fm '*'`).
+                        pattern |= a.starts_with('-') && a.contains('m') && matches!(base(name), "unset" | "unfunction" | "unhash" | "disable");
                         // bash's `hash -p /bin/kill k` points `k` at the path: the text after the `p`
                         // (`hash -p/bin/kill k`), or else the next word.
                         if let Some((_, attached)) = a.split_once('p').filter(|_| base(name) == "hash" && a.starts_with('-')) {
@@ -2171,8 +2190,13 @@ fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
                     }
                     let (n, value) = a.split_once('=').filter(|_| maps).unzip();
                     let n = n.unwrap_or(a.as_str());
-                    // zsh's `unset 'functions[kill]'` removes the function too.
-                    f.unscoped |= KILLS.contains(&n) || subscript(n).is_some_and(|k| KILLS.contains(&k));
+                    // zsh's `unset 'functions[kill]'` removes the function too. Braces make several names
+                    // (`unset kil{l,x}`); too many to read asks.
+                    let names = expand_braces(n, &mut 64).unwrap_or_else(|| vec!["kill".to_string()]);
+                    f.unscoped |= names.iter().any(|n| KILLS.contains(&n.as_str()) || subscript(n).is_some_and(|k| KILLS.contains(&k)));
+                    f.unscoped |= names.iter().any(|n| brace_left(n));
+                    // A pattern that may match a kill name or a parameter that holds functions (`unset -m 'func*'`).
+                    f.unscoped |= pattern && KILLS.iter().chain(&FUNC_PARAMS).any(|k| may_match(n, k));
                     // What an alias or a hashed name runs: `alias k=/bin/kill` and zsh's `hash k=/bin/kill` reach
                     // the real kill under another name.
                     if let Some(value) = value {
@@ -2182,11 +2206,7 @@ fn scan_command(cmds: &[Cmd], i: usize, depth: usize, shell: bool) -> Found {
                 f.path |= name == "unset" && args.iter().any(|a| a == "PATH" || a == "path");
             }
             "export" | "typeset" | "declare" | "local" | "readonly" => f.path |= args.iter().any(|a| sets_path(a)),
-            // zsh's `functions[kill]='/bin/kill "$@"'` redefines Loft's kill.
-            _ => {
-                let key = name.split_once('=').and_then(|(k, _)| subscript(k.strip_suffix('+').unwrap_or(k)));
-                f.unscoped |= key.is_some_and(|k| KILLS.contains(&k));
-            }
+            _ => {}
         }
     }
     f
@@ -2483,8 +2503,123 @@ fn program(name: &str) -> String {
 /// `dis_functions[kill]`, `aliases[kill]`), quotes removed.
 fn subscript(w: &str) -> Option<&str> {
     let (param, key) = w.strip_suffix(']')?.split_once('[')?;
-    let params = ["functions", "dis_functions", "functions_source", "aliases", "dis_aliases", "galiases"];
-    params.contains(&param).then(|| key.trim_matches(['"', '\'', '\\']))
+    FUNC_PARAMS.contains(&param).then(|| key.trim_matches(['"', '\'', '\\']))
+}
+
+/// Whether zsh pattern `pat` may match `name`: `*` and `?` are read, and any other pattern character (`[`, `{`, `(`, `#`,
+/// `^`, `~`, `<`, `|`, `\`) or an expansion may match anything.
+fn may_match(pat: &str, name: &str) -> bool {
+    if pat.contains(['[', '{', '(', '#', '^', '~', '<', '|', '\\', '$', '`']) {
+        return true;
+    }
+    match pat.chars().next() {
+        None => name.is_empty(),
+        Some('*') => {
+            let rest = pat.trim_start_matches('*');
+            (0..=name.len()).filter(|&i| name.is_char_boundary(i)).any(|i| may_match(rest, &name[i..]))
+        }
+        Some(c) => {
+            let mut n = name.chars();
+            n.next().is_some_and(|n| c == '?' || c == n) && may_match(&pat[c.len_utf8()..], n.as_str())
+        }
+    }
+}
+
+/// zsh's special parameters that hold functions or aliases.
+const FUNC_PARAMS: [&str; 6] = ["functions", "dis_functions", "functions_source", "aliases", "dis_aliases", "galiases"];
+
+/// The text after each `open` (`functions[`) in `w` that may name an element something writes (`x=functions[cd]=0`,
+/// `(( 1,functions[cd]=0 ))`, `strftime -s 'functions[f]'`). A read has `$` or `{` before it (`$functions[f]`,
+/// `${options[errexit]}`), and a name that ends in the letters (`myfunctions[1]`, `.options[0]`) is another word.
+fn element_writes<'a>(w: &'a str, open: &str) -> impl Iterator<Item = &'a str> {
+    let n = open.len();
+    w.match_indices(open).filter(|(p, _)| !w[..*p].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '$' | '{' | '.' | '_'))).map(move |(p, _)| &w[p + n..])
+}
+
+/// Whether a command's words may write Loft's kill names into a parameter that holds functions or aliases, read the
+/// way the checkout guard reads a write to `functions` (`reads_state`): an element anywhere in a word
+/// (`functions[kill]=…`, `typeset 'aliases[kill]=…'`, `print -v 'functions[kill]'`, `functions[(e)kill]=…`), one an
+/// expansion assigns (`${functions[kill]::=…}`), or the whole parameter (`functions+=(kill …)`, `set -A functions …`,
+/// `${(AA)=functions::=…}`). A key an expansion builds (`functions[$k]`) may be any. A word that only mentions one (an
+/// `echo` or a commit message) counts too: the safe side.
+fn writes_kill_function(words: &[String]) -> bool {
+    let kill_key = |rest: &str| {
+        let key = rest.split(']').next().unwrap_or_default();
+        // A subscript flag: `(e)kill`.
+        let key = if key.starts_with('(') { key.split_once(')').map_or("", |(_, k)| k) } else { key };
+        let key = key.trim_matches(['"', '\'', '\\']);
+        KILLS.contains(&key) || key.contains(['$', '`'])
+    };
+    let assigns = |after: &str| ["=", "+=", ":=", "::="].iter().any(|o| after.starts_with(o));
+    words.iter().enumerate().any(|(i, w)| {
+        FUNC_PARAMS.iter().any(|p| {
+            let start = w.trim_start_matches(['$', '{', '"', '\'']);
+            element_writes(w, &format!("{p}[")).any(kill_key)
+                || w.split("${").skip(1).any(|e| e.trim_start_matches(['+', '=', '~', '^']).strip_prefix(&format!("{p}[")).is_some_and(|r| kill_key(r) && r.split_once(']').is_some_and(|(_, a)| assigns(a))))
+                || [format!("{p}="), format!("{p}+=")].iter().any(|o| start.starts_with(o.as_str()))
+                || (w.contains("${") && ["=", ":=", "::="].iter().any(|o| w.contains(&format!("{p}{o}"))))
+                || (names(w, p, false) && i > 0 && words[i - 1].starts_with(['-', '+']) && words[i - 1].contains('A'))
+                || (names(w, p, true) && names_written(&words[..i]))
+                || expansion_named(words, i)
+        })
+    })
+}
+
+/// Whether word `w` names parameter `p`: through braces (`{functions,x}`; too many to read may), and up to `read`'s
+/// prompt (`functions?prompt`). With `left`, a name-shaped word (up to its `?`) with a brace `expand_braces` leaves
+/// may too (`function{s..s}`, `{f-f}unctions`); not for any command, where `grep -A3 '{'` or `git add -A src/{a}`
+/// would ask.
+fn names(w: &str, p: &str, left: bool) -> bool {
+    let may = |w: &str| left && name_shaped(w) && brace_left(w);
+    expand_braces(w, &mut 64).map_or(true, |ws| ws.iter().map(|w| w.split('?').next().unwrap_or_default()).any(|w| may(w) || w == p))
+}
+
+/// Letters, digits and `_{}.,-$`: a word that may spell a name through braces or an expansion.
+fn name_shaped(w: &str) -> bool {
+    w.chars().all(|c| c.is_ascii_alphanumeric() || "_{}.,-$".contains(c))
+}
+
+/// Whether word `i` is a name built by an expansion (`functions$x`, `"$var"`, up to `read`'s `?prompt`) that `read`,
+/// `set`, `zstyle`, `zformat` or `zparseopts` writes, as the command word (past keywords, assignments and `builtin`,
+/// `command`, `noglob`, `nocorrect`, `exec`, `-`). Not an option's value (`read -t $timeout`, `-u $fd`), nor in a
+/// command that only names one (`echo read $x`).
+fn expansion_named(words: &[String], i: usize) -> bool {
+    let w = words[i].split('?').next().unwrap_or_default();
+    if i == 0 || !w.contains('$') || !name_shaped(w) {
+        return false;
+    }
+    let wrapper = |w: &String| KEYWORDS.contains(&w.as_str()) || assignment(w).is_some() || matches!(w.as_str(), "builtin" | "command" | "noglob" | "nocorrect" | "exec" | "-");
+    let Some(at) = words.iter().position(|w| !wrapper(w)) else { return false };
+    let value = words[i - 1].starts_with('-') && words[i - 1].ends_with(['t', 'k', 'u', 'd', 'p', 'n', 'N', 'i']);
+    at < i && matches!(words[at].as_str(), "read" | "set" | "zstyle" | "zformat" | "zparseopts") && !value && names_written(&words[..i])
+}
+
+/// Whether a word still has a brace after `expand_braces`, which may make other words (`setopt braceccl`'s `k{i}ll`, a
+/// sequence `kil{l..l}`). `${x}` doesn't count.
+fn brace_left(w: &str) -> bool {
+    w.match_indices('{').any(|(i, _)| !w[..i].ends_with('$'))
+}
+
+/// Whether the word after `before` is a name a builtin writes: for `read`, `zstyle`, `zformat` and `zparseopts`, any
+/// of their bare words (`read -A -r functions`, `zstyle -a ctx style functions`, `zformat -a functions ...`); for
+/// `set`, the first word after its options when one has `A` (`set +A functions ...`, `set -A -o noglob functions
+/// ...`, but not `set -A arr functions`). An option ending in `o` takes the next word (`-o noglob`, not `-oerrexit`).
+fn names_written(before: &[String]) -> bool {
+    if before.iter().any(|w| matches!(base(w), "read" | "zstyle" | "zformat" | "zparseopts")) {
+        return true;
+    }
+    let Some(at) = before.iter().rposition(|w| base(w) == "set") else { return false };
+    let (mut array, mut words) = (false, before[at + 1..].iter());
+    while let Some(o) = words.next() {
+        if !o.starts_with(['-', '+']) {
+            return false;
+        }
+        array |= o != "--" && o.contains('A');
+        if o != "--" && o.ends_with('o') && words.next().is_none() {
+            return false;
+        }
+    }
+    array
 }
 
 /// The name a `NAME=value` (or `NAME+=value`) word assigns.
@@ -3592,6 +3727,246 @@ mod tests {
             "kill() { /bin/kill \"$@\"; }; kill 12",
             "function kill { command kill \"$@\"; }",
         ] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+    }
+
+    /// The value's last part can read as any program (a shell, cmd, a kill tool, PowerShell): the element it sets is
+    /// what counts (#778).
+    #[test]
+    fn redefining_kill_through_a_subscript_is_refused_whatever_the_value_ends_with() {
+        for param in ["functions", "aliases", "dis_functions", "galiases"] {
+            // Shells, cmd, kill tools, PowerShell, and every wrapper `unwrap` peels off.
+            let ends = ["/zsh", "/bash", "/sh", "/cmd", "x:zsh", "x\\\\zsh", "/kill", "/pwsh", "/start", "/find", "/eval"];
+            let wrappers = ["env", "sudo", "doas", "command", "builtin", "xargs", "parallel", "nice", "timeout", "caffeinate", "exec", "stdbuf", "arch", "watch", "script", "nohup", "time", "chronic", "repeat", "noglob", "nocorrect", "coproc", "-", "ENV", "sudo.exe", "x:env", "nohup.cmd"];
+            for end in ends.iter().map(|e| e.to_string()).chain(wrappers.iter().map(|w| format!("/{w}"))) {
+                for cmd in [format!("{param}[kill]='/bin/kill \"$@\"; : {end}'; kill 1234"), format!("{param}[pkill]+='; : {end}'")] {
+                    assert!(unscoped(&cmd), "should refuse: {cmd}");
+                }
+            }
+        }
+        // zsh takes every leading `name=` or `name[key]=` word as an assignment, not only the first.
+        for cmd in [
+            "functions[zz]=: functions[kill]='/bin/kill \"$@\"'; kill 1234",
+            "zz[1]=a functions[kill]='/bin/kill \"$@\"'; kill 1234",
+            "A=1 aliases[kill]=/bin/kill",
+            // After a keyword, a function body, a modifier, or a short `if`'s test (security round 2, R1).
+            "{ functions[kill]='/bin/kill \"$@\"'; }; kill 1234",
+            "if true; then functions[kill]='/bin/kill \"$@\"'; fi; kill 1234",
+            "! functions[kill]='/bin/kill \"$@\"'; kill 1234",
+            "f() { functions[kill]='/bin/kill \"$@\"'; }; f; kill 1234",
+            "for i in 1; do functions[kill]='/bin/kill \"$@\"'; done; kill 1234",
+            "repeat 1 functions[kill]='/bin/kill \"$@\"'; kill 1234",
+            "nocorrect functions[kill]='/bin/kill \"$@\"'; kill 1234",
+            "if [[ a == a ]] functions[kill]='/bin/kill \"$@\"'; kill 1234",
+            "() { functions[kill]='/bin/kill \"$@\"'; }; kill 1234",
+            "{ : } always { functions[kill]='/bin/kill \"$@\"'; }; kill 1234",
+            "while true; do aliases[kill]=/bin/kill; break; done",
+            // `]=` inside a `+=` value (R2).
+            "functions[kill]+='; /bin/kill \"$@\"; : a]=b'; kill 1234",
+            "aliases[pkill]+='x]=y'",
+        ] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+        // A word that only mentions one counts too: the safe side.
+        for cmd in ["echo 'functions[kill]=x'", "git commit -m 'functions[kill]= is refused'"] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+        // Another key, another parameter, a read, or a pattern-free command on other names.
+        for cmd in [
+            "functions[skill]=x",
+            "zz[kill]=1",
+            "myfunctions[kill]=1",
+            "echo $functions[kill]",
+            "echo ${functions[kill]}",
+            "print -r -- ${aliases[kill]}",
+            "grep -rn functions src",
+            "unfunction skill",
+            "emulate zsh -c 'echo hi'",
+            "emulate -L zsh",
+            "set -A arr functions",
+            "aliases_file=~/.aliases",
+        ] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+        }
+    }
+
+    /// Other ways to write the same element, read like the checkout guard reads a write to `functions` (#778, F3).
+    #[test]
+    fn every_way_of_writing_kill_into_functions_or_aliases_is_refused() {
+        for cmd in [
+            // The whole parameter.
+            "functions+=(kill '/bin/kill \"$@\"'); kill 1234",
+            "functions=(kill '/bin/kill \"$@\"')",
+            "functions+=([kill]='/bin/kill \"$@\"')",
+            "set -A functions kill '/bin/kill \"$@\"'",
+            "read -A functions <<< 'kill /bin/kill'",
+            "read -rA functions <<< 'kill /bin/kill'",
+            ": ${(AA)=functions::=kill '/bin/kill \"$@\"'}",
+            "aliases=(kill /bin/kill)",
+            "set -A aliases kill /bin/kill",
+            "dis_functions+=(kill x)",
+            // A builtin that assigns.
+            "typeset 'functions[kill]=/bin/kill \"$@\"'",
+            "typeset -g 'functions[kill]=/bin/kill \"$@\"'",
+            "declare 'functions[kill]=/bin/kill'",
+            "export 'aliases[kill]=/bin/kill'",
+            "read 'functions[kill]' <<< '/bin/kill \"$@\"'",
+            "print -v 'functions[kill]' '/bin/kill \"$@\"'",
+            "printf -v 'functions[kill]' '%s' '/bin/kill \"$@\"'",
+            "strftime -s 'functions[kill]' '/bin/kill' 0",
+            "zformat -f 'functions[kill]' '/bin/kill' x:y",
+            "sysread 'functions[kill]' < f",
+            // An expansion that assigns.
+            ": ${functions[kill]::=/bin/kill \"$@\"}",
+            ": ${functions[kill]:=/bin/kill}",
+            ": ${aliases[pkill]=/usr/bin/pkill}",
+            // A subscript flag, a key an expansion builds.
+            "functions[(e)kill]='/bin/kill \"$@\"'",
+            "K=kill; functions[$K]='/bin/kill \"$@\"'",
+            // A pattern.
+            "unfunction -m 'kil*'",
+            "unfunction -m '*'",
+            "disable -fm 'kil*'",
+            "unhash -fm 'k*'",
+            // Text zsh runs as its own.
+            "emulate zsh -c \"functions[kill]='/bin/kill \\\"\\$@\\\"'\"",
+            "emulate -R zsh -c 'unfunction kill'",
+            "emulate zsh -Lc 'unset -f kill'",
+        ] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+    }
+
+    /// Security's round 3 on #781 (#782): options between `read -A` and the name, `set +A`, `zstyle -a`, and `emulate`'s
+    /// `-c` sharing a word with other options.
+    #[test]
+    fn read_set_zstyle_and_emulate_co_writing_kill_are_refused() {
+        for param in ["functions", "dis_functions", "functions_source", "aliases", "dis_aliases", "galiases"] {
+            for cmd in [
+                format!("read -A -r {param} <<< 'kill /bin/kill'"),
+                format!("read -A -- {param} <<< 'kill /bin/kill'"),
+                format!("read -A -u0 {param} <<< 'kill /bin/kill'"),
+                format!("read -A -t 1 {param} <<< 'kill /bin/kill'"),
+                format!("read -A -E {param} <<< 'kill /bin/kill'"),
+                format!("builtin read -A -r {param} <<< 'kill /bin/kill'"),
+                format!("set +A {param} kill '/bin/kill \"$@\"'"),
+                format!("set -A -- {param} kill /bin/kill"),
+                format!("set -A -o noglob {param} kill /bin/kill"),
+                format!("set +o nomatch +A {param} kill x"),
+                format!("set -o noglob -A {param} kill /bin/kill"),
+                // Security round 1 on #789: F1 to F3, F5, F6.
+                format!("read -A '{param}?p' <<< 'kill true'"),
+                format!("read -rA '{param}?' <<< 'kill true'"),
+                format!("zstyle ':x' set kill true; zstyle -a ':x' set {param}"),
+                format!("read -A -d set {param} <<< 'kill true'"),
+                format!("set -oerrexit +A {param} kill true"),
+                format!("zformat -a {param} : kill true"),
+                format!("zparseopts -a {param} x a:"),
+                format!("set +A {{{param},kill,true}}"),
+                format!("set +A {param}{{s..s}} kill true"),
+                format!("set +A {{f}}{param} kill true"),
+                format!("read -A {param}{{s}} <<< 'kill true'"),
+                // Security round 4 on #789, L4 (#792).
+                format!("set +A {{f-f}}{param} kill true"),
+                format!("read -A {param}{{s..s}}'?a-b' <<< 'kill true'"),
+                format!("read -A {param}{{s..s}}'?a b: c' <<< 'kill true'"),
+                format!("set +A {param}{{s..s}}$nope kill true"),
+                format!("set +A {param}$nope kill true"),
+                format!("builtin read -A {param}$nope <<< 'kill true'"),
+                format!("while read -A {param}$nope; do :; done"),
+                format!("read -r \"$var\""),
+                format!("zstyle -a ':x' y {param}"),
+            ] {
+                assert!(unscoped(&cmd), "should refuse: {cmd}");
+            }
+        }
+        for cmd in [
+            "emulate zsh -co extendedglob 'unfunction kill'",
+            "emulate -Lco extendedglob 'unset -f kill'",
+            "emulate zsh -o extendedglob -c 'unfunction kill'",
+            "emulate zsh +c 'unfunction kill'",
+            "emulate zsh +ec 'unfunction kill'",
+            "emulate sh +c 'unset -f kill'",
+            "emulate zsh +o extendedglob +c 'unfunction kill'",
+        ] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+        // Braces in everyday commands (security round 3 on #789, N1).
+        for cmd in [
+            "grep -A5 'fn foo() {' f",
+            "grep -n -A3 '{' file.rs",
+            "rg -A2 '{foo}' src",
+            "awk -vA=1 '{print $1}' f",
+            "git commit -Am 'fix {braces}'",
+            "git add -A src/{a}",
+            "zstyle ':completion:*' format '%F{green}%d%f'",
+            "local -A opts{1}",
+            "unset -m 'TMP_*'",
+            "read -r line <<< \"$x\"",
+            "while read -r f; do echo \"$f\"; done < list",
+            // Security round 1 on #794, N1: `read` isn't the command, or `$` is an option's value.
+            "echo read $x",
+            "$cmd read",
+            "$x",
+            "git log --grep read -- $path",
+            "npm run read -- $x",
+            "./read $f",
+            "read -r -t $timeout line",
+            "read -t ${TIMEOUT} line",
+            "read -k $n key",
+            "read -u $fd line",
+            "read -r -u \"$fd\" line",
+            "read -rd $d line",
+        ] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+        }
+        for cmd in ["set -A arr functions", "set -o functions", "set -A -o noglob arr functions", "set -o noglob -A arr functions", "read -r line", "zstyle -a ':x' y arr", "emulate zsh -co extendedglob 'echo hi'"] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+        }
+    }
+
+    /// Braces make several names, any of which may be a kill name (#782, review).
+    #[test]
+    fn braces_in_a_name_are_expanded() {
+        for cmd in ["unset kil{l,x}", "unset {kill,x}", "unfunction {a,{b,pkill}}", "unset -f k{i,o}ll", "unset 'functions[kil{l,x}]'", "alias {kill,x}=/bin/kill", "setopt braceccl; unfunction k{i}ll"] {
+            assert!(unscoped(cmd), "should refuse: {cmd}");
+        }
+        for cmd in ["unset {a,b}", "unset ski{ll,p}", "unfunction {nvm,rvm}_use"] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+        }
+    }
+
+    /// `-m` asks only when its pattern may match a kill name or a parameter that holds functions (#782).
+    #[test]
+    fn a_pattern_asks_only_when_it_may_match_loft_names() {
+        for cmd in ["unfunction -m -- '-foo'", "unfunction -m -- '-nvm_*'", "unset -m -f 'TMP_*'", "unset -m 'TMP_*'", "unset -m 'GIT_?EIL*'", "unhash -m 'xyz*'", "disable -fm 'git*'", "unfunction -m 'nvm_*'"] {
+            assert!(!unscoped(cmd), "should run: {cmd}");
+        }
+        for cmd in ["unset -m 'func*'", "unset -m '*'", "unset -m 'gali?ses'", "unset -m '[a-z]*'", "unset -m \"$P\"", "unfunction -m 'kil*'", "unfunction -m '*ll'", "disable -fm 'k(i|x)ll'", "unhash -fm 'pk*'", "unset -m '{k}ill'", "unset -m {kill,x}",
+            // A ksh glob starts with `+` (security round 1 on #789, R1).
+            "setopt kshglob; unfunction -m '+(kil)l'",
+            "setopt kshglob; unset -fm '+(kill)'",
+            "setopt kshglob; disable -fm '+(k)ill'",
+            "setopt kshglob; unhash -fm '+(?)'",
+            "setopt kshglob; unfunction -m -- '+(kil)l'",
+            "emulate ksh -c \"unfunction -m '+(kill)'\"",
+            "emulate ksh; unfunction -m '+(kill)'",
+            // extendedglob's `-#` matches nothing, so a pattern may start with `-` (security round 2 on #789, R2).
+            "setopt extendedglob; unfunction -m -- '-#kill'",
+            "setopt extendedglob; unfunction -m - '-#kill'",
+            "setopt extendedglob; unfunction -m x '-#kill'",
+            "setopt extendedglob; unfunction -m -- '-(#c0)kill'",
+            "setopt extendedglob; unfunction -m -- '-(#c0,1)kill'",
+            "setopt extendedglob; unfunction -m -- '-#*'",
+            "setopt extendedglob; unset -fm -- '-#kill'",
+            "setopt extendedglob; unset -m -- '-#functions'",
+            "setopt extendedglob; unset -m x '-#functions'",
+            "setopt extendedglob; disable -fm -- '-#kill'",
+            "setopt extendedglob; disable -fm x '-#pkill'",
+            "setopt extendedglob; unhash -fm -- '-#k*'",
+            "setopt extendedglob; unhash -fm x '-#kill'",
+            "emulate zsh -o extendedglob -c \"unfunction -m -- '-#kill'\""] {
             assert!(unscoped(cmd), "should refuse: {cmd}");
         }
     }

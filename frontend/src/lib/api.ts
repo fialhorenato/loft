@@ -618,8 +618,8 @@ export type CleanItem = {
   ticked: boolean;
   blocked: string;
   opens: boolean;
-  /** A clone or worktree the listing's git check found safe. */
-  checked: boolean;
+  /** Sent with `defer=1`: locked ("Checking git…") until `cleanCheck` says safe; the table asks for it. */
+  to_check?: boolean;
   /** Locked because the git check couldn't tell ("Can't confirm…", "Can't check…"), not for work it found. */
   doubt: boolean;
   /** A clone or worktree kept only by these ignored files that aren't build output: it offers Delete anyway. */
@@ -887,7 +887,7 @@ export const api = {
   backups: () => req<BackupStatus>("GET", "/backups"),
   workspaces: () => req<WorkspaceSizes>("GET", "/workspaces"),
   /** What Clean on one agent, or Clean all, lists: each workspace's top-level items. */
-  cleanPreview: (agent?: string) => req<{ items: CleanItem[] }>("GET", agent ? `/workspaces/clean/preview?agent=${encodeURIComponent(agent)}` : "/workspaces/clean/preview"),
+  cleanPreview: (agent?: string) => req<{ items: CleanItem[] }>("GET", agent ? `/workspaces/clean/preview?defer=1&agent=${encodeURIComponent(agent)}` : "/workspaces/clean/preview?defer=1"),
   /** The folders in `rel` inside one of the agent's main clones. */
   cleanFolders: (agent: string, rel: string) => req<{ items: CleanItem[] }>("GET", `/workspaces/clean/folders?agent=${encodeURIComponent(agent)}&rel=${encodeURIComponent(rel)}`),
   /** Runs Clean's read-only git check in one of the agent's clones or worktrees; only on the user's click. */

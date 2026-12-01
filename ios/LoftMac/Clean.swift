@@ -3,7 +3,7 @@ import LoftKit
 import SwiftUI
 
 /// Settings › Disk › Check space: every agent's workspace items in one table, to filter, sort and tick what goes. A
-/// main clone opens to its folders one level at a time; a clone's git can be checked on a click; an idle agent's
+/// main clone opens to its folders one level at a time; each clone's git is checked as the table shows, and again on a click; an idle agent's
 /// leftover processes and Stop them sit before its first row. Delete selected shows each removal as it happens, then
 /// the summary. Opened on a log, it shows that one.
 struct CleanSheet: View {
@@ -32,7 +32,8 @@ struct CleanSheet: View {
     @State private var log: CleanLog?
     @State private var error: String?
     @State private var copied = false
-    /// Git check results by path; nil while checking.
+    /// Git check results by path; nil while checking. Each clone and worktree is checked once the table shows, 4 at a
+    /// time, and can be ticked only once its check says safe.
     @State private var checks: [String: GitCheck?] = [:]
     @State private var sort: CleanSort = .size
     @State private var agentFilter = ""
@@ -68,6 +69,7 @@ struct CleanSheet: View {
             case .check: await load()
             }
         }
+        .task(id: items) { await checkOnOpen() }
     }
 
     private var title: String {
@@ -81,7 +83,8 @@ struct CleanSheet: View {
     private func load() async {
         do {
             if store.info?.supports(.leftProcesses) == true { left = (try? await store.leftRunning()) ?? [:] }
-            items = try await store.cleanPreview(agentId: nil)
+            // Clones come unchecked ("Checking git…"); `checkOnOpen` checks each.
+            items = CleanItem.unlockingToCheck(try await store.cleanPreview(agentId: nil))
             ticked = []
             inside = [:]
             error = nil
@@ -183,15 +186,19 @@ struct CleanSheet: View {
         })
     }
 
-    private func row(_ i: CleanItem, depth: Int) -> some View {
-        let status = i.status
+    private func row(_ item: CleanItem, depth: Int) -> some View {
+        let check = checks[item.path] ?? nil
+        // A main clone found safe is deletable, as the preview leaves it without `defer`.
+        let i = item.afterCheck(check)
+        let status = i.status(checking: checks[i.path] != nil && check == nil, check: check)
+        let unsafe = status.locked || check.map { $0.state != "safe" } == true
         return HStack(alignment: .top, spacing: 10) {
             Text(depth == 0 ? name(i.agent) : "").foregroundStyle(.secondary).frame(width: 130, alignment: .leading).lineLimit(1)
             HStack(alignment: .top, spacing: 6) {
                 Toggle("", isOn: Binding(get: { ticked.contains(i.path) }, set: { on in if on { ticked.insert(i.path) } else { ticked.remove(i.path) } }))
                     .toggleStyle(.checkbox)
                     .labelsHidden()
-                    .disabled(status.locked || log != nil)
+                    .disabled(!i.tickable(after: check) || log != nil)
                     .accessibilityLabel("Select \(name(i.agent)) \(i.rel)")
                     .accessibilityIdentifier("tick-\(i.rel)")
                 if i.opens {
@@ -216,7 +223,7 @@ struct CleanSheet: View {
             Text(bytesText(i.bytes)).monospacedDigit().frame(width: 80, alignment: .trailing)
             Text(i.changed.shortAgo).foregroundStyle(.secondary).frame(width: 70, alignment: .leading)
             VStack(alignment: .leading, spacing: 2) {
-                Text(status.text).foregroundStyle(status.locked ? Theme.attentionInk : Theme.working).lineLimit(3)
+                Text(status.text).foregroundStyle(unsafe ? Theme.attentionInk : i.tickable(after: check) ? Theme.working : Color.secondary).lineLimit(3)
                 if !status.locked, !i.label.isEmpty { Text(i.label).font(.caption).foregroundStyle(.secondary) }
             }
             .frame(width: 180, alignment: .leading)
@@ -241,15 +248,32 @@ struct CleanSheet: View {
         }
     }
 
-    private func check(_ i: CleanItem) {
-        checks[i.path] = .some(nil)
-        Task {
-            let c: GitCheck
-            do { c = try await store.cleanCheck(agentId: i.agent, rel: i.rel) } catch {
-                c = GitCheck(state: "unknown", lines: ["Can't check: \(APIError.from(error).title)"])
+    /// The table comes without git (`defer=1`): checks each clone and worktree it shows, 4 at a time, each row filling in as its result arrives.
+    private func checkOnOpen() async {
+        let todo = (items ?? []).filter(\.checksOnOpen)
+        for i in todo { checks[i.path] = .some(nil) }
+        await withTaskGroup(of: Void.self) { g in
+            for (n, i) in todo.enumerated() {
+                if n >= 4 { await g.next() }
+                g.addTask { await runCheck(i) }
             }
-            checks[i.path] = .some(c)
         }
+    }
+
+    private func check(_ i: CleanItem) {
+        Task { await runCheck(i) }
+    }
+
+    private func runCheck(_ i: CleanItem) async {
+        checks[i.path] = .some(nil)
+        let c: GitCheck
+        do { c = try await store.cleanCheck(agentId: i.agent, rel: i.rel) } catch {
+            if Task.isCancelled { return }
+            c = GitCheck(state: "unknown", lines: ["Can't check: \(APIError.from(error).title)"])
+        }
+        checks[i.path] = .some(c)
+        // A safe check only unlocks the row (git-ignored files like `.env` go with a clone); any other result unticks it.
+        if c.state != "safe" { ticked.remove(i.path) }
     }
 
     private func open(_ i: CleanItem) {
