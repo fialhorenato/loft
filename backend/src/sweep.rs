@@ -301,37 +301,28 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
 /// How many git checks run at once.
 const CHECKS_AT_ONCE: usize = 4;
 
-/// `items` with the git check run on each clone and worktree of an agent that isn't working, and on each `scratch/`
-/// entry that holds git repos: a safe one can be ticked, any other is locked with what the check found. This is the user's Check space click, so git runs.
+/// `items` with the git check run on each `scratch/` entry that holds git repos: a safe one can be ticked, any other
+/// is locked with what the check found. A clone or worktree isn't checked here, as there may be dozens and a check
+/// takes seconds: the list comes first and the client asks `POST /api/workspaces/clean/check` for each.
 async fn git_checked(state: &AppState, items: Vec<Item>) -> Vec<Item> {
-    let projects = projects(state);
     let storage = state.cfg.storage_dir.clone();
     let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE));
     let mut set = tokio::task::JoinSet::new();
     for (n, i) in items.iter().enumerate() {
-        let scratch = i.scratch_git.then(|| i.rel.strip_prefix("scratch/").unwrap_or_default().to_string());
-        if scratch.is_none() && (!matches!(i.kind, "clone" | "worktree") || !i.blocked.is_empty()) {
-            continue;
-        }
-        let (storage, agent, name, projects, gate) = (storage.clone(), i.agent.clone(), i.name.clone(), projects.get(&i.agent).cloned().unwrap_or_default(), gate.clone());
+        let Some(entry) = i.scratch_git.then(|| i.rel.strip_prefix("scratch/").unwrap_or_default().to_string()) else { continue };
+        let (storage, agent, gate) = (storage.clone(), i.agent.clone(), gate.clone());
         set.spawn(async move {
             let _turn = gate.acquire().await;
-            let c = match scratch {
-                Some(entry) => crate::git_check::scratch(&storage, &agent, &entry).await,
-                None => crate::git_check::run(&storage, &agent, &name, &projects).await,
-            };
-            (n, c)
+            (n, crate::git_check::scratch(&storage, &agent, &entry).await)
         });
     }
     let mut items = items;
     while let Some(Ok((n, c))) = set.join_next().await {
         let i = &mut items[n];
         i.warning.clear();
-        if i.scratch_git && c.state == "safe" {
+        if c.state == "safe" {
             // `ticketed` then ticks it by its ticket, as any other scratch entry.
             (i.blocked, i.note, i.ticked) = (String::new(), c.lines.join(" · "), true);
-        } else if c.state == "safe" {
-            (i.label, i.note) = (String::new(), c.lines.join(" · "));
         } else {
             (i.blocked, i.note, i.ticked) = (c.lines.join(" · "), String::new(), false);
         }
@@ -559,6 +550,10 @@ pub fn listing(storage: &Path, only: Option<&str>, projects: &dyn Fn(&str) -> Ve
                 }
                 if working {
                     (i.blocked, i.ticked) = ("Working".into(), false);
+                }
+                // A clone or worktree is ticked only once its git check finds it safe.
+                if matches!(i.kind, "clone" | "worktree") {
+                    i.ticked = false;
                 }
                 i
             })
@@ -1797,6 +1792,12 @@ mod tests {
         l.items
     }
 
+    /// What `POST /api/workspaces/clean/check` answers for `rel` of the agent.
+    async fn checked(st: &AppState, agent: &str, rel: &str) -> crate::git_check::GitCheck {
+        let projects = projects(st).remove(agent).unwrap_or_default();
+        crate::git_check::run(&st.cfg.storage_dir, agent, rel, &projects).await
+    }
+
     async fn folders_of(st: &AppState, agent: &str, rel: &str) -> Result<Vec<Item>, axum::http::StatusCode> {
         let q: axum::http::Uri = format!("/?agent={agent}&rel={rel}").parse().unwrap();
         folders(axum::extract::State(st.clone()), axum::extract::Query::try_from_uri(&q).unwrap()).await.map(|j| j.0.items).map_err(|e| e.0)
@@ -1839,18 +1840,21 @@ mod tests {
         let kinds: Vec<_> = ["loft", "loft-old", "wt", "notes", "dev.log"].iter().map(|n| by(n).kind).collect();
         assert_eq!(kinds, ["clone", "clone", "worktree", "folder", "file"]);
         let main = by("loft");
-        assert_eq!((main.label.as_str(), main.ticked, main.opens, main.blocked.as_str()), ("main clone of loft", false, true, "Uncommitted changes (6 files)"));
+        assert_eq!((main.label.as_str(), main.ticked, main.opens, main.blocked.as_str()), ("main clone of loft", false, true, ""));
         assert!(main.warning.is_empty() && main.note.is_empty());
         assert_eq!((by("notes").label.as_str(), by("notes").ticked), ("reports and notes", false));
         assert_eq!((by("uploads").label.as_str(), by("uploads").ticked), ("chat attachments", false));
-        // Everything else starts ticked; the git check locks the other clones and the worktree.
+        // Everything else starts ticked. Git isn't run on a clone or worktree here: the client asks Check for each.
         for n in [".cargo-build", "dev.log"] {
             assert!(by(n).ticked && by(n).label.is_empty() && by(n).blocked.is_empty() && !by(n).opens, "{:?}", by(n));
         }
         // `scratch/` is listed by its entries.
         assert_eq!(by("scratch/out.json").label, "debug output");
-        assert_eq!((by("loft-old").ticked, by("loft-old").blocked.as_str()), (false, "Uncommitted changes (6 files)"));
-        assert_eq!((by("wt").ticked, by("wt").blocked.as_str()), (false, "Can't check: not a git repo"));
+        assert_eq!((by("loft-old").ticked, by("loft-old").blocked.as_str()), (false, ""));
+        assert_eq!((by("wt").ticked, by("wt").blocked.as_str()), (false, ""));
+        // The check the client asks for next finds what the listing doesn't.
+        assert_eq!(checked(&st, &a.id, "loft-old").await.lines, ["Uncommitted changes (6 files)"]);
+        assert_eq!(checked(&st, &a.id, "wt").await.lines, ["Can't check: not a git repo"]);
         // Size, last change (the newest file), path and command.
         let log = by("dev.log");
         assert!(log.bytes >= 5000 && log.path == ws.join("dev.log") && log.rel == "dev.log", "{log:?}");
@@ -1879,7 +1883,6 @@ mod tests {
         for n in ["api", "api-old", "wt1895"] {
             let i = by(n);
             assert_eq!((i.label.as_str(), i.ticked, i.blocked.as_str(), i.opens), ("agent has no project: can't tell its main clone", false, i.blocked.as_str(), false), "{i:?}");
-            assert!(!i.blocked.is_empty(), "{i:?}");
         }
         assert!(by("scratch/out.json").ticked);
         // Its changes aren't pushed: it stays, and the log says why.
@@ -3038,19 +3041,20 @@ mod tests {
         commit_in(&ws.join("wt"), "only-here.txt");
         let items = preview_of(&st, Some(&a.id)).await;
         let by = |n: &str| items.iter().find(|i| i.rel == n).unwrap_or_else(|| panic!("no {n}")).clone();
-        assert_eq!(by("loft").blocked, "Has worktrees: delete them first");
-        assert_eq!(by("wt").blocked, "1 commit not pushed (detached HEAD)");
+        assert_eq!(checked(&st, &a.id, "loft").await.lines, ["Has worktrees: delete them first"]);
+        assert_eq!(checked(&st, &a.id, "wt").await.lines, ["1 commit not pushed (detached HEAD)"]);
+        assert!(by("loft").blocked.is_empty() && by("wt").blocked.is_empty(), "the listing runs no git on them");
         let l = clean_paths(&st, Some(&a.id), vec![ws.join("loft")]).await;
         assert_eq!(l.removed, 0);
         assert!(ws.join("loft/.git").exists());
         git(&ws.join("wt"), &["log", "-1"]);
         // Once the worktree is gone, the clone is safe again.
         git(&loft, &["worktree", "remove", "--force", "../wt"]);
-        assert_eq!(preview_of(&st, Some(&a.id)).await.iter().find(|i| i.rel == "loft").unwrap().blocked, "");
+        assert_eq!(checked(&st, &a.id, "loft").await.state, "safe");
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_listing_runs_the_git_check_on_every_clone_and_locks_the_unsafe_ones_with_the_reason() {
+    async fn the_check_of_each_clone_says_which_are_unsafe_and_why_while_the_listing_runs_no_git() {
         let st = crate::tasks::tests::state();
         let (a, ws, origin) = pushed_workspace(&st);
         pushed_clone(&ws, &origin, "loft");
@@ -3070,14 +3074,15 @@ mod tests {
         let items = preview_of(&st, Some(&a.id)).await;
         let by = |n: &str| items.iter().find(|i| i.name == n).unwrap();
         let main = by("loft");
-        assert_eq!((main.label.as_str(), main.blocked.as_str(), main.opens), ("", "", true), "{main:?}");
-        assert_eq!(main.note, "Clean, all pushed: safe to delete · the agent clones it again on its next ticket");
-        assert_eq!(by("dirty").blocked, "Uncommitted changes (1 file)");
-        assert_eq!(by("ahead").blocked, "1 commit not pushed (main)");
-        assert_eq!(by("stash").blocked, "Stashed changes");
-        assert_eq!(by("detached").blocked, "1 commit not pushed (detached HEAD)");
-        assert!(by("refused").blocked.starts_with("Can't check: "), "{:?}", by("refused").blocked);
-        assert!(items.iter().all(|i| i.name != ".git"));
+        assert_eq!((main.label.as_str(), main.opens), ("main clone of loft", true), "{main:?}");
+        assert!(items.iter().all(|i| i.blocked.is_empty() && i.note.is_empty() && i.name != ".git"), "no git ran: {items:?}");
+        let c = checked(&st, &a.id, "loft").await;
+        assert_eq!((c.state, c.lines.join(" · ")), ("safe", "Clean, all pushed: safe to delete · the agent clones it again on its next ticket".into()));
+        assert_eq!(checked(&st, &a.id, "dirty").await.lines, ["Uncommitted changes (1 file)"]);
+        assert_eq!(checked(&st, &a.id, "ahead").await.lines, ["1 commit not pushed (main)"]);
+        assert_eq!(checked(&st, &a.id, "stash").await.lines, ["Stashed changes"]);
+        assert_eq!(checked(&st, &a.id, "detached").await.lines, ["1 commit not pushed (detached HEAD)"]);
+        assert!(checked(&st, &a.id, "refused").await.lines[0].starts_with("Can't check: "));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3102,7 +3107,7 @@ mod tests {
         let loft = pushed_clone(&ws, &origin, "loft");
         let items = preview_of(&st, Some(&a.id)).await;
         let main = items.iter().find(|i| i.name == "loft").unwrap();
-        assert!(main.blocked.is_empty() && main.label.is_empty());
+        assert!(main.blocked.is_empty());
         commit_in(&loft, "new.txt");
         let l = clean_paths(&st, Some(&a.id), vec![main.path.clone()]).await;
         assert_eq!((l.removed, l.skipped.len()), (0, 1), "{l:?}");
