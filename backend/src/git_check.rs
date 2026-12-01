@@ -62,8 +62,13 @@ fn unknown(why: &str) -> GitCheck {
     GitCheck { state: "unknown", lines: vec![format!("Can't check: {why}")] }
 }
 
+/// How many `POST /api/workspaces/clean/check` run at once, whoever asks: the rest wait their turn.
+const CHECKS_AT_ONCE: usize = 4;
+static CHECK_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(CHECKS_AT_ONCE);
+
 /// `POST /api/workspaces/clean/check`: checks one clone or worktree. Never ticks anything.
 pub async fn check(axum::extract::State(state): axum::extract::State<AppState>, axum::Json(b): axum::Json<CheckBody>) -> axum::Json<GitCheck> {
+    let _turn = CHECK_GATE.acquire().await;
     if state.rt.lock().unwrap().running.contains_key(&b.agent) {
         return axum::Json(unknown("the agent is working"));
     }
@@ -308,9 +313,9 @@ fn place(storage: &Path, agent: &str, rel: &str) -> Result<(PathBuf, PathBuf), &
     Ok((ws, repo))
 }
 
-/// One plain name: no path, no control character.
+/// One plain name: no path (`/`, `\`), no drive or pathspec colon, no control character.
 fn plain(s: &str) -> bool {
-    !s.is_empty() && s != "." && s != ".." && !s.contains('/') && !s.contains(char::is_control)
+    !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\', ':']) && !s.contains(char::is_control)
 }
 
 /// The `scratch/<name>` entry of the agent's workspace: in a real `scratch/` folder, spelled as on disk, not a
@@ -1131,5 +1136,26 @@ node_modules
         assert!(keys("[core]\n\tbare = false \\\n").is_none());
         assert!(keys("bare = false\n").is_none(), "a key before any section");
         assert!(keys("[core]\n\tbare! = false\n").is_none());
+    }
+
+    #[test]
+    fn a_name_with_a_backslash_or_a_colon_is_not_plain() {
+        assert!(plain("loft") && plain("my repo") && plain("a.b-c_d"));
+        for bad in ["a\\b", "C:", "a:b", "a/b", "..", "", "a\nb"] {
+            assert!(!plain(bad), "{bad:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn at_most_four_checks_run_at_once_and_the_rest_wait() {
+        let st = crate::tasks::tests::state();
+        let held: Vec<_> = futures::future::join_all((0..CHECKS_AT_ONCE).map(|_| CHECK_GATE.acquire())).await;
+        let body = || axum::Json(CheckBody { agent: "a".into(), rel: "loft".into() });
+        let mut fifth = Box::pin(check(axum::extract::State(st.clone()), body()));
+        let waiting = tokio::time::timeout(std::time::Duration::from_millis(200), &mut fifth).await;
+        assert!(waiting.is_err(), "a fifth check ran while four held the gate");
+        drop(held);
+        let done = tokio::time::timeout(std::time::Duration::from_secs(10), fifth).await;
+        assert!(done.is_ok(), "it runs once a turn frees up");
     }
 }

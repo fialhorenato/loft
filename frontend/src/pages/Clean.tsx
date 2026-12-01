@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import { ArrowDown, ArrowUp, ChevronRight, Loader2, TriangleAlert } from "lucide-react";
 import { api, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type WorkspaceSizes } from "../lib/api";
 import { fmtDuration } from "../lib/time";
-import { canCheck, cleanState, unlockToCheck, cleanType, cx, filterClean, fmtBytes, chosenRows, gitCheckText, inBatches, initialTicks, reasonLines, selectable, sortClean, ticksAfter, type CleanFilter, type CleanSort } from "../lib/format";
+import { canCheck, cleanState, unlockToCheck, cleanType, cx, filterClean, fmtBytes, chosenRows, gitCheckText, inBatches, initialTicks, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/format";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { errorText, useAction } from "../lib/useAction";
@@ -143,8 +143,8 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
       c = { state: "unknown", lines: [`Can't check: ${errorText(e)}`] };
     }
     setChecks((cur) => new Map(cur).set(i.path, c));
-    // A clean check ticks the row; any other result unticks it.
-    onTick([i.path], ticksAfter(c));
+    // A safe clone stays unticked: the user ticks it, or Select all does.
+    onTick([i.path], false);
   };
   // The table comes first, without any git: each clone then shows "Checking git…" until its result arrives.
   useEffect(() => {
@@ -186,7 +186,7 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
           <td className="hidden px-2 py-1.5 text-fg-2 sm:table-cell">{depth === 0 ? name(i.agent) : ""}</td>
           <td className="px-2 py-1.5 max-sm:block">
             <div className="flex items-start gap-2" style={{ paddingLeft: depth * 18 }}>
-              <input type="checkbox" className="mt-1 shrink-0" aria-label={`Select ${name(i.agent)} ${i.rel}`} checked={on} disabled={status.locked || busy || checked === null} onChange={(e) => toggle(i.path, e.target.checked)} />
+              <input type="checkbox" className="mt-1 shrink-0" aria-label={`Select ${name(i.agent)} ${i.rel}`} checked={on} disabled={status.locked || busy || !tickable(i, checked)} onChange={(e) => toggle(i.path, e.target.checked)} />
               <span className="min-w-0">
                 <span className="flex items-center gap-1">
                   {i.opens && (

@@ -1,7 +1,7 @@
 // Run with `pnpm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chosenRows, ticksAfter, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, gitCheckText, oneLine, shownCommand } from "../src/lib/format.ts";
+import { chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, gitCheckText, oneLine, shownCommand } from "../src/lib/format.ts";
 
 const item = (o: Partial<{ label: string; blocked: string; opens: boolean; ticked: boolean; to_check: boolean; path: string }> = {}) => ({
   agent: "a", path: "/s/a/loft", rel: "loft", name: "loft", kind: "clone" as const, bytes: 1, changed: "", command: "rm -rf /s/a/loft",
@@ -98,7 +98,9 @@ test("a clone is Deletable only after a clean check; select all skips unchecked 
   const folder = { ...item(), path: "/s/a/out", kind: "build" as const };
   const working = { ...item(), path: "/s/b/x", blocked: "Working" };
   assert.equal(cleanState(clone, 0).text, "Check git first");
-  assert.equal(cleanState(clone, 0, { state: "unsafe", lines: [] }).text, "Check git first");
+  assert.equal(cleanState(clone, 0, null).text, "Checking git…");
+  assert.equal(cleanState(clone, 0, { state: "unsafe", lines: ["1 commit not pushed (main)", "Stashed changes"] }).text, "1 commit not pushed (main) · Stashed changes");
+  assert.equal(cleanState(clone, 0, { state: "unknown", lines: ["Can't check: x"] }).text, "Can't check: x");
   assert.equal(cleanState(clone, 0, { state: "safe", lines: [] }).text, "Deletable · checked");
   assert.equal(cleanState(folder, 0).text, "Deletable");
   const checks = new Map<string, any>();
@@ -127,10 +129,15 @@ test("Clean starts with the rows the API ticks, but not clones, locked rows or w
   assert.deepEqual([...initialTicks([out, open, clone, working])], ["/s/a/dev.log"]);
 });
 
-test("only a safe check leaves a row ticked, so a re-check that finds trouble unticks it", () => {
-  assert.equal(ticksAfter({ state: "safe", lines: [] }), true);
-  assert.equal(ticksAfter({ state: "unsafe", lines: [] }), false);
-  assert.equal(ticksAfter({ state: "unknown", lines: [] }), false);
+test("a clone's checkbox works only after a safe check: not before, while it runs, or when unsafe", () => {
+  const clone = item({});
+  const folder = { ...item(), path: "/s/a/out", kind: "build" as const };
+  assert.equal(tickable(clone, undefined), false);
+  assert.equal(tickable(clone, null), false);
+  assert.equal(tickable(clone, { state: "unsafe", lines: [] }), false);
+  assert.equal(tickable(clone, { state: "unknown", lines: [] }), false);
+  assert.equal(tickable(clone, { state: "safe", lines: [] }), true);
+  assert.equal(tickable(folder, undefined), true);
 });
 
 test("Delete selected takes only ticked rows the filters show, folders opened inside them included", () => {
