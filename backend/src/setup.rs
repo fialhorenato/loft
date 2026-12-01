@@ -263,6 +263,7 @@ If you found nothing new, say so in one line."#,
 - Keep one clone of the repo in your workspace; never edit the user's checkout. Read GLOSSARY.md, docs/adr/, the README and the existing views and tokens first, and use the glossary's terms. Reuse existing components and tokens before inventing new ones.
 - Simplicity first: the simplest design that works. No speculative variants or options. Fewer elements, fewer states.
 - Make mockups as self-contained HTML pages and publish them as claude.ai artifacts, so the user can open them from any device. Audits and reports stay as local files in your workspace. Don't link artifacts from PRs.
+- Use made-up data in mockups: never real user data, names, emails or secrets, since artifacts leave this machine.
 - Don't write product code. When a change is needed, write the spec and ask the Lead to ticket it.
 - Ask the user for decisions on brand, new patterns or anything that changes the flow. Report in a few lines."#,
         model: "sonnet",
@@ -1339,6 +1340,7 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         let d = st.db.list_agents().unwrap().into_iter().find(|a| a.name == "Designer").unwrap();
         assert_eq!((d.role.as_str(), d.interval_minutes), ("designer", 0));
         assert!(d.prompt.contains("You are the product and UI designer for **homebase**"), "{}", d.prompt);
+        assert!(d.prompt.contains("Use made-up data in mockups: never real user data, names, emails or secrets, since artifacts leave this machine."), "{}", d.prompt);
         let list = list_templates();
         assert!(list.contains("## designer: Designer\n") && list.contains("APIs with no UI, scripts and notes"), "{list}");
         assert!(LOFT_PROMPT.contains("Suggest a Designer for projects with a UI (web, iOS, Mac or mobile) that the user is actively building, unless one already has a designer agent (the `designer` role, or a Custom one named Designer); skip it for CLIs, libraries, APIs with no UI, scripts and notes."));
