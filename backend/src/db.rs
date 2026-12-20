@@ -1085,6 +1085,9 @@ CREATE TABLE IF NOT EXISTS permissions (
     data TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+-- The newest-first lists read these indexes instead of sorting (#1269). DESC keeps rows with equal keys in the
+-- order they were added, as the sort did.
+CREATE INDEX IF NOT EXISTS permissions_created ON permissions(created_at DESC);
 CREATE TABLE IF NOT EXISTS pull_requests (
     id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL,
@@ -1094,11 +1097,14 @@ CREATE TABLE IF NOT EXISTS pull_requests (
     created_at TEXT NOT NULL,
     UNIQUE(agent_id, slug, number)
 );
+CREATE INDEX IF NOT EXISTS pull_requests_created ON pull_requests(created_at DESC);
+CREATE INDEX IF NOT EXISTS pull_requests_number ON pull_requests(slug, number, created_at DESC);
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     data TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS tasks_created ON tasks(created_at DESC);
 CREATE TABLE IF NOT EXISTS grill_sessions (
     id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL,
@@ -1148,6 +1154,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
     data TEXT NOT NULL,
     PRIMARY KEY(repo, spec)
 );
+CREATE INDEX IF NOT EXISTS deliveries_spec ON deliveries(spec DESC);
 CREATE TABLE IF NOT EXISTS pending_fyis (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     agent_id TEXT NOT NULL,
@@ -1523,6 +1530,8 @@ impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Sorts too big for the page cache stay in memory: on disk they wrote hundreds of GB a day of temp files (#1269).
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.execute_batch(SCHEMA)?;
         // It holds chats and device tokens: owner-only, with the -wal and -shm SQLite keeps beside it.
         for ext in ["", "-wal", "-shm"] {
@@ -3260,6 +3269,19 @@ impl Db {
         Ok(data.map(|d| serde_json::from_str(&d)).transpose()?)
     }
 
+    /// The newest PR card of `slug`#`number`, whichever agent tracks it.
+    pub fn pull_request_by_number(&self, slug: &str, number: i64) -> Result<Option<PullRequest>> {
+        let c = self.0.lock().unwrap();
+        let data: Option<String> = c
+            .query_row(
+                "SELECT data FROM pull_requests WHERE slug = ?1 AND number = ?2 ORDER BY created_at DESC LIMIT 1",
+                params![slug, number],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(data.map(|d| serde_json::from_str(&d)).transpose()?)
+    }
+
     pub fn list_pull_requests(&self, agent_id: Option<&str>) -> Result<Vec<PullRequest>> {
         let c = self.0.lock().unwrap();
         let mut st = c.prepare(
@@ -3436,6 +3458,61 @@ mod tests {
             "session_id": null, "last_run_at": null, "last_run_ended_at": null, "next_run_at": null, "total_cost_usd": 0.0, "created_at": now(),
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn big_lists_sort_by_index_and_temp_stays_in_memory_on_an_older_database() {
+        let path = crate::testdir::for_this_test("sort-indexes").join("sort-indexes.db");
+        {
+            // A database from before the indexes: opening it adds them.
+            let db = Db::open(&path).unwrap();
+            db.0.lock()
+                .unwrap()
+                .execute_batch("DROP INDEX IF EXISTS pull_requests_created; DROP INDEX IF EXISTS pull_requests_number; DROP INDEX IF EXISTS tasks_created; DROP INDEX IF EXISTS deliveries_spec; DROP INDEX IF EXISTS permissions_created;")
+                .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let c = db.0.lock().unwrap();
+        let plan = |sql: &str| {
+            let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            st.query_map([], |r| r.get::<_, String>(3)).unwrap().map(|r| r.unwrap()).collect::<Vec<_>>().join("; ")
+        };
+        for sql in [
+            "SELECT data FROM pull_requests WHERE (NULL IS NULL OR agent_id = NULL) ORDER BY created_at DESC",
+            "SELECT data FROM pull_requests WHERE ('a' IS NULL OR agent_id = 'a') ORDER BY created_at DESC",
+            "SELECT data FROM pull_requests WHERE slug = 'o/r' AND number = 1 ORDER BY created_at DESC LIMIT 1",
+            "SELECT data FROM tasks ORDER BY created_at DESC",
+            "SELECT data FROM deliveries ORDER BY spec DESC",
+            "SELECT data FROM permissions WHERE (NULL IS NULL OR agent_id = NULL) ORDER BY created_at DESC LIMIT 200",
+        ] {
+            let p = plan(sql);
+            assert!(p.contains("USING INDEX") && !p.contains("TEMP B-TREE"), "{sql}: {p}");
+        }
+        // 2 = MEMORY: a sort or index too big for the page cache never goes to an etilqs_* file.
+        assert_eq!(c.pragma_query_value(None, "temp_store", |r| r.get::<_, i64>(0)).unwrap(), 2);
+        drop(c);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_pr_by_number_is_the_newest_card_of_that_repo_and_number() {
+        let path = crate::testdir::for_this_test("pr-by-number").join("pr-by-number.db");
+        let db = Db::open(&path).unwrap();
+        let pr = |id: &str, agent: &str, slug: &str, number: i64, at: &str| PullRequest { id: id.into(), agent_id: agent.into(), slug: slug.into(), number, created_at: at.into(), ..Default::default() };
+        for p in [
+            pr("old", "a", "o/r", 7, "2026-12-01T00:00:00Z"),
+            pr("new", "b", "o/r", 7, "2026-12-02T00:00:00Z"),
+            pr("other-number", "a", "o/r", 8, "2026-12-03T00:00:00Z"),
+            pr("other-repo", "a", "o/x", 7, "2026-12-04T00:00:00Z"),
+        ] {
+            db.save_pull_request(&p).unwrap();
+        }
+        assert_eq!(db.pull_request_by_number("o/r", 7).unwrap().map(|p| p.id).as_deref(), Some("new"));
+        assert_eq!(db.pull_request_by_number("o/x", 7).unwrap().map(|p| p.id).as_deref(), Some("other-repo"));
+        assert!(db.pull_request_by_number("o/r", 9).unwrap().is_none());
+        assert!(db.pull_request_by_number("o/y", 7).unwrap().is_none());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
