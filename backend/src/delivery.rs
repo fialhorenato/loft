@@ -19,7 +19,7 @@ use crate::sys::Canonical;
 /// opened before a Dev was assigned, which is the same team.
 pub async fn track_pr(state: &AppState, d: &Delivery) {
     let Some(pr) = d.pr else { return };
-    if let Some(known) = state.db.list_pull_requests(None).ok().and_then(|ps| ps.into_iter().find(|p| p.slug == d.repo && p.number == pr)) {
+    if let Ok(Some(known)) = state.db.pull_request_by_number(&d.repo, pr) {
         let _ = crate::prs::refresh(state, &known.id).await;
         return;
     }
@@ -2854,7 +2854,7 @@ fn refuse_paused(d: &Delivery) -> Result<(), String> {
 /// The PR Loft tracks for the Delivery, if it has one on GitHub.
 fn tracked_pr(state: &AppState, d: &Delivery) -> Option<crate::db::PullRequest> {
     let n = d.pr.filter(|_| !d.local)?;
-    state.db.list_pull_requests(None).ok()?.into_iter().find(|p| p.slug == d.repo && p.number == n)
+    state.db.pull_request_by_number(&d.repo, n).ok()?
 }
 
 /// The branch the Delivery's PR merges into, once Loft has read it.
