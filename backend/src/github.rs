@@ -204,10 +204,10 @@ pub async fn get_if_changed(state: &AppState, path: &str, etag: Option<&str>) ->
     exchange(state, reqwest::Method::GET, path, None, etag).await
 }
 
-/// GitHub said the thing isn't there (404) or is gone for good (410).
+/// GitHub said the thing isn't there (404), is gone for good (410) or is blocked by law (451, a takedown).
 pub fn is_gone(e: &anyhow::Error) -> bool {
     let m = e.to_string();
-    m.starts_with("GitHub 404") || m.starts_with("GitHub 410")
+    m.starts_with("GitHub 404") || m.starts_with("GitHub 410") || m.starts_with("GitHub 451")
 }
 
 async fn exchange(state: &AppState, method: reqwest::Method, path: &str, body: Option<Value>, etag: Option<&str>) -> Result<Option<(Value, Option<String>)>> {

@@ -468,6 +468,7 @@ pub(crate) async fn follow(state: &AppState, now: DateTime<Utc>) {
         if due(state, &repo)
             && let Err(e) = read_repo(state, &repo, now).await
             && !crate::github::is_paused(&e)
+            && !crate::github::is_gone(&e)
         {
             tracing::warn!("actions: {repo}: {e}");
         }
@@ -1262,6 +1263,60 @@ mod tests {
         let mut a = accounts(st).remove(org).unwrap_or_default();
         a.public_at = (now - chrono::Duration::hours(META_HOURS)).to_rfc3339();
         save_account(st, org, &a);
+    }
+
+    /// Collects what `tracing` logs on this thread.
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Log {
+        type Writer = Log;
+        fn make_writer(&'a self) -> Log {
+            self.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repo_blocked_with_451_is_skipped_without_a_warning_and_the_others_are_still_read() {
+        let st = crate::tasks::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        project(&st, "blocked", Some("https://github.com/JonyPlo/monolisa-font"));
+        project(&st, "shop", Some("https://github.com/acme2/shop"));
+        fake.route("GET", "/repos/JonyPlo/monolisa-font", 451, json!({ "message": "Repository access blocked" }));
+        repo_on(&fake, "acme2/shop", true, "User", &[(1, &[600])]);
+        let log = Log::default();
+        let guard = tracing::subscriber::set_default(tracing_subscriber::fmt().with_writer(log.clone()).with_ansi(false).finish());
+        let now = Utc::now();
+        follow(&st, now).await;
+        drop(guard);
+        let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(!logged.contains("451") && !logged.contains("monolisa"), "no warning for the blocked repo: {logged}");
+        assert_eq!(repo_month(&st, "acme2/shop", &month_of(now)).map(|m| m.private), Some(true), "the other repo was read");
+
+        // Another error still warns.
+        fake.route("GET", "/repos/JonyPlo/monolisa-font", 403, json!({ "message": "Forbidden" }));
+        let log = Log::default();
+        let guard = tracing::subscriber::set_default(tracing_subscriber::fmt().with_writer(log.clone()).with_ansi(false).finish());
+        again(&st);
+        follow(&st, now).await;
+        drop(guard);
+        let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("GitHub 403"), "{logged}");
+    }
+
+    #[test]
+    fn a_451_is_gone_like_a_404_and_a_410_but_a_403_and_a_500_are_not() {
+        for (code, gone) in [(404, true), (410, true), (451, true), (403, false), (500, false), (429, false)] {
+            assert_eq!(crate::github::is_gone(&anyhow::anyhow!("GitHub {code}: x")), gone, "{code}");
+        }
     }
 
     #[tokio::test]
