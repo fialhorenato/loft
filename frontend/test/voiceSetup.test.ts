@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { sectionTitle, onVoiceChanged, VOICE_CHANGED, announced, isDownloading, isSlow, sentence, failedText, failedTitle, unavailableText, modelSize, needsSetup, timeLeft, installStep, missingTools, stillMissing, isCommand, buildReason, logTail, restartWaits, restartLine } from "../src/lib/voiceSetup.ts";
+import { onVoiceChanged, VOICE_CHANGED, announced, isDownloading, isSlow, sentence, failedText, failedTitle, modelSize, needsSetup, timeLeft, installStep, missingTools, stillMissing, isCommand, buildReason, logTail, restartWaits, restartLine } from "../src/lib/voiceSetup.ts";
 import type { UpdateStatus, VoiceEngine, VoiceStatus, Whisper } from "../src/lib/api.ts";
 
 const base = { speech: { ready: false, text: "" }, cleanup: { on_device: false, text: "" } };
@@ -61,12 +61,6 @@ test("a listener hears the voice model change until it stops", () => {
   assert.equal(n, 1);
 });
 
-test("only the voice entry follows the machine", () => {
-  assert.equal(sectionTitle("voice", "Voice on this Mac", true), "Voice on this machine");
-  assert.equal(sectionTitle("voice", "Voice on this Mac", false), "Voice on this Mac");
-  assert.equal(sectionTitle("push", "Push notifications", true), "Push notifications");
-});
-
 test("a failed download reads as two sentences, and only says it resumes when a part was kept", () => {
   assert.equal(failedText("the download stalled"), "The download stalled. Try again picks up where it stopped.");
   assert.equal(
@@ -81,9 +75,7 @@ test("a model that won't load is not called a download", () => {
   assert.match(failedText("couldn't load the voice model, so it was thrown away: oom"), /starts the download over/);
 });
 
-test("a build without the voice engine says why, as a sentence", () => {
-  assert.equal(unavailableText("voice isn't installed in this build. Run ./setup.sh"), "Voice isn't installed in this build. Run ./setup.sh.");
-  assert.equal(unavailableText(undefined), "Voice isn't installed in this build.");
+test("a build without the voice engine needs setup", () => {
   assert.equal(needsSetup({ whisper: { state: "unavailable", model: "small", models: [] } } as unknown as VoiceStatus), true);
 });
 

@@ -52,6 +52,8 @@ public enum CommandQuery {
         case resume
         case code
         case grill(String)
+        /// `/grill-ui`: a UI grill on the free topic or `#N` after it, here or on the team's Designer.
+        case grillUI(String)
         case loop(String)
         case schedule(String)
         case info(name: String, arg: String)
@@ -78,6 +80,7 @@ public enum CommandQuery {
         case "/resume": return .resume
         case "/code": return .code
         case "/grill": return .grill(rest)
+        case "/grill-ui": return .grillUI(rest)
         case "/loop": return .loop(rest)
         case "/schedule": return .schedule(rest)
         case _ where info.contains(word): return .info(name: String(word.dropFirst()), arg: rest)

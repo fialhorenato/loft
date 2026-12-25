@@ -229,7 +229,7 @@ struct VideoChip: View {
                 case .ready:
                     Text("Ready to send").font(.caption).foregroundStyle(.secondary)
                 case .failed(let why):
-                    Text(why).font(.caption).foregroundStyle(Theme.failure)
+                    Text(why).font(.caption).foregroundStyle(Theme.failureInk)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -325,9 +325,11 @@ struct ChatPhoto: View {
     }
 }
 
-/// A sent photo on black, fitted to the screen, with Done.
-private struct FullScreenPhoto: View {
+/// A sent photo (or a grill preview) on black, fitted to the screen, with Done.
+struct FullScreenPhoto: View {
     let url: URL
+    /// What it shows, in the bar: a grill preview's option.
+    var title: String? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -339,8 +341,10 @@ private struct FullScreenPhoto: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(.black)
-            .accessibilityLabel("Photo")
+            .accessibilityLabel(title ?? "Photo")
             .accessibilityIdentifier("fullScreenPhoto")
+            .navigationTitle(title ?? "")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }

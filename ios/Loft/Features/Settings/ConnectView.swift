@@ -45,7 +45,7 @@ struct ConnectView: View {
                 Section {
                     Label("Plain http isn't allowed except for a development server on this device's network. Use the https address from `tailscale serve`.", systemImage: "lock.slash")
                         .font(.footnote)
-                        .foregroundStyle(Theme.attention)
+                        .foregroundStyle(Theme.attentionInk)
                 }
             }
             Section {
@@ -63,7 +63,7 @@ struct ConnectView: View {
                 switch result {
                 case .success(let info):
                     Label("Reached Loft \(info.version ?? "")\(info.host.map { " on \($0)" } ?? "")", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(Theme.working)
+                        .foregroundStyle(Theme.workingInk)
                     if !info.supports(.tasks) {
                         Label("This server is older and doesn't support issues or the activity feed. Update Loft on the Mac for the full app.", systemImage: "info.circle")
                             .font(.footnote)
@@ -71,7 +71,7 @@ struct ConnectView: View {
                     }
                 case .failure(let e):
                     VStack(alignment: .leading, spacing: 4) {
-                        Label(e.title, systemImage: "xmark.octagon.fill").foregroundStyle(Theme.failure)
+                        Label(e.title, systemImage: "xmark.octagon.fill").foregroundStyle(Theme.failureInk)
                         Text(e.suggestion).font(.footnote).foregroundStyle(.secondary)
                     }
                 case nil:

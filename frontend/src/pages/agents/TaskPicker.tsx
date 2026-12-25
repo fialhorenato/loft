@@ -4,6 +4,7 @@ import type { Agent } from "../../lib/api";
 import { ATTACH, filterIssues, SOURCES, type Source } from "../../lib/issueFilter";
 import { Origin } from "../../components/Origin";
 import { IssueRow } from "../../components/IssueRow";
+import { ErrorLine } from "../../components/Callout";
 import { cx } from "../../lib/format";
 import { relTime } from "../../lib/time";
 import { taskStatus, toneText } from "../../lib/taskStatus";
@@ -14,7 +15,7 @@ const ORDER = ["waiting_approval", "blocked", "failed", "in_progress", "ready", 
 
 /** "Attach an issue" above the composer: Loft and GitHub issues, search (or #42), pick one with the mouse or ↑↓ + Enter, Esc closes. */
 export function TaskPicker({ agents, onPick, onClose }: { agents: Agent[]; onPick: (id: string) => void; onClose: () => void }) {
-  const all = useTasks().items;
+  const { items: all, failed } = useTasks();
   const [q, setQ] = useState("");
   const [source, setSource] = useState<Source>("all");
   const [index, setIndex] = useState(0);
@@ -60,7 +61,12 @@ export function TaskPicker({ agents, onPick, onClose }: { agents: Agent[]; onPic
         ))}
       </div>
       <div role="listbox">
-        {all === null && <div className="px-3 py-2 font-mono text-[11.5px] text-fg-3">Loading…</div>}
+        {all === null && !failed && (
+          <div className="space-y-1.5 px-3 py-2" aria-busy="true" aria-label="Loading issues">
+            {[0, 1, 2].map((i) => <div key={i} className="skeleton h-6 rounded-md" />)}
+          </div>
+        )}
+        {all === null && failed && <ErrorLine error={`Couldn't load issues: ${failed}. Close and open the picker again to retry.`} className="px-3 py-2" />}
         {all !== null && list.length === 0 && <div className="px-3 py-2 text-[12.5px] text-fg-3">No issue matches.</div>}
         {list.map((t, i) => (
           <IssueRow

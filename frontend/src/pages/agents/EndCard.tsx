@@ -1,15 +1,18 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router";
-import { CircleDot, Eraser, ExternalLink, FileText, GitBranch, GitMerge, Play, Users } from "lucide-react";
+import { CircleDot, Eraser, ExternalLink, FileText, GitBranch, GitMerge, Palette, Play, Users } from "lucide-react";
 import { cx } from "../../lib/format";
 import { teamNote } from "../../lib/teamNote";
 import { ActionButton } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
-import { startDeliveryLabel } from "../../lib/startDelivery";
+import { startDeliveryLabel, startDeliveryTitle } from "../../lib/startDelivery";
+import { endCardHeading, uiGrillHold, uiGrillStartedLabel, uiGrillState } from "../../lib/uiGrill";
+import { useServerEvents, type ServerEvent } from "../../lib/events";
 import { errorText, useAction } from "../../lib/useAction";
 import { StartWarning } from "../../components/StartWarning";
+import { DesignWait, designWaiting } from "../../components/DesignWait";
 import { WorkflowWarnings } from "../../components/WorkflowWarnings";
-import { api, type WaitsOn, type DeliveryStarted, type EndCard as Card, type CardSpec, type PlannedIssue } from "../../lib/api";
+import { api, type DesignWait as DesignWaitType, type WaitsOn, type DeliveryStarted, type EndCard as Card, type CardSpec, type PlannedIssue } from "../../lib/api";
 
 /** A published spec or ticket: a GitHub issue, or (no repo) a Loft issue, which opens here and has no number. */
 function Issue({ i, icon, inLoft }: { i: PlannedIssue; icon: React.ReactNode; inLoft: boolean }) {
@@ -37,21 +40,44 @@ function startedOf(card: Card | undefined, d: { repo: string; spec: number }): D
 type Action = ReturnType<typeof useAction>;
 type Run = (a: Action, f: () => Promise<unknown>) => Promise<unknown>;
 
-/** One published spec (or standalone ticket) with its tickets and its own Start delivery. */
-function SpecBlock({ agentId, messageId, item, busy, run, starting, merging, outcome, showRepo, note, extra }: { agentId: string; messageId: number; item: CardSpec; busy: boolean; run: Run; starting: Action; merging: Action; outcome?: DeliveryStarted | string; showRepo: boolean; note?: React.ReactNode; extra?: React.ReactNode }) {
+/** One published spec (or standalone ticket) with its tickets, its own Start delivery and, with UI tickets and a
+ *  Designer in the team, its UI grill. `entry` is its place on the card: 0 the top one, then `more`'s. */
+function SpecBlock({ agentId, messageId, entry, item, busy, run, starting, merging, grilling, outcome, showRepo, note, extra }: { agentId: string; messageId: number; entry: number; item: CardSpec; busy: boolean; run: Run; starting: Action; merging: Action; grilling: Action; outcome?: DeliveryStarted | string; showRepo: boolean; note?: React.ReactNode; extra?: React.ReactNode }) {
   const [started, setStarted] = useState<DeliveryStarted | null>(null);
+  const [grillStarted, setGrillStarted] = useState(false);
+  const uiGrill = item.ui_grill;
+  const grill = uiGrillState(uiGrill, grillStarted);
   // A plan kept in a folder with no git: Start delivery asks before setting it up.
   const [askGit, setAskGit] = useState<string | null>(null);
   const [declined, setDeclined] = useState(false);
   const delivery = item.delivery;
-  // What the spec's tickets wait on in another spec, read while it hasn't started: Start delivery warns first.
+  // What the spec's tickets wait on in another spec, read while it hasn't started: Start delivery warns first. And
+  // whether its UI grill is running: Start delivery waits for it.
   const [waits, setWaits] = useState<WaitsOn[]>([]);
+  const [hold, setHold] = useState<ReturnType<typeof uiGrillHold>>(null);
+  const [designWait, setDesignWait] = useState<DesignWaitType | null>(null);
   const [warn, setWarn] = useState(false);
-  const notStarted = !!delivery && !delivery.started && !started;
-  const reloadWaits = () => {
-    if (delivery) api.deliverySummaries().then((all) => setWaits(all.find((d) => d.repo === delivery.repo && d.spec === delivery.spec)?.waits_on ?? [])).catch(() => {});
-  };
-  useEffect(reloadWaits, [delivery?.repo, delivery?.spec, notStarted]);
+  // Started somewhere else (the issue page, the Designer's card, another device): the summary says so, and the card
+  // stops reading it.
+  const [underWay, setUnderWay] = useState(false);
+  const notStarted = !!delivery && !delivery.started && !started && !underWay;
+  const reloadWaits = useCallback(() => {
+    if (!delivery) return;
+    api.deliverySummaries().then((all) => {
+      const d = all.find((d) => d.repo === delivery.repo && d.spec === delivery.spec);
+      setWaits(d?.waits_on ?? []);
+      setHold(uiGrillHold(d));
+      setDesignWait(d?.design_wait ?? null);
+      if (d?.started) setUnderWay(true);
+    }).catch(() => {});
+  }, [delivery?.repo, delivery?.spec]);
+  useEffect(() => {
+    if (notStarted) reloadWaits();
+  }, [reloadWaits, notStarted, grillStarted]);
+  // A UI grill that starts or ends changes the Delivery: read it again.
+  useServerEvents(useCallback((e: ServerEvent) => {
+    if (notStarted && ((e.type === "delivery" && e.repo === delivery?.repo && e.spec === delivery?.spec) || e.type === "resync")) reloadWaits();
+  }, [notStarted, delivery?.repo, delivery?.spec, reloadWaits]));
   const start = (initGit: boolean) =>
     run(starting, async () => {
       setWarn(false);
@@ -98,6 +124,7 @@ function SpecBlock({ agentId, messageId, item, busy, run, starting, merging, out
       {declined && !askGit && !startedOn && <div className="mt-3 text-[12px] text-fg-3">Nothing was set up: the plan stays as Loft issues.</div>}
       {item.workflows && <WorkflowWarnings check={item.workflows} className="mt-3" />}
       {note}
+      {delivery && !startedOn && designWait && <DesignWait wait={designWait} spec={item.repo ? delivery.spec : null} started={false} showButton={!uiGrill} className="mt-3" />}
       {warn && !startedOn && waits.length > 0 && <StartWarning waits={waits} onStart={() => start(false)} startPending={starting.busy} onCancel={() => setWarn(false)} onStarted={reloadWaits} />}
       <div className="mt-3 flex flex-wrap items-center gap-2">
         {delivery && !startedOn && !askGit && (
@@ -106,16 +133,21 @@ function SpecBlock({ agentId, messageId, item, busy, run, starting, merging, out
             icon={<Play className="size-3.5" />}
             pending={starting.busy}
             pendingLabel={startDeliveryLabel(true)}
-            disabled={busy}
-            title={delivery.standalone ? `Opens #${delivery.spec}'s branch and draft PR and starts it on the team's Dev.` : `Starts spec #${delivery.spec}'s first ready ticket on the team's Dev.`}
+            disabled={busy || !!hold}
+            title={hold?.title ?? startDeliveryTitle(delivery, item.tickets[0]?.title)}
             onClick={() => (waits.length ? setWarn(true) : start(false))}
           >
             {startDeliveryLabel(false)}
           </ActionButton>
         )}
+        {delivery && !startedOn && hold && (
+          <Link to={`/agents/${hold.agent_id}`} title={hold.title} className="font-mono text-[11.5px] text-accent hover:underline" data-ui-grill-hold>
+            {hold.label}
+          </Link>
+        )}
         {delivery && startedOn && (
           <Link to={`/agents/${startedOn.agent_id}`} className="font-mono text-[11.5px] text-accent hover:underline">
-            {startedOn.ticket === 0 ? `Delivery started · ${startedOn.agent_name} hands out the tickets` : `Delivery started · ${delivery.local ? `“${startedOn.title ?? ""}”` : `#${startedOn.ticket}`} with ${startedOn.agent_name}`}
+            {startedOn.design?.length ? `Delivery started · ${designWaiting(startedOn.design, true)}` : startedOn.ticket === 0 ? `Delivery started · ${startedOn.agent_name} hands out the tickets` : `Delivery started · ${delivery.local ? `“${startedOn.title ?? ""}”` : `#${startedOn.ticket}`} with ${startedOn.agent_name}`}
           </Link>
         )}
         {delivery?.local && stage?.state === "ready" && !merged && (
@@ -131,6 +163,29 @@ function SpecBlock({ agentId, messageId, item, busy, run, starting, merging, out
             Merge
           </ActionButton>
         )}
+        {uiGrill && grill === "offer" && (
+          <ActionButton
+            variant="secondary"
+            className="text-[12.5px]"
+            icon={<Palette className="size-3.5" />}
+            pending={grilling.busy}
+            pendingLabel="Starting…"
+            disabled={busy}
+            title={`Starts ${uiGrill.agent_name}'s UI grill on this spec's screens: “${uiGrill.message}”`}
+            onClick={() => run(grilling, async () => {
+              await api.startUiGrill(agentId, messageId, entry);
+              setGrillStarted(true);
+            })}
+          >
+            UI grill
+          </ActionButton>
+        )}
+        {/* While it runs, the line beside Start delivery links to the Designer's chat already. */}
+        {uiGrill && grill === "started" && !(hold && delivery && !startedOn) && (
+          <Link to={`/agents/${uiGrill.agent_id}`} className="font-mono text-[11.5px] text-accent hover:underline">
+            {uiGrillStartedLabel(uiGrill)}
+          </Link>
+        )}
         {typeof outcome === "string" && !startedOn && <span className="text-[12px] text-bad">{outcome}</span>}
         {delivery?.local && (merged || stage?.state === "merged") && <span className="font-mono text-[11.5px] text-good">{merged ?? `Merged ${stage?.branch} into ${stage?.base}`}</span>}
         {extra}
@@ -140,13 +195,15 @@ function SpecBlock({ agentId, messageId, item, busy, run, starting, merging, out
 }
 
 /** The end of a planning grill: the specs and tickets it published, each with Start delivery when it has a
- *  Delivery (otherwise Clear context leaves the next message in the composer), and the team check. */
+ *  Delivery (otherwise Clear context leaves the next message in the composer), and the team check. The end of a
+ *  UI grill (`kind: "ui"`): its spec and UI tickets, with the spec's Start delivery. */
 export function EndCard({ agentId, messageId, card, onClear }: { agentId: string; messageId: number; card: Card; onClear: (next: string) => Promise<void> }) {
   const clear = useAction();
   const sendSetup = useAction();
   const starting = useAction();
   const merging = useAction();
-  const all = [clear, sendSetup, starting, merging];
+  const grilling = useAction();
+  const all = [clear, sendSetup, starting, merging, grilling];
   const busy = all.some((a) => a.busy);
   const [sent, setSent] = useState(false);
   // One error line for the card: the last action's.
@@ -221,9 +278,9 @@ export function EndCard({ agentId, messageId, card, onClear }: { agentId: string
   return (
     <div className="ml-9 rounded-2xl border border-line-strong bg-ink-850 p-4">
       {/* No repo: the plan was kept as Loft issues. */}
-      <div className="font-mono text-[10.5px] uppercase tracking-wider text-fg-3">Planning done{items.length === 1 && ` · ${card.repo || "kept in Loft"}`}</div>
+      <div className="font-mono text-[10.5px] uppercase tracking-wider text-fg-3">{endCardHeading(card, items.length)}</div>
       <div className="mt-2 space-y-3 divide-y divide-line [&>*:not(:first-child)]:pt-3">
-        {items.map((item, i) => <SpecBlock key={item.delivery ? keyOf(item.delivery) : (item.spec?.url ?? i)} agentId={agentId} messageId={messageId} item={item} busy={busy} run={run} starting={starting} merging={merging} outcome={item.delivery ? outcome[keyOf(item.delivery)] : undefined} showRepo={items.length > 1} note={items.length === 1 ? teamLine : undefined} extra={items.length === 1 ? actions : undefined} />)}
+        {items.map((item, i) => <SpecBlock key={item.delivery ? keyOf(item.delivery) : (item.spec?.url ?? i)} agentId={agentId} messageId={messageId} entry={i} item={item} busy={busy} run={run} starting={starting} merging={merging} grilling={grilling} outcome={item.delivery ? outcome[keyOf(item.delivery)] : undefined} showRepo={items.length > 1} note={items.length === 1 ? teamLine : undefined} extra={items.length === 1 ? actions : undefined} />)}
       </div>
       {items.length > 1 && teamLine}
       {items.length > 1 && (

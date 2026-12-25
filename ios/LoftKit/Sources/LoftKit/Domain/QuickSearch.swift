@@ -45,7 +45,7 @@ public enum QuickSearch {
 
     /// Loft's web pages, with those the Mac app doesn't have marked web-only.
     public static let pages: [Result] = [
-        page("Overview", "/repos"), page("Agents", "/agents"), page("Issues", "/issues"), page("Needs you", "/needs-you"),
+        page("Overview", "/"), page("Agents", "/agents"), page("Issues", "/issues"), page("Needs you", "/needs-you"),
         page("Settings", "/settings"), page("Clean", "/settings/clean", webOnly: true), page("Simulator", "/simulator", webOnly: true),
     ]
 

@@ -27,7 +27,7 @@ struct SpecDeliverySection: View {
                     if !underCard || d.pr != nil {
                         HStack {
                             if !underCard {
-                                Text(SpecViews.badge(d)).font(.subheadline.weight(.semibold)).foregroundStyle(stage == .ready ? Theme.attention : Theme.accent)
+                                Text(SpecViews.badge(d)).font(.subheadline.weight(.semibold)).foregroundStyle(stage == .ready ? Theme.attentionInk : Theme.accent)
                                     .accessibilityIdentifier("deliveryState")
                             }
                             Spacer()
@@ -50,7 +50,8 @@ struct SpecDeliverySection: View {
                                 Text(waiting).font(.subheadline).foregroundStyle(Theme.attentionInk).accessibilityIdentifier("deliveryWaiting")
                             }
                         } else {
-                            Text("Not started: no ticket has been handed to an agent yet.").font(.subheadline).foregroundStyle(.secondary)
+                            // The badge above already says Not started.
+                            Text("No ticket has been handed to an agent yet.").font(.subheadline).foregroundStyle(.secondary)
                         }
                     }
                     if let p = SpecViews.progress(of: spec, d, tasks: store.tasks) {
@@ -73,8 +74,8 @@ struct SpecDeliverySection: View {
                         .disabled(merging || !store.canWrite)
                         .accessibilityIdentifier("mergeDelivery")
                     }
-                    if let merged { Label(merged, systemImage: "checkmark.circle").font(.footnote).foregroundStyle(Theme.working).accessibilityIdentifier("deliveryResult") }
-                    if let error { Text(error).font(.footnote).foregroundStyle(Theme.failure) }
+                    if let merged { Label(merged, systemImage: "checkmark.circle").font(.footnote).foregroundStyle(Theme.workingInk).accessibilityIdentifier("deliveryResult") }
+                    if let error { Text(error).font(.footnote).foregroundStyle(Theme.failureInk) }
                 }
             }
             if !tickets.isEmpty {
@@ -125,7 +126,7 @@ private struct TicketRow: View {
                             Image(systemName: v == "pass" ? "checkmark.circle.fill" : "clock")
                             Text("\(role) \(v == "pass" ? "passed" : "waiting")")
                         }
-                        .font(.caption2).foregroundStyle(v == "pass" ? Theme.working : .secondary)
+                        .font(.caption2).foregroundStyle(v == "pass" ? Theme.workingInk : .secondary)
                     }
                 }
             }
@@ -140,10 +141,10 @@ private struct TicketRow: View {
     }
 
     private var tone: Color {
-        if ticket.state == "open" && !ticket.waitingOn.isEmpty { return Theme.attention }
+        if ticket.state == "open" && !ticket.waitingOn.isEmpty { return Theme.attentionInk }
         return switch ticket.state {
-        case "closed": Theme.working
-        case "needs_human": Theme.attention
+        case "closed": Theme.workingInk
+        case "needs_human": Theme.attentionInk
         case "started", "review", "closing": Theme.accent
         default: .secondary
         }

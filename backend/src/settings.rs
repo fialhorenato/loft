@@ -22,8 +22,13 @@ pub struct Settings {
     pub github_token: String,
     /// Pull, rebuild and restart when the upstream branch moves (see updater.rs).
     pub auto_update: bool,
+    /// The branch of origin auto-update follows. Empty: whatever branch the checkout tracks, as before. Saving
+    /// another switches the checkout to it (see `updater::can_switch`).
+    pub update_from: String,
     /// Show the Simulator tab in the web navbar. Off by default: only useful for iOS work on this Mac.
     pub show_simulator: bool,
+    /// Session, week, RAM and temperature as meters in the web top bar; off (the default) puts them in its status menu.
+    pub readings_in_bar: bool,
     /// Give every agent Loft's messaging rules (see `agents::MESSAGING_RULES`). On by default.
     pub messaging_rules: bool,
     /// GitHub publishing as Settings kept it before it moved to each project's Project settings (#467): read from
@@ -47,6 +52,15 @@ pub struct Settings {
     pub backup_dir: String,
     /// Hours with no run after which an agent counts as idle: Loft then shuts its Simulator device down.
     pub idle_timeout_hours: u32,
+    /// Days after which the sweep removes build output no file in has changed ([`crate::sweep`]); within
+    /// [`BUILD_OUTPUT_DAYS`].
+    pub build_output_days: u32,
+    /// Days after which the sweep deletes a clone or worktree no file in has changed, when Check says it is safe
+    /// ([`crate::sweep`]); within [`BUILD_OUTPUT_DAYS`].
+    pub idle_clone_days: u32,
+    /// Megabytes an agent's `notes/` and `scratch/` take together past which Needs you warns ([`crate::sweep::measure_notes`]);
+    /// within [`NOTES_WARN_MB`]. Nothing is removed for it.
+    pub notes_warn_mb: u32,
     /// Hosted, in an org: the highest risk of a colleague's hand-off that runs without asking ("none", "low",
     /// "medium" or "high"; org.rs). Riskier ones wait in Needs you.
     pub handoff_auto_approve: String,
@@ -86,7 +100,9 @@ impl Default for Settings {
             ssh_host: String::new(),
             github_token: String::new(),
             auto_update: false,
+            update_from: String::new(),
             show_simulator: false,
+            readings_in_bar: false,
             auto_publish_all: None,
             messaging_rules: true,
             auto_publish: vec![],
@@ -95,6 +111,9 @@ impl Default for Settings {
             push: Push::default(),
             backup_dir: String::new(),
             idle_timeout_hours: 4,
+            build_output_days: 3,
+            idle_clone_days: 7,
+            notes_warn_mb: 500,
             handoff_auto_approve: "low".into(),
             voice: false,
         }
@@ -113,6 +132,33 @@ struct OnDisk<'a> {
 /// it is usually installed ([`crate::sys::find_tool`]; on Windows `claude` may be `claude.exe` or `claude.cmd`).
 pub fn runnable(bin: &str) -> bool {
     crate::sys::find_tool(bin).is_some()
+}
+
+/// The days Settings → Disk accepts for `build_output_days` and `idle_clone_days`.
+pub const BUILD_OUTPUT_DAYS: std::ops::RangeInclusive<u32> = 1..=365;
+
+/// Why a value for `build_output_days` is refused: anything but a whole number in [`BUILD_OUTPUT_DAYS`].
+pub fn build_output_days_refused(v: &serde_json::Value) -> Option<String> {
+    days_refused("Build output days", v)
+}
+
+/// Why a value for `idle_clone_days` is refused, as for [`build_output_days_refused`].
+pub fn idle_clone_days_refused(v: &serde_json::Value) -> Option<String> {
+    days_refused("Idle clone days", v)
+}
+
+/// The megabytes Settings → Disk accepts for `notes_warn_mb`: up to 1 TB.
+pub const NOTES_WARN_MB: std::ops::RangeInclusive<u32> = 1..=1_000_000;
+
+/// Why a value for `notes_warn_mb` is refused: anything but a whole number in [`NOTES_WARN_MB`].
+pub fn notes_warn_mb_refused(v: &serde_json::Value) -> Option<String> {
+    let ok = v.as_u64().and_then(|n| u32::try_from(n).ok()).is_some_and(|n| NOTES_WARN_MB.contains(&n));
+    (!ok).then(|| format!("The notes/ + scratch/ warning must be a whole number of MB from {} to {}", NOTES_WARN_MB.start(), NOTES_WARN_MB.end()))
+}
+
+fn days_refused(what: &str, v: &serde_json::Value) -> Option<String> {
+    let ok = v.as_u64().and_then(|n| u32::try_from(n).ok()).is_some_and(|n| BUILD_OUTPUT_DAYS.contains(&n));
+    (!ok).then(|| format!("{what} must be a whole number from {} to {}", BUILD_OUTPUT_DAYS.start(), BUILD_OUTPUT_DAYS.end()))
 }
 
 /// Settings read once at startup; changing them asks for a restart.
@@ -152,6 +198,11 @@ impl Store {
     }
 
     pub fn save(&self, s: Settings) -> Result<()> {
+        // A share would be reached over the network just to check it.
+        let remote = |p: &str| crate::sys::remote_or_device(p.trim());
+        if remote(&s.projects_dir.to_string_lossy()) || remote(&s.backup_dir) || remote(&s.claude_bin) {
+            bail!("Folders and the Claude command must be on this computer, not a network share");
+        }
         if !s.projects_dir.is_dir() {
             bail!("Projects folder {} doesn't exist", s.projects_dir.display());
         }
@@ -164,6 +215,9 @@ impl Store {
         }
         if s.idle_timeout_hours == 0 {
             bail!("Idle timeout must be at least 1 hour");
+        }
+        if let Some(why) = build_output_days_refused(&s.build_output_days.into()).or_else(|| idle_clone_days_refused(&s.idle_clone_days.into())).or_else(|| notes_warn_mb_refused(&s.notes_warn_mb.into())) {
+            bail!(why);
         }
         let tmp = self.path.with_extension("json.tmp");
         let _ = std::fs::remove_file(&tmp);
@@ -350,12 +404,81 @@ mod tests {
     }
 
     #[test]
+    fn the_readings_go_in_the_menu_until_the_user_puts_them_in_the_bar() {
+        let s = store(r#"{ "projects_dir": "PROJECTS" }"#);
+        assert!(!s.get().readings_in_bar, "settings saved before it");
+        let mut bar = s.get();
+        bar.readings_in_bar = true;
+        s.save(bar).unwrap();
+        assert!(s.get().readings_in_bar);
+    }
+
+    #[test]
+    fn a_show_live_view_saved_before_it_went_is_ignored_and_dropped_on_the_next_save() {
+        let s = store(r#"{ "projects_dir": "PROJECTS", "show_live_view": true }"#);
+        s.save(s.get()).unwrap();
+        assert!(!std::fs::read_to_string(&s.path).unwrap().contains("show_live_view"));
+    }
+
+    #[test]
     fn the_idle_timeout_defaults_to_4_hours_and_is_at_least_1() {
         let s = store(r#"{ "projects_dir": "PROJECTS" }"#);
         assert_eq!(s.get().idle_timeout_hours, 4, "settings saved before it");
         let mut zero = s.get();
         zero.idle_timeout_hours = 0;
         assert!(s.save(zero).is_err());
+    }
+
+    #[test]
+    fn build_output_days_default_to_3_and_take_only_whole_numbers_from_1_to_365() {
+        let s = store(r#"{ "projects_dir": "PROJECTS" }"#);
+        assert_eq!(s.get().build_output_days, 3, "settings saved before it");
+        for bad in [0, 366] {
+            let mut b = s.get();
+            b.build_output_days = bad;
+            assert_eq!(s.save(b).unwrap_err().to_string(), "Build output days must be a whole number from 1 to 365", "{bad}");
+        }
+        let mut one = s.get();
+        one.build_output_days = 1;
+        s.save(one).unwrap();
+        assert_eq!(s.get().build_output_days, 1);
+        for bad in [serde_json::json!(1.5), serde_json::json!(-2), serde_json::json!("3"), serde_json::Value::Null, serde_json::json!(4_294_967_297u64)] {
+            assert!(build_output_days_refused(&bad).is_some(), "{bad}");
+        }
+        assert!(build_output_days_refused(&serde_json::json!(365)).is_none());
+    }
+
+    #[test]
+    fn idle_clone_days_default_to_7_and_take_only_whole_numbers_from_1_to_365() {
+        let s = store(r#"{ "projects_dir": "PROJECTS" }"#);
+        assert_eq!(s.get().idle_clone_days, 7, "settings saved before it");
+        for bad in [0, 366] {
+            let mut b = s.get();
+            b.idle_clone_days = bad;
+            assert_eq!(s.save(b).unwrap_err().to_string(), "Idle clone days must be a whole number from 1 to 365", "{bad}");
+        }
+        let mut two = s.get();
+        two.idle_clone_days = 2;
+        s.save(two).unwrap();
+        assert_eq!(s.get().idle_clone_days, 2);
+        assert!(idle_clone_days_refused(&serde_json::json!(1.5)).is_some());
+    }
+
+    #[test]
+    fn the_notes_warning_defaults_to_500_mb_and_takes_only_whole_numbers_from_1_to_1000000() {
+        let s = store(r#"{ "projects_dir": "PROJECTS" }"#);
+        assert_eq!(s.get().notes_warn_mb, 500, "settings saved before it");
+        for bad in [0, 1_000_001] {
+            let mut b = s.get();
+            b.notes_warn_mb = bad;
+            assert_eq!(s.save(b).unwrap_err().to_string(), "The notes/ + scratch/ warning must be a whole number of MB from 1 to 1000000", "{bad}");
+        }
+        let mut two = s.get();
+        two.notes_warn_mb = 2000;
+        s.save(two).unwrap();
+        assert_eq!(s.get().notes_warn_mb, 2000);
+        assert!(notes_warn_mb_refused(&serde_json::json!(1.5)).is_some());
+        assert!(notes_warn_mb_refused(&serde_json::json!("500")).is_some());
     }
 
     #[test]

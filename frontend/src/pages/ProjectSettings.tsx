@@ -1,18 +1,73 @@
-import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router";
-import { ArrowLeft, Plus } from "lucide-react";
-import { api, TEAM_SETTINGS, type ProjectActions, type ProjectBranches, type ProjectMergeMethods, type ProjectSetting, type ProjectSettingsView, type ReviewerRow } from "../lib/api";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Link, Navigate, useLocation, useParams } from "react-router";
+import { GitPullRequest, Package, Users, Wrench, type LucideIcon } from "lucide-react";
+import { api, TEAM_SETTINGS, type ProjectActions, type ProjectBranches, type ProjectMergeMethods, type ProjectSetting, type ProjectSettingsView } from "../lib/api";
 import { SettingsCard } from "../components/SettingsCard";
-import { Sticker } from "../components/Sticker";
+import { SettingsNav } from "../components/SettingsNav";
+import { Count, PageHeader } from "../components/PageHeader";
+import { LoftFlowCard } from "../components/LoftFlowCard";
+import { HelpHint } from "../components/HelpHint";
+import { Switch } from "../components/Toggle";
+import { ElasticPill } from "../components/ElasticPill";
 import { ErrorLine } from "../components/Callout";
+import { useRepos } from "../hooks/lists";
 import { errorText, useAction } from "../lib/useAction";
 import { cx } from "../lib/format";
+import { Meter } from "../components/Meter";
 import { fmtDateTime, relTime } from "../lib/time";
 import { monthName, percentText, planLabel, usageLine, usagePercent, usageTone } from "../lib/includedUsage";
+import { PROJECT_SETTINGS_PAGES, projectHref, projectSettingsHref, type ProjectSettingsPageId } from "../lib/projectPage";
 
-/** A project's own settings, opened from its repo panel: each starts at Loft's default, and shows who changed it and when. */
+const ICONS: Record<ProjectSettingsPageId, LucideIcon> = { delivery: Package, team: Users, github: GitPullRequest, build: Wrench };
+type Page = (typeof PROJECT_SETTINGS_PAGES)[number];
+type Plain = Exclude<ProjectSetting, { kind: "reviewers" }>;
+type Saved = (v: ProjectSettingsView) => void;
+
+/** `/projects/:name/settings/:page`: one of the four pages of a project's Project settings, opened from the Settings
+ *  button on its Project page. A page it doesn't know opens Delivery. */
 export default function ProjectSettingsPage() {
-  const project = useParams().name ?? "";
+  const { name = "", page: id } = useParams();
+  const page = PROJECT_SETTINGS_PAGES.find((p) => p.id === id);
+  const slug = useRepos().items?.find((r) => r.name === name)?.github;
+  // The route keeps its scroller across pages: another page opens at its top, unless a #card link scrolls to the card.
+  const scroller = useRef<HTMLDivElement>(null);
+  const { hash } = useLocation();
+  useLayoutEffect(() => {
+    if (!hash && scroller.current) scroller.current.scrollTop = 0;
+  }, [page?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!page) return <Navigate to={projectSettingsHref(name)} replace />;
+  return (
+    <div ref={scroller} className="motion-calm h-full overflow-y-auto">
+      <div className="mx-auto max-w-[1600px] px-4 pb-28 sm:px-5">
+        <PageHeader
+          back={{ to: projectHref(name), label: name }}
+          title="Project settings"
+          counts={slug && <Count>{slug}</Count>}
+          subtitle="How Loft works on this project: its Deliveries, reviewers, GitHub and build."
+        />
+        <div className="grid max-w-[1100px] grid-cols-1 items-start gap-8 max-md:gap-4 md:grid-cols-[210px_minmax(0,1fr)] xl:max-w-[1482px]">
+          <SettingsNav label="Project settings" items={PROJECT_SETTINGS_PAGES.map((p) => ({ to: projectSettingsHref(name, p.id), label: p.label, icon: ICONS[p.id] }))} />
+          <section className="min-w-0" aria-labelledby="project-settings-page">
+            <h2 id="project-settings-page" className="text-[16px] font-medium tracking-[-0.01em]">{page.label}</h2>
+            <p className="mt-0.5 text-[13px] text-fg-2">{page.about}</p>
+            <div className="mt-3.5">
+              <ProjectSettings key={name} project={name} page={page} />
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** `/projects/:name/settings`, once the Project page's Settings tab: Project settings' first page. */
+export function OldProjectSettings() {
+  return <Navigate to={projectSettingsHref(useParams().name ?? "")} replace />;
+}
+
+/** One page's settings: each a row that starts at Loft's default and says who changed it and when. The LoftFlow takes
+ *  the Ticket reviewers' place (they only shape its default); the team defaults share a panel with "Apply to the team now". */
+export function ProjectSettings({ project, page }: { project: string; page: Page }) {
   const [view, setView] = useState<ProjectSettingsView | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -22,28 +77,291 @@ export default function ProjectSettingsPage() {
     api.projectSettings(project).then(setView).catch((e) => setErr(errorText(e)));
   }, [project]);
 
+  const keys: readonly string[] = page.keys;
+  const shown = (view?.settings ?? []).filter((s) => keys.includes(s.key)).sort((a, b) => keys.indexOf(a.key) - keys.indexOf(b.key));
+  const plain = shown.filter((s): s is Plain => s.kind !== "reviewers" && !TEAM_SETTINGS.includes(s.key));
+  const team = shown.filter((s) => TEAM_SETTINGS.includes(s.key));
   return (
-    <div className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-3xl space-y-5 px-4 py-8 pb-28 sm:px-5">
-        <div>
-          <Link to="/repos" className="inline-flex items-center gap-1.5 text-[12.5px] text-fg-3 hover:text-fg">
-            <ArrowLeft className="size-3.5" /> Repos
-          </Link>
-          <div className="eyebrow mt-4">Project settings</div>
-          <h1 className="mt-1 font-serif text-[34px] leading-none tracking-tight [overflow-wrap:anywhere]">{project}</h1>
+    // The column is 858 wide; at xl the LoftFlow's card may grow to 1240, for its graph beside its panel.
+    <div className="space-y-4 xl:[&>:not([data-wide])]:max-w-[858px]">
+      {err && <ErrorLine error={err} />}
+      {!view && !err && <div className="skeleton h-60 rounded-2xl" />}
+      {plain.length > 0 && (
+        <Rows>
+          {plain.map((s) => <SettingRow key={s.key} project={project} setting={s} onSaved={setView} />)}
+        </Rows>
+      )}
+      {shown.some((s) => s.kind === "reviewers") && <LoftFlowCard project={project} />}
+      {team.length > 0 && <TeamPanel project={project} settings={team} onSaved={setView} />}
+      {view && page.id === "github" && <ActionsMinutes project={project} />}
+    </div>
+  );
+}
+
+/** A panel of setting rows, with a title and what they're about when given. */
+function Rows({ title, about, children }: { title?: string; about?: string; children: ReactNode }) {
+  return (
+    <section className="panel">
+      {title && (
+        <header className="border-b border-line px-5 pb-4 pt-5 max-md:px-4">
+          <h3 className="text-[16px] font-medium tracking-[-0.01em]">{title}</h3>
+          {about && <p className="mt-1 text-[12.5px] text-fg-3">{about}</p>}
+        </header>
+      )}
+      <div className="divide-y divide-line">{children}</div>
+    </section>
+  );
+}
+
+/** One setting as a row: its name (the long explanation behind (?)), one line for the current choice, and on the right
+ *  its control over who set it. `notes` are lines under the choice, like a read that failed. Below 768px it stacks. */
+function Row({ setting: s, line, notes, error, control }: { setting: ProjectSetting; line: string; notes?: ReactNode; error?: string | null; control: ReactNode }) {
+  return (
+    <div className="grid grid-cols-1 items-center gap-x-6 gap-y-2.5 px-5 py-4 max-md:px-4 max-md:py-3.5 md:grid-cols-[minmax(0,1fr)_auto]">
+      <div className="min-w-0">
+        <div className="flex items-center gap-2">
+          <span className="text-[13.5px] text-fg">{label(s)}</span>
+          {line !== s.help && <HelpHint label={label(s)}>{s.help}</HelpHint>}
         </div>
-        {err && <ErrorLine error={err} />}
-        {!view && !err && <div className="skeleton h-60 rounded-2xl" />}
-        {view?.settings.map((s) =>
-          !TEAM_SETTINGS.includes(s.key) ? (
-            <SettingCard key={s.key} project={project} setting={s} onSaved={setView} />
-          ) : s.key === TEAM_SETTINGS[0] ? (
-            <TeamCard key="team" project={project} settings={view.settings.filter((t) => TEAM_SETTINGS.includes(t.key))} onSaved={setView} />
-          ) : null,
-        )}
-        {view && <ActionsMinutes project={project} />}
+        <p className="mt-px text-[12.5px] text-fg-3">{line}</p>
+        {notes}
+        {error && <p role="alert" className="mt-1 text-[12.5px] text-bad [overflow-wrap:anywhere]">{error}</p>}
+      </div>
+      <div className="grid min-w-0 grid-cols-1 justify-items-end gap-1.5 max-md:justify-items-start">
+        {control}
+        <SetBy setting={s} />
       </div>
     </div>
+  );
+}
+
+/** A setting's name in its row: a team default drops "Team", which its panel says. */
+const label = (s: ProjectSetting) => (TEAM_SETTINGS.includes(s.key) ? s.label.replace(/^Team (\w)/, (_, c: string) => c.toUpperCase()) : s.label);
+
+/** The first sentence of a setting's help: the line of a setting with no choices to describe. */
+export const firstSentence = (help: string) => help.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? help;
+
+/** "Loft's default" for a setting never changed, else who set it and when: "Set by you 12d ago". A long agent name
+ *  wraps, aligned with the control, rather than widening the control's column. */
+export function SetBy({ setting: s }: { setting: ProjectSetting }) {
+  if (!s.changed) return <p className="font-mono text-[11px] text-fg-3">Loft's default</p>;
+  return (
+    <p className="max-w-48 text-right font-mono text-[11px] text-fg-2 [overflow-wrap:anywhere] max-md:max-w-full max-md:text-left">
+      Set by {s.changed.agent ? s.changed.agent.name : "you"} <span title={fmtDateTime(s.changed.at)}>{relTime(s.changed.at)}</span>
+    </p>
+  );
+}
+
+/** One setting, by kind: a branch is a select of the repo's branches, a number a segmented range or a field, the merge
+ *  method the repo's allowed methods, and a choice a switch (Off / On), a segmented control (two choices) or a select. */
+function SettingRow({ project, setting: s, onSaved }: { project: string; setting: Plain; onSaved: Saved }) {
+  const save = useAction();
+  const choose = (value: string | number) => {
+    if (value === s.value) return;
+    save.run(async () => onSaved(await api.setProjectSetting(project, s.key, value)));
+  };
+  if (s.kind === "branch") return <BranchRow project={project} setting={s} busy={save.busy} error={save.error} onChoose={choose} />;
+  if (s.kind === "merge_method") return <MergeMethodRow project={project} setting={s} busy={save.busy} error={save.error} onChoose={choose} />;
+  if (s.kind === "number") return <Row setting={s} line={firstSentence(s.help)} error={save.error} control={<NumberPicker setting={s} busy={save.busy} onChoose={choose} />} />;
+  const values = s.choices.map((c) => c.value).sort().join();
+  const control =
+    values === "off,on" ? (
+      <Switch on={s.value === "on"} aria-label={s.label} className="hit-44" disabled={save.busy} onChange={(on) => choose(on ? "on" : "off")} />
+    ) : s.choices.length === 2 ? (
+      <Segmented label={s.label} options={s.choices} value={s.value} busy={save.busy} onChoose={choose} />
+    ) : (
+      <Select label={s.label} options={s.choices} value={s.value} busy={save.busy} onChoose={choose} />
+    );
+  return <Row setting={s} line={chosenHelp(s, s.value)} error={save.error} control={control} />;
+}
+
+const chosenHelp = (s: ProjectSetting, value: string) => s.choices.find((c) => c.value === value)?.help ?? firstSentence(s.help);
+
+/** A `segmented` control of a few short choices, the chosen one under the elastic pill; it breathes while it saves. */
+function Segmented<T extends string | number>({ label, options, value, busy, onChoose }: { label: string; options: { value: T; label: string }[]; value: T; busy: boolean; onChoose: (v: T) => void }) {
+  return (
+    <div role="group" aria-label={label} aria-busy={busy} className="relative inline-flex max-w-full rounded-full border border-line bg-ink-900 p-0.5">
+      <ElasticPill className={cx("inset-y-0.5 bg-white/10", busy && "animate-breathe")} />
+      {options.map((o) => (
+        <button
+          key={o.value}
+          type="button"
+          data-tab
+          aria-pressed={o.value === value}
+          disabled={busy}
+          onClick={() => onChoose(o.value)}
+          className={cx("hit-44 whitespace-nowrap rounded-full px-3 py-1 text-[12.5px] tabular-nums transition-colors max-md:min-w-11", o.value === value ? "text-fg" : "text-fg-3 hover:text-fg")}
+        >
+          {o.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** A select of a setting's choices, in mono like the other values. */
+function Select({ label, options, value, busy, onChoose, children }: { label: string; options: { value: string; label: string }[]; value: string; busy: boolean; onChoose: (v: string) => void; children?: ReactNode }) {
+  return (
+    <select aria-label={label} value={value} disabled={busy} onChange={(e) => onChoose(e.target.value)} className="input w-auto min-w-0 max-w-64 py-1.5 max-md:max-w-full font-mono text-[12.5px] disabled:opacity-60">
+      {children}
+      {options.map((o) => (
+        <option key={o.value} value={o.value}>{o.label}</option>
+      ))}
+    </select>
+  );
+}
+
+/** The merge methods as the segmented control names them. */
+const MERGE_SHORT: Record<string, string> = { squash: "Squash", merge: "Merge commit", rebase: "Rebase" };
+
+/** The merge method: only the methods the repo allows on GitHub, the one Merge uses marked (squash, or else one it
+ *  allows, when the repo stopped allowing the saved one). When GitHub can't be read, every method, with why. */
+function MergeMethodRow({ project, setting: s, busy, error, onChoose }: { project: string; setting: ProjectSetting & { kind: "choice" | "branch" | "merge_method" }; busy: boolean; error: string | null; onChoose: (v: string) => void }) {
+  const [repo, setRepo] = useState<ProjectMergeMethods | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    setErr(null);
+    api.projectMergeMethods(project).then(setRepo).catch((e) => setErr(errorText(e)));
+  }, [project, s.value]);
+  const allowed = repo?.allowed ?? [];
+  const choices = (err ? s.choices : s.choices.filter((c) => allowed.includes(c.value))).map((c) => ({ value: c.value, label: MERGE_SHORT[c.value] ?? c.label }));
+  const value = err || !repo ? s.value : repo.method;
+  const name = (v: string) => s.choices.find((c) => c.value === v)?.label ?? v;
+  return (
+    <Row
+      setting={s}
+      line={chosenHelp(s, value)}
+      error={error}
+      notes={
+        <>
+          {!repo && !err && <p className="mt-1 text-[11.5px] text-fg-3">Reading the merge methods the repo allows on GitHub…</p>}
+          {repo && value !== s.value && <p className="mt-1 text-[11.5px] text-warn">{repo.repo} doesn't allow {name(s.value)} now, so Merge uses {name(value)}.</p>}
+          {err && <p role="alert" className="mt-1 text-[12.5px] text-bad [overflow-wrap:anywhere]">Couldn't read which merge methods the repo allows: {err}</p>}
+        </>
+      }
+      control={repo || err ? <Segmented label={s.label} options={choices} value={value} busy={busy} onChoose={onChoose} /> : <div className="skeleton h-8 w-56 rounded-full" />}
+    />
+  );
+}
+
+/** A branch setting: the repo's branches on GitHub, the empty choice standing for its default branch. A saved branch
+ *  GitHub no longer lists stays in the list, so the picker never shows a value it doesn't have. */
+function BranchRow({ project, setting: s, busy, error, onChoose }: { project: string; setting: Plain; busy: boolean; error: string | null; onChoose: (v: string) => void }) {
+  const [list, setList] = useState<ProjectBranches | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    setList(null);
+    setErr(null);
+    api.projectBranches(project).then(setList).catch((e) => setErr(errorText(e)));
+  }, [project]);
+  const value = String(s.value);
+  const names = list ? list.branches : [];
+  const shown = value && !names.includes(value) ? [value, ...names] : names;
+  return (
+    <Row
+      setting={s}
+      line={firstSentence(s.help)}
+      error={error}
+      notes={
+        <>
+          {!list && !err && <p className="mt-1 text-[11.5px] text-fg-3">Reading the branches on GitHub…</p>}
+          {err && <p role="alert" className="mt-1 text-[12.5px] text-bad [overflow-wrap:anywhere]">{err}</p>}
+        </>
+      }
+      control={
+        <Select label={s.label} options={shown.filter((b) => b !== list?.default_branch || b === value).map((b) => ({ value: b, label: b }))} value={value} busy={busy || !list} onChoose={onChoose}>
+          <option value="">{list ? `${list.default_branch} (default branch)` : "The default branch"}</option>
+        </Select>
+      }
+    />
+  );
+}
+
+/** A number setting: a short range (like rounds, 1 to 5) is a segmented control, a long one (like minutes) a field
+ *  saved on Enter or when it loses focus. */
+function NumberPicker({ setting: s, busy, onChoose }: { setting: ProjectSetting & { kind: "number" }; busy: boolean; onChoose: (v: number) => void }) {
+  const [draft, setDraft] = useState(String(s.value));
+  useEffect(() => setDraft(String(s.value)), [s.value]);
+  if (s.max - s.min < 10) {
+    const all = Array.from({ length: s.max - s.min + 1 }, (_, i) => ({ value: s.min + i, label: String(s.min + i) }));
+    return <Segmented label={s.label} options={all} value={s.value} busy={busy} onChoose={onChoose} />;
+  }
+  // A whole number in range, like the API takes: a decimal is put back like an out-of-range value.
+  const n = Number(draft);
+  const valid = draft.trim() !== "" && Number.isInteger(n) && n >= s.min && n <= s.max;
+  const commit = () => (valid ? onChoose(n) : setDraft(String(s.value)));
+  return (
+    <label className="flex items-center gap-2 text-[13px] text-fg-2" title={`From ${s.min} to ${s.max}`}>
+      <input
+        className="input w-16 py-1.5 text-center font-mono text-[12.5px] tabular-nums"
+        type="number"
+        aria-label={s.label}
+        min={s.min}
+        max={s.max}
+        step={1}
+        value={draft}
+        disabled={busy}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => e.key === "Enter" && commit()}
+      />
+      {s.unit}
+    </label>
+  );
+}
+
+/** The team defaults in one panel: the model, effort and subagent model new agents of the project start on, each a
+ *  select, and "Apply to the team now", which gives them to the agents the team has. Each agent stays editable. */
+function TeamPanel({ project, settings, onSaved }: { project: string; settings: ProjectSetting[]; onSaved: Saved }) {
+  const save = useAction();
+  const apply = useAction();
+  const [applied, setApplied] = useState<{ id: string; name: string }[] | null>(null);
+  const [saving, setSaving] = useState<string | null>(null);
+  const choose = (s: ProjectSetting, value: string) => {
+    if (value === s.value) return;
+    setApplied(null);
+    setSaving(s.key);
+    save.run(async () => onSaved(await api.setProjectSetting(project, s.key, value)));
+  };
+  const set = settings.some((s) => s.value !== "");
+  return (
+    <Rows title="Team model" about="What new agents of the project start on. Each agent stays editable on its own.">
+      {settings.map((s) => (
+        <Row
+          key={s.key}
+          setting={s}
+          line={chosenHelp(s, String(s.value))}
+          error={saving === s.key ? save.error : null}
+          control={<Select label={s.label} options={s.choices} value={String(s.value)} busy={save.busy} onChoose={(v) => choose(s, v)} />}
+        />
+      ))}
+      <div className="grid grid-cols-1 items-center gap-x-6 gap-y-2.5 px-5 py-4 max-md:px-4 max-md:py-3.5 md:grid-cols-[minmax(0,1fr)_auto]">
+        <div className="min-w-0">
+          <p className="text-[12.5px] text-fg-3">The agents the team has keep theirs until you apply these.</p>
+          {applied && (
+            <p role="status" className="mt-1 text-[12px] text-fg-2 [overflow-wrap:anywhere]">
+              {applied.length ? `Applied to ${applied.map((a) => a.name).join(", ")}.` : "The team already has them."}
+            </p>
+          )}
+          {apply.error && <p role="alert" className="mt-1 text-[12.5px] text-bad [overflow-wrap:anywhere]">{apply.error}</p>}
+        </div>
+        <button
+          type="button"
+          className={cx("btn justify-self-end text-[12.5px] max-md:justify-self-start", apply.busy && "animate-breathe")}
+          disabled={!set || apply.busy || save.busy}
+          title={set ? "Gives the agents whose main project this is the defaults that are set" : "Pick a model, effort or subagent model first"}
+          onClick={() =>
+            apply.run(async () => {
+              const { applied, ...v } = await api.applyTeamDefaults(project);
+              onSaved(v);
+              setApplied(applied);
+            })
+          }
+        >
+          {apply.busy ? "Applying…" : "Apply to the team now"}
+        </button>
+      </div>
+    </Rows>
   );
 }
 
@@ -57,8 +375,8 @@ function ActionsMinutes({ project }: { project: string }) {
     api.projectActions(project).then(setA).catch((e) => setErr(errorText(e)));
   }, [project]);
   const settingsLink = (
-    <Link to="/settings#github" className="text-accent hover:underline">
-      Settings → GitHub API
+    <Link to="/settings/accounts#github" className="text-accent hover:underline">
+      Settings → Accounts
     </Link>
   );
   let body: React.ReactNode = null;
@@ -88,9 +406,7 @@ function ActionsMinutes({ project }: { project: string }) {
           </div>
         )}
         <div className="space-y-1">
-          <div className="h-1.5 overflow-hidden rounded-full bg-ink-700">
-            <div className={cx("h-full rounded-full", usageTone(pct))} style={{ width: `${Math.min(100, pct)}%` }} />
-          </div>
+          <Meter pct={pct} tone={usageTone(pct)} />
           <p className="text-[11.5px] text-fg-3">
             {o.account}: {usageLine(o.minutes, o.dollars, o.included)}, {percentText(pct)}% of its Included usage{o.source === "billing" ? " as GitHub bills the org" : ""}, from {plan}{o.estimate ? " (an estimate)" : ""}. {o.included.source === "github" ? "Details" : "The plan is picked"} in {settingsLink}.
           </p>
@@ -103,338 +419,5 @@ function ActionsMinutes({ project }: { project: string }) {
       {!a && !err && <div className="skeleton h-10 rounded-xl" />}
       {body}
     </SettingsCard>
-  );
-}
-
-/** One setting: its choices (the chosen one marked), what each does, Loft's default and who changed it last. */
-function SettingCard({ project, setting: s, onSaved }: { project: string; setting: ProjectSetting; onSaved: (v: ProjectSettingsView) => void }) {
-  const save = useAction();
-  const choose = (value: string | string[] | number) => {
-    if (value === s.value) return;
-    save.run(async () => onSaved(await api.setProjectSetting(project, s.key, value)));
-  };
-  const label = (): string => {
-    if (s.kind === "reviewers") {
-      const on = s.reviewers.filter((r) => s.value.includes(r.role)).map((r) => r.label);
-      return on.length > 1 ? `${on.slice(0, -1).join(", ")} and ${on[on.length - 1]}` : (on[0] ?? "no one");
-    }
-    if (s.kind === "number") return `${s.value} ${s.value === 1 ? s.unit.replace(/s$/, "") : s.unit}`;
-    return s.kind === "branch" ? s.value || "the default branch" : (s.choices.find((c) => c.value === s.value)?.label ?? s.value);
-  };
-  return (
-    <SettingsCard title={s.label} description={s.help} error={save.error}>
-      {s.kind === "reviewers" ? (
-        <Reviewers project={project} rows={s.reviewers} value={s.value} busy={save.busy} onChoose={choose} />
-      ) : s.kind === "branch" ? (
-        <BranchPicker project={project} setting={s} busy={save.busy} onChoose={choose} />
-      ) : s.kind === "number" ? (
-        <NumberPicker setting={s} busy={save.busy} onChoose={choose} />
-      ) : s.kind === "merge_method" ? (
-        <MergeMethodPicker project={project} setting={s} busy={save.busy} onChoose={choose} />
-      ) : (
-        <ChoiceGrid label={s.label} choices={s.choices} value={s.value} loftDefault={s.default} busy={save.busy} onChoose={choose} />
-      )}
-      <Changed setting={s} label={label()} />
-    </SettingsCard>
-  );
-}
-
-/** A setting's fixed choices as radio cards, the chosen one marked, Loft's default tagged. */
-function ChoiceGrid({ label, choices, value, loftDefault, busy, onChoose }: { label: string; choices: ProjectSetting["choices"]; value: string; loftDefault: string; busy: boolean; onChoose: (v: string) => void }) {
-  return (
-    <div role="radiogroup" aria-label={label} className="grid gap-2 sm:grid-cols-2">
-      {choices.map((c) => {
-        const on = c.value === value;
-        return (
-          <button
-            key={c.value}
-            type="button"
-            role="radio"
-            aria-checked={on}
-            disabled={busy}
-            onClick={() => onChoose(c.value)}
-            className={cx(
-              "flex items-start gap-3 rounded-xl border px-3.5 py-3 text-left transition-colors disabled:opacity-60",
-              on ? "border-accent/50 bg-accent/[0.07]" : "border-line bg-ink-900 hover:border-white/15",
-            )}
-          >
-            <span className={cx("mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border", on ? "border-accent" : "border-fg-3")}>
-              {on && <span className="size-2 rounded-full bg-accent" />}
-            </span>
-            <span className="min-w-0">
-              <span className="flex flex-wrap items-center gap-2 text-[13.5px] text-fg">
-                {c.label}
-                {c.value === loftDefault && <span className="chip py-0 text-[10px]">Loft's default</span>}
-              </span>
-              <span className="mt-0.5 block text-[11.5px] text-fg-3">{c.help}</span>
-            </span>
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
-/** The merge method: only the methods the repo allows on GitHub, the one Merge uses marked (squash, or else one it
- *  allows, when the repo stopped allowing the saved one). When GitHub can't be read, every method, with why. */
-function MergeMethodPicker({ project, setting: s, busy, onChoose }: { project: string; setting: ProjectSetting & { kind: "choice" | "branch" | "merge_method" }; busy: boolean; onChoose: (v: string) => void }) {
-  const [repo, setRepo] = useState<ProjectMergeMethods | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  useEffect(() => {
-    setErr(null);
-    api.projectMergeMethods(project).then(setRepo).catch((e) => setErr(errorText(e)));
-  }, [project, s.value]);
-  const allowed = repo?.allowed ?? [];
-  const choices = err ? s.choices : s.choices.filter((c) => allowed.includes(c.value));
-  const value = err || !repo ? s.value : repo.method;
-  return (
-    <div className="space-y-2">
-      {!repo && !err && <p className="text-[11.5px] text-fg-3">Reading the merge methods the repo allows on GitHub…</p>}
-      {(repo || err) && <ChoiceGrid label={s.label} choices={choices} value={value} loftDefault={s.default} busy={busy} onChoose={onChoose} />}
-      {repo && value !== s.value && (
-        <p className="text-[11.5px] text-warn">{repo.repo} doesn't allow {s.choices.find((c) => c.value === s.value)?.label ?? s.value} now, so Merge uses {s.choices.find((c) => c.value === value)?.label ?? value}.</p>
-      )}
-      {err && <p role="alert" className="text-[12.5px] text-bad [overflow-wrap:anywhere]">Couldn't read which merge methods the repo allows: {err}</p>}
-    </div>
-  );
-}
-
-/** Who last changed a setting and when, or that it's still Loft's default. */
-function Changed({ setting: s, label, what }: { setting: ProjectSetting; label: string; what?: string }) {
-  return (
-    <p className="font-mono text-[11px] text-fg-3">
-      {s.changed ? (
-        <>
-          {what ? `${what} set to` : "Set to"} {label} by {s.changed.agent ? s.changed.agent.name : "you"}{" "}
-          <span title={fmtDateTime(s.changed.at)}>{relTime(s.changed.at)}</span>
-        </>
-      ) : (
-        <>Never changed: Loft's default</>
-      )}
-    </p>
-  );
-}
-
-/** The team defaults in one card: the model, effort and subagent model new agents of the project start on, each a
- *  dropdown, and "Apply to the team now", which gives them to the agents the team has. Each agent stays editable. */
-function TeamCard({ project, settings, onSaved }: { project: string; settings: ProjectSetting[]; onSaved: (v: ProjectSettingsView) => void }) {
-  const save = useAction();
-  const apply = useAction();
-  const [applied, setApplied] = useState<{ id: string; name: string }[] | null>(null);
-  const choose = (s: ProjectSetting, value: string) => {
-    if (value === s.value) return;
-    setApplied(null);
-    save.run(async () => onSaved(await api.setProjectSetting(project, s.key, value)));
-  };
-  const set = settings.some((s) => s.value !== "");
-  const latest = settings.filter((s) => s.changed).sort((a, b) => (b.changed!.at > a.changed!.at ? 1 : -1))[0];
-  const short = (s: ProjectSetting) => s.label.replace(/^Team (\w)/, (_, c: string) => c.toUpperCase());
-  const choiceLabel = (s: ProjectSetting) => s.choices.find((c) => c.value === s.value)?.label ?? String(s.value);
-  return (
-    <SettingsCard
-      title="Team model"
-      description="What new agents of the project start on. The agents the team has keep theirs until you apply these, and each agent stays editable on its own."
-      error={save.error ?? apply.error}
-    >
-      <div className="grid gap-3 sm:grid-cols-3">
-        {settings.map((s) => (
-          <label key={s.key} className="block space-y-1.5" title={s.help}>
-            <span className="eyebrow">{short(s)}</span>
-            <select className="input w-full disabled:opacity-60" aria-label={s.label} value={String(s.value)} disabled={save.busy} onChange={(e) => choose(s, e.target.value)}>
-              {s.choices.map((c) => (
-                <option key={c.value} value={c.value}>{c.label}</option>
-              ))}
-            </select>
-            <span className="block text-[11.5px] text-fg-3">{s.choices.find((c) => c.value === s.value)?.help}</span>
-          </label>
-        ))}
-      </div>
-      <div className="flex flex-wrap items-center gap-3">
-        <button
-          type="button"
-          className="btn disabled:opacity-60"
-          disabled={!set || apply.busy || save.busy}
-          title={set ? "Gives the agents whose main project this is the defaults that are set" : "Pick a model, effort or subagent model first"}
-          onClick={() => apply.run(async () => {
-            const { applied, ...v } = await api.applyTeamDefaults(project);
-            onSaved(v);
-            setApplied(applied);
-          })}
-        >
-          {apply.busy ? "Applying…" : "Apply to the team now"}
-        </button>
-        {applied && (
-          <span role="status" className="text-[12px] text-fg-3 [overflow-wrap:anywhere]">
-            {applied.length ? `Applied to ${applied.map((a) => a.name).join(", ")}.` : "The team already has them."}
-          </span>
-        )}
-      </div>
-      {latest ? <Changed setting={latest} what={short(latest)} label={choiceLabel(latest)} /> : <Changed setting={settings[0]} label="" />}
-    </SettingsCard>
-  );
-}
-
-/** A number setting: a short range (like rounds, 1 to 5) is one button per number, a long one (like minutes) a field
- *  saved on Enter or when it loses focus. Loft's default is marked either way. */
-function NumberPicker({ setting: s, busy, onChoose }: { setting: ProjectSetting & { kind: "number" }; busy: boolean; onChoose: (v: number) => void }) {
-  const [draft, setDraft] = useState(String(s.value));
-  useEffect(() => setDraft(String(s.value)), [s.value]);
-  if (s.max - s.min < 10) {
-    const all = Array.from({ length: s.max - s.min + 1 }, (_, i) => s.min + i);
-    return (
-      <div className="space-y-1.5">
-        <div role="radiogroup" aria-label={s.label} className="inline-flex overflow-hidden rounded-xl border border-line bg-ink-900">
-          {all.map((n) => {
-            const on = n === s.value;
-            return (
-              <button
-                key={n}
-                type="button"
-                role="radio"
-                aria-checked={on}
-                disabled={busy}
-                onClick={() => onChoose(n)}
-                className={cx(
-                  "min-w-11 border-l border-line px-3 py-2 text-[13.5px] tabular-nums transition-colors first:border-l-0 disabled:opacity-60",
-                  on ? "bg-accent/[0.12] text-fg" : "text-fg-2 hover:bg-white/[0.04]",
-                )}
-              >
-                {n}
-              </button>
-            );
-          })}
-        </div>
-        <p className="text-[11.5px] text-fg-3">{s.unit[0].toUpperCase() + s.unit.slice(1)}. Loft's default: {s.default}.</p>
-      </div>
-    );
-  }
-  // A whole number in range, like the API takes: a decimal is put back like an out-of-range value.
-  const n = Number(draft);
-  const valid = draft.trim() !== "" && Number.isInteger(n) && n >= s.min && n <= s.max;
-  const commit = () => (valid ? onChoose(n) : setDraft(String(s.value)));
-  return (
-    <div className="space-y-1.5">
-      <label className="flex items-center gap-2 text-[13px] text-fg-2">
-        <input
-          className="input w-24 tabular-nums"
-          type="number"
-          aria-label={s.label}
-          min={s.min}
-          max={s.max}
-          step={1}
-          value={draft}
-          disabled={busy}
-          onChange={(e) => setDraft(e.target.value)}
-          onBlur={commit}
-          onKeyDown={(e) => e.key === "Enter" && commit()}
-        />
-        {s.unit}
-      </label>
-      <p className="text-[11.5px] text-fg-3">
-        From {s.min} to {s.max}. Loft's default: {s.default}.
-      </p>
-    </div>
-  );
-}
-
-/** A branch setting: the repo's branches on GitHub, the empty choice standing for its default branch. A saved branch
- *  GitHub no longer lists stays in the list, so the picker never shows a value it doesn't have. */
-function BranchPicker({ project, setting: s, busy, onChoose }: { project: string; setting: ProjectSetting & { kind: "choice" | "branch" | "merge_method" }; busy: boolean; onChoose: (v: string) => void }) {
-  const [list, setList] = useState<ProjectBranches | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  useEffect(() => {
-    setList(null);
-    setErr(null);
-    api.projectBranches(project).then(setList).catch((e) => setErr(errorText(e)));
-  }, [project]);
-  const names = list ? list.branches : [];
-  const shown = s.value && !names.includes(s.value) ? [s.value, ...names] : names;
-  return (
-    <div className="space-y-2">
-      <select
-        aria-label={s.label}
-        value={s.value}
-        disabled={busy || !list}
-        onChange={(e) => onChoose(e.target.value)}
-        className="input w-full font-mono text-[13px] disabled:opacity-60 sm:w-80"
-      >
-        <option value="">{list ? `${list.default_branch} (default branch)` : "The default branch"}</option>
-        {shown.filter((b) => b !== list?.default_branch || b === s.value).map((b) => (
-          <option key={b} value={b}>{b}</option>
-        ))}
-      </select>
-      {!list && !err && <p className="text-[11.5px] text-fg-3">Reading the branches on GitHub…</p>}
-      {err && <p role="alert" className="text-[12.5px] text-bad [overflow-wrap:anywhere]">{err}</p>}
-    </div>
-  );
-}
-
-/** The ticket reviewers: one compact row per role, its agent's sticker, name and role with a switch, or, when the team
- *  has no one in it, a dimmed row whose Create asks Loft's own agent to set one up. */
-function Reviewers({ project, rows, value, busy, onChoose }: { project: string; rows: ReviewerRow[]; value: string[]; busy: boolean; onChoose: (v: string[]) => void }) {
-  const flip = (role: string, on: boolean) => onChoose(on ? [...value, role] : value.filter((r) => r !== role));
-  return (
-    <ul className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-ink-900">
-      {rows.map((r) => (
-        <li key={r.role} className="flex items-center gap-3 px-3 py-2.5">
-          {r.agent ? (
-            <>
-              <Sticker avatar={r.agent.avatar} size={30} />
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                  <Link to={`/agents/${r.agent.id}`} className="truncate text-[13.5px] text-fg hover:underline">{r.agent.name}</Link>
-                  <span className="chip py-0 text-[10px]">{r.label}</span>
-                </div>
-                <p className="mt-0.5 text-[11.5px] text-fg-3">{r.note}</p>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={r.on}
-                aria-label={`${r.agent.name} reviews each ticket`}
-                title={r.on ? "Reviews each ticket" : "Doesn't review each ticket"}
-                disabled={busy}
-                onClick={() => flip(r.role, !r.on)}
-                className={cx("flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors disabled:opacity-60", r.on ? "bg-accent" : "bg-ink-700")}
-              >
-                <span className={cx("size-4 rounded-full bg-ink-950 transition-transform", r.on && "translate-x-4")} />
-              </button>
-            </>
-          ) : (
-            <MissingRole project={project} row={r} />
-          )}
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-/** A reviewer role the team has no one in: dimmed, with Create, which asks Loft's own agent to set one up. */
-function MissingRole({ project, row: r }: { project: string; row: ReviewerRow }) {
-  const ask = useAction();
-  const [asked, setAsked] = useState<{ id: string; name: string } | null>(null);
-  return (
-    <>
-      <span className="size-[30px] shrink-0 rounded-full border border-dashed border-fg-3/50 opacity-60" />
-      <div className="min-w-0 flex-1 opacity-60">
-        <div className="text-[13.5px] text-fg-2">No {r.label} on the team</div>
-        <p className="mt-0.5 text-[11.5px] text-fg-3">{r.note}</p>
-        {ask.error && <p role="alert" className="mt-1 text-[12px] text-bad [overflow-wrap:anywhere]">{ask.error}</p>}
-      </div>
-      {asked ? (
-        <Link to={`/agents/${asked.id}`} className="shrink-0 text-[12px] text-fg-3 hover:text-fg">
-          Asked {asked.name}
-        </Link>
-      ) : (
-        <button
-          type="button"
-          disabled={ask.busy}
-          onClick={() => ask.run(async () => setAsked((await api.createReviewer(project, r.role)).agent))}
-          className="btn shrink-0 whitespace-nowrap disabled:opacity-60"
-        >
-          <Plus className="size-3.5" /> Create
-        </button>
-      )}
-    </>
   );
 }

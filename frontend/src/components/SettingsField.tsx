@@ -7,7 +7,7 @@ export function SettingsField({ label, hint, help, restart, children }: { label:
   const id = useId();
   return (
     <div className="space-y-1.5">
-      <div className="relative flex items-center gap-2">
+      <div className="flex items-center gap-2">
         <label htmlFor={id} className="eyebrow">{label}</label>
         {restart && <span className="chip text-[10px]">restart</span>}
         {help && <HelpHint label={label}>{help}</HelpHint>}

@@ -13,6 +13,7 @@ struct OverviewSection: View {
     @State private var totals: AgentsTotals?
     @State private var tokenSet = true
     @State private var selected: RepoSummary?
+    @State private var newProject = false
     @State private var error: String?
 
     private var ghErrors: Int { (github ?? []).filter { $0.error != nil }.count }
@@ -50,8 +51,12 @@ struct OverviewSection: View {
             .padding(24)
         }
         .sheet(item: $selected) { r in RepoDetail(repo: r, gh: gh(for: r.name)) }
+        .sheet(isPresented: $newProject) { NewProjectSheet() }
         .navigationTitle("Overview")
         .toolbar {
+            Button { newProject = true } label: { Label("New project", systemImage: "folder.badge.plus") }
+                .help("New project")
+                .accessibilityIdentifier("newProjectButton")
             Button { Task { await load() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                 .keyboardShortcut("r")
                 .help("Refresh (⌘R)")

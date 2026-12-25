@@ -31,7 +31,7 @@ export function WorkflowWarnings({ check, className }: { check: WorkflowCheck; c
 }
 
 /** A "More" or "Details" link that opens what it controls. */
-export function Toggle({ open, onToggle, controls, children }: { open: boolean; onToggle: () => void; controls: string; children: string }) {
+export function Disclosure({ open, onToggle, controls, children }: { open: boolean; onToggle: () => void; controls: string; children: string }) {
   return (
     <button type="button" aria-expanded={open} aria-controls={controls} onClick={onToggle} className="inline-flex items-center gap-0.5 text-[12.5px] text-fg-3 underline decoration-line-strong underline-offset-[3px] hover:text-fg">
       {children}
@@ -50,7 +50,7 @@ export function WorkflowLine({ check }: { check: WorkflowCheck }) {
       <div className="flex items-center gap-2 text-[12.5px] text-fg-2">
         <TriangleAlert className="size-3.5 shrink-0 text-warn" />
         <span className="min-w-0 flex-1">Workflows use extra Actions minutes.</span>
-        <Toggle open={open} onToggle={() => setOpen(!open)} controls={id}>Details</Toggle>
+        <Disclosure open={open} onToggle={() => setOpen(!open)} controls={id}>Details</Disclosure>
       </div>
       <div id={id} hidden={!open} className="grid gap-2.5 text-[12.5px] text-fg-2 @min-[440px]:pl-[22px]">
         {check.warnings.map((w) => (

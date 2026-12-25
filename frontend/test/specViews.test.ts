@@ -1,8 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { arrange, badgeText, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
-import type { Task } from "../src/lib/api.ts";
+import { arrange, badgeText, elsewhereNote, githubProgress, ownerFact, panelBadge, specOwner, takeOverConfirm, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
+import type { GithubTicket, Task } from "../src/lib/api.ts";
 import { specProgress } from "../src/lib/issueOrder.ts";
 
 const spec = (o: Partial<Task> & { gh?: [string, number] }): Task =>
@@ -198,6 +197,25 @@ test("an open ticket waiting on another spec's ticket says which", () => {
   assert.equal(ticketState({ state: "started", waiting_on: ["o/ext#9"] }).text, "building");
 });
 
+test("a ticket in a LoftFlow step names it, then its state only when that adds something", () => {
+  const at = (state: string, step: string | null, more: object = {}) => ticketState({ state, step, ...more });
+  assert.deepEqual(at("started", "Build"), { text: "Build", tone: "accent" });
+  assert.deepEqual(at("changes", "Build"), { text: "Build · fixing", tone: "accent" });
+  assert.deepEqual(at("started", "Build", { waiting: "waiting on #3: needs its API." }), { text: "Build · waiting", tone: "muted" });
+  assert.deepEqual(at("review", "QA + Security"), { text: "QA + Security", tone: "accent" });
+  assert.deepEqual(at("review", "QA + Security", { waiting_for_ci: true }), { text: "QA + Security · waiting for CI", tone: "accent" });
+  assert.deepEqual(at("review", "Code Review"), { text: "Code Review", tone: "accent" });
+  assert.deepEqual(at("open", "Design"), { text: "Design · waiting for your mockup approval", tone: "muted" });
+  // Done and Needs you read as today; no step reads as today.
+  assert.deepEqual(at("closed", "QA + Security"), { text: "done", tone: "good" });
+  assert.deepEqual(at("needs_human", "Build"), { text: "Needs you", tone: "warn" });
+  assert.deepEqual(at("started", null), { text: "building", tone: "accent" });
+  // The board's tickets carry the step from the Delivery.
+  const s = task({ id: "s", github: { repo: "o/r", number: 9 } });
+  const d = del({ tickets: [{ number: 10, title: "A", state: "review", skipped: "", step: "QA + Security" }] });
+  assert.deepEqual(ticketsOf(s, d, [s]).map((t) => ticketState(t).text), ["QA + Security"]);
+});
+
 test("one state for every ticket, whichever page asks", () => {
   const at = (state: string, more: object = {}) => ticketState({ state, ...more });
   assert.deepEqual(at("open"), { text: "open", tone: "muted" });
@@ -216,6 +234,9 @@ test("the waiting lines read Needs you for the user and Waiting for the Lead", (
   assert.deepEqual(deliveryWaits({ waiting_on_you: [4, 7], waiting_for_lead: [9] }), [{ text: "Needs you: #4, #7", tone: "warn" }, { text: "Waiting for the Lead: #9", tone: "muted" }]);
   assert.deepEqual(deliveryWaits({ waiting_on_you: [] }), []);
   assert.deepEqual(deliveryWaits(null), []);
+  // UI tickets held back by the LoftFlow's Design step.
+  const tickets = [{ number: 41, step: "Design" }, { number: 42, step: "Build" }, { number: 43, step: "Design" }];
+  assert.deepEqual(deliveryWaits({ waiting_for_lead: [42], tickets }), [{ text: "Waiting for the Lead: #42", tone: "muted" }, { text: "Waiting for the design: #41, #43", tone: "muted" }]);
 });
 
 test("a ready ticket the Lead hasn't assigned yet waits for the Lead", () => {
@@ -226,8 +247,84 @@ test("a ready ticket the Lead hasn't assigned yet waits for the Lead", () => {
   assert.deepEqual(ticketsOf(s, d, [s]).map((t) => t.waiting_for_lead), [true, false]);
 });
 
-test("the Delivery card's rows show the Dev's own wait in full under its chip", () => {
-  const src = readFileSync(new URL("../src/pages/TaskActions.tsx", import.meta.url), "utf8");
-  const row = src.slice(src.indexOf("rows.map("), src.indexOf("</ul>", src.indexOf("rows.map(")));
-  assert.match(row, /\{x\.waiting && <span[^>]*>\{x\.waiting\}<\/span>\}/);
+test("the spec panel's badge is the stage, and while In Delivery the Delivery card's title and tone", () => {
+  const s = spec({ gh: ["o/r", 9] });
+  const at = (d: DeliverySummary | null, sp = s) => panelBadge(stageOf(sp, d), d);
+  assert.deepEqual(at(null), { text: "Not started", tone: "muted", live: false });
+  assert.deepEqual(at(del({ state: "planned", started: false })), { text: "Not started", tone: "muted", live: false });
+  assert.deepEqual(at(del({ state_line: { tone: "running", text: "Running." } })), { text: "Running", tone: "accent", live: true });
+  assert.deepEqual(at(del({ state_line: { tone: "ci", text: "Waiting for CI on #4" } })), { text: "Waiting for CI", tone: "accent", live: false });
+  assert.deepEqual(at(del({ state: "stalled", state_line: { tone: "stalled", text: "Stalled: x." } })), { text: "Stalled", tone: "bad", live: false });
+  assert.deepEqual(at(del({ state: "paused", state_line: { tone: "paused", text: "Paused: x." } })), { text: "Paused", tone: "muted", live: false });
+  assert.deepEqual(at(del({ state: "needs_human", state_line: { tone: "needs_you", text: "Needs you: x." } })), { text: "Needs you", tone: "warn", live: false });
+  assert.deepEqual(at(del({ state: "final_review", state_line: { tone: "final", text: "Final review: x." } })), { text: "Final review", tone: "accent", live: false });
+  assert.deepEqual(at(del({ state: "ready", state_line: { tone: "done", text: "Done: x." } })), { text: "Ready to merge", tone: "warn", live: false });
+  assert.deepEqual(at(del({ state: "settled" })), { text: "Ready to merge", tone: "warn", live: false });
+  assert.deepEqual(at(del({ state: "merged" })), { text: "Done", tone: "good", live: false });
+  assert.deepEqual(at(null, spec({ state: "closed", status: "cancelled" })), { text: "Dropped", tone: "muted", live: false });
+});
+
+test("a ticket built elsewhere says why under its row, and carries its reason from the Delivery", () => {
+  assert.equal(elsewhereNote("has its own open PR #12"), "Has its own open PR #12: it counts as done when it closes.");
+  const s = spec({ gh: ["o/r", 9] });
+  const d = del({ tickets: [{ number: 5, title: "b", state: "elsewhere", skipped: "is labelled in-progress" }] });
+  assert.equal(ticketsOf(s, d, [s])[0].skipped, "is labelled in-progress");
+});
+
+test("who delivers a spec: you as before, nobody (open, Start makes you its Owner), or someone else, whose Loft delivers it", () => {
+  assert.deepEqual(specOwner({ owner: "octo-me", owner_is_you: true }), { kind: "yours" });
+  assert.deepEqual(specOwner({ owner: null, owner_is_you: false }), { kind: "open" });
+  assert.deepEqual(specOwner({ owner: "octo-mate", owner_is_you: false }), { kind: "other", login: "octo-mate" });
+  // Not known yet (not read, or an older server): the panel stays as it was.
+  assert.equal(specOwner(undefined), null);
+  assert.equal(specOwner(null), null);
+  assert.equal(specOwner({}), null);
+  // The chat's issue card says the same as the panel.
+  assert.equal(ownerFact({ kind: "other", login: "octo-mate" }), "Delivered by @octo-mate");
+  assert.equal(ownerFact({ kind: "open" }), "Open to the team");
+  assert.equal(ownerFact({ kind: "yours" }), null);
+  assert.equal(ownerFact(null), null);
+});
+
+test("a spec someone else owns counts its tickets on GitHub: closed is done, in-progress is in progress, with its Owner in the who column", () => {
+  // 14 tickets, 3 closed on GitHub and #44 being built in the Owner's Loft.
+  const tickets: GithubTicket[] = Array.from({ length: 14 }, (_, i) => ({ number: 41 + i, title: `Ticket ${41 + i}`, state: i < 3 ? "closed" : i === 3 ? "in_progress" : "open" }));
+  const g = githubProgress("octo-mate", tickets);
+  assert.deepEqual([g.done, g.total], [3, 14]);
+  assert.deepEqual(g.segments.slice(0, 5), ["done", "done", "done", "active", "todo"]);
+  // The state stays short, so a long login can't push the row past a phone's panel; the login has its own column.
+  assert.deepEqual(g.rows.slice(2, 5).map((r) => [r.number, r.text, r.tone, r.owner]), [[43, "done", "good", null], [44, "in progress", "accent", "octo-mate"], [45, "open", "muted", null]]);
+  assert.deepEqual(githubProgress("octo-mate", []), { done: 0, total: 0, segments: [], rows: [] });
+});
+
+test("Take over's confirmation says who delivers the spec today and that only its open tickets move", () => {
+  const tickets: GithubTicket[] = Array.from({ length: 14 }, (_, i) => ({ number: 41 + i, title: `Ticket ${41 + i}`, state: i < 3 ? "closed" : i === 3 ? "in_progress" : "open" }));
+  const c = takeOverConfirm("octo-mate", tickets, false);
+  assert.equal(c.text, "@octo-mate delivers this spec today. Take over makes you its Owner on GitHub, and of its 11 open tickets, so this Loft delivers it and theirs pauses its Delivery. The 3 done tickets stay as they are.");
+  assert.equal(c.mockups, null);
+  // One of each, none, or tickets GitHub didn't give.
+  assert.match(takeOverConfirm("octo-mate", [tickets[0], tickets[5]], undefined).text, /, and of its open ticket, so .* The done ticket stays as it is\.$/);
+  assert.match(takeOverConfirm("octo-mate", [], undefined).text, /Owner on GitHub, so this Loft/);
+  assert.match(takeOverConfirm("octo-mate", undefined, undefined).text, /, and of its open tickets, so this Loft delivers it and theirs pauses its Delivery\.$/);
+});
+
+test("Take over's confirmation counts only the open tickets in the spec's repo and names those in another repo, which keep their Owner", () => {
+  const tickets: GithubTicket[] = [
+    { number: 81, title: "Done", state: "closed" },
+    { number: 82, title: "Here", state: "open" },
+    { number: 83, title: "Agent", state: "open", repo: "octo/agent" },
+  ];
+  assert.equal(takeOverConfirm("octo-mate", tickets, false).text, "@octo-mate delivers this spec today. Take over makes you its Owner on GitHub, and of its open ticket, so this Loft delivers it and theirs pauses its Delivery. octo/agent#83 is in another repo, so it keeps its Owner. The done ticket stays as it is.");
+  // Several elsewhere, none here; a closed one elsewhere is just done.
+  const away: GithubTicket[] = [
+    { number: 83, title: "Agent", state: "in_progress", repo: "octo/agent" },
+    { number: 9, title: "Docs", state: "open", repo: "octo/docs" },
+    { number: 84, title: "Old", state: "closed", repo: "octo/agent" },
+  ];
+  assert.equal(takeOverConfirm("octo-mate", away, false).text, "@octo-mate delivers this spec today. Take over makes you its Owner on GitHub, so this Loft delivers it and theirs pauses its Delivery. octo/agent#83 and octo/docs#9 are in other repos, so they keep their Owner. The done ticket stays as it is.");
+});
+
+test("Take over's confirmation warns when the spec's UI grill left its mockups in another Loft", () => {
+  const c = takeOverConfirm("octo-mate", [], true);
+  assert.equal(c.mockups, "Its UI grill ran in another Loft, which keeps its spec mockups: the Designer and the Dev here get its UI section as text only.");
 });

@@ -1,5 +1,7 @@
-import { useState } from "react";
-import { ChevronRight, CircleCheck, CircleDot, GitPullRequest } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { MENU_ROW, MENU_SELECT, MenuButton, MenuRow } from "../components/MenuButton";
+import { Toggle } from "../components/Toggle";
+import { ChevronRight, CircleCheck, CircleDot, GitPullRequest, SlidersHorizontal } from "lucide-react";
 import type { Agent, Task } from "../lib/api";
 import { cx } from "../lib/format";
 import { relTime } from "../lib/time";
@@ -9,6 +11,7 @@ import { Origin } from "../components/Origin";
 import { parseFilters, withFilters } from "../lib/issueFilters";
 import { Sticker } from "../components/Sticker";
 import { GithubUser } from "../components/GithubUser";
+import { PriorityChip } from "../components/PriorityControl";
 import { STAGES, arrange, deliveryOf, parseBoard, specOfAgent, stageOf, ticketState, ticketsOf, withBoard, DROPPED, specMeta, type BoardOptions, type BoardType, type BoardTicket, type DeliverySummary, type SortKey, type Stage } from "../lib/specViews";
 import { Badge, Bar, STAGE_TONE, TONE_BG, TONE_TEXT, Who, progressOf, type Ctx } from "./SpecViews";
 
@@ -44,6 +47,7 @@ function TicketCard({ t, dense, agentById, open }: { t: BoardTicket; dense: bool
       <div className="flex items-start gap-1.5">
         <span className="font-mono text-[10.5px] text-fg-3">{t.number ? `#${t.number}` : "·"}</span>
         <span className={cx("min-w-0 flex-1 leading-snug", dense ? "truncate text-[12px]" : "text-[12.5px]", t.state === "closed" && "text-fg-3")}>{t.title}</span>
+        <PriorityChip value={t.priority} />
       </div>
       {(!dense || t.current || !!t.waiting_on?.length || t.waiting_for_ci || !!t.waiting || t.waiting_for_lead || t.state === "needs_human") && (
         <div className="mt-1 flex flex-wrap items-center gap-1">
@@ -88,7 +92,7 @@ function SpecHead({ s, v, children }: { s: Task; v: View; children?: React.React
   const d = deliveryOf(s, v.deliveries), stage = stageOf(s, d), p = progressOf(s, d, v.tasks), m = specMeta(s);
   return (
     <button onClick={() => v.openSpec(s.id)} className="block w-full space-y-1.5 text-left">
-      <div className="flex flex-wrap items-start gap-x-2 gap-y-1"><span className={cx("min-w-[9rem] flex-1 leading-snug", v.o.dense ? "truncate text-[12.5px]" : "text-[13px]")}>{s.title}</span><Badge stage={stage} d={d} /></div>
+      <div className="flex flex-wrap items-start gap-x-2 gap-y-1"><span className={cx("min-w-[9rem] flex-1 leading-snug", v.o.dense ? "truncate text-[12.5px]" : "text-[13px]")}>{s.title}</span><PriorityChip value={s.priority} /><Badge stage={stage} d={d} /></div>
       {p && <Bar {...p} stage={stage} />}
       {!v.o.dense && <Who d={d} agentById={v.agentById} />}
       <div className="flex flex-wrap items-center gap-x-2 font-mono text-[10.5px] text-fg-3">{d?.standalone && <span className="inline-flex items-center gap-1" title="A standalone ticket: no spec"><CircleDot className="size-3" />ticket</span>}<span title={d?.standalone ? "Where this ticket lives" : "Where this spec lives"}>{m.ref}</span>{m.project && <span title="Project">{m.project}</span>}{d?.pr && <span className="inline-flex items-center gap-1"><GitPullRequest className="size-3" />#{d.pr}</span>}{s.owner && <span className="ml-auto text-fg-2"><GithubUser login={s.owner} bare /></span>}</div>
@@ -162,44 +166,51 @@ function Cards(v: View) {
 
 const chip = (on: boolean) => cx("chip text-[12px]", on && "border-accent/40 text-accent");
 
-/** The board's own options, under the page's shared filter bar; they all live in the URL. */
-function Options({ params, setParams }: { params: URLSearchParams; setParams: (n: URLSearchParams) => void }) {
+/** The toolbar: one row of the kind, the stage chips and Needs you, then the page's Filter menu (`filter`) and the board's
+ *  own View menu on the right. Everything lives in the URL. */
+function Options({ params, setParams, filter }: { params: URLSearchParams; setParams: (n: URLSearchParams) => void; filter: ReactNode }) {
   const o = parseBoard(params);
   const set = (c: Partial<BoardOptions>) => setParams(withBoard(params, c));
   const closed = parseFilters(params).closed;
+  const toggle = (label: string, on: boolean, flip: () => void, title?: string) => <div className={MENU_ROW} title={title}><Toggle end label={label} on={on} onChange={flip} /></div>;
   return (
-    <div className="border-b border-line px-4 pb-3 pt-3">
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="flex items-center gap-0.5 rounded-full border border-line bg-ink-900 p-0.5" role="group" aria-label="Show">
-          {([["all", "All"], ["issues", "Issues"], ["specs", "Specs"]] as [BoardType, string][]).map(([key, label]) => (
-            <button key={key} onClick={() => set({ type: key })} aria-pressed={o.type === key} className={cx("rounded-full px-2.5 py-0.5 text-[12px]", o.type === key ? "bg-white/[0.08] text-fg" : "text-fg-3 hover:text-fg")}>{label}</button>
-          ))}
-        </div>
-        <span className="mx-1 h-4 w-px bg-line" />
-        <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Spec state">
-          {STAGES.map((st: { key: Stage; label: string }) => {
-            const on = o.stages.includes(st.key);
-            return <button key={st.key} aria-pressed={on} onClick={() => set({ stages: on ? o.stages.filter((x) => x !== st.key) : [...o.stages, st.key] })} className={chip(on)}>{st.label}</button>;
-          })}
-        </div>
-        <span className="mx-1 h-4 w-px bg-line" />
-        <button className={chip(o.needsMe)} aria-pressed={o.needsMe} onClick={() => set({ needsMe: !o.needsMe })} title="Ready to merge, or something needs a human">{NEEDS_YOU_LABEL}</button>
-        <button className={chip(closed)} aria-pressed={closed} onClick={() => setParams(withFilters(params, { closed: !closed }))} title="Closed issues in the Issues column">Show closed</button>
-        <button className={chip(o.showDropped)} aria-pressed={o.showDropped} onClick={() => set({ showDropped: !o.showDropped })} title="Specs closed as not planned">Show dropped</button>
-        <button className={chip(o.hideShipped)} aria-pressed={o.hideShipped} onClick={() => set({ hideShipped: !o.hideShipped })}>Hide shipped</button>
-        <button className={chip(o.byProject)} aria-pressed={o.byProject} onClick={() => set({ byProject: !o.byProject })}>Group by project</button>
-        <button className={chip(o.dense)} aria-pressed={o.dense} onClick={() => set({ dense: !o.dense })}>Compact</button>
-        <select value={o.sort} onChange={(e) => set({ sort: e.target.value as SortKey })} className="chip bg-ink-850 text-[12px]" aria-label="Sort">
-          <option value="activity">Sort: recent activity</option><option value="progress">Sort: progress</option>
-        </select>
+    <div className="flex flex-wrap items-center gap-2 px-5 pb-2 max-md:px-4">
+      <div className="flex items-center gap-0.5 rounded-full border border-line bg-ink-900 p-0.5" role="group" aria-label="Show">
+        {([["all", "All"], ["issues", "Issues"], ["specs", "Specs"]] as [BoardType, string][]).map(([key, label]) => (
+          <button key={key} onClick={() => set({ type: key })} aria-pressed={o.type === key} className={cx("rounded-full px-2.5 py-0.5 text-[12px]", o.type === key ? "bg-white/[0.08] text-fg" : "text-fg-3 hover:text-fg")}>{label}</button>
+        ))}
+      </div>
+      <span className="mx-1 h-4 w-px bg-line max-md:hidden" />
+      <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Spec state">
+        {STAGES.map((st: { key: Stage; label: string }) => {
+          const on = o.stages.includes(st.key);
+          return <button key={st.key} aria-pressed={on} onClick={() => set({ stages: on ? o.stages.filter((x) => x !== st.key) : [...o.stages, st.key] })} className={chip(on)}>{st.label}</button>;
+        })}
+      </div>
+      <span className="mx-1 h-4 w-px bg-line max-md:hidden" />
+      <button className={chip(o.needsMe)} aria-pressed={o.needsMe} onClick={() => set({ needsMe: !o.needsMe })} title="Ready to merge, or something needs a human">{NEEDS_YOU_LABEL}</button>
+      <div className="relative ml-auto flex items-center gap-2">
+        {filter}
+        <MenuButton label="View" icon={<SlidersHorizontal className="size-3.5" />} set={[closed, o.showDropped, o.hideShipped, o.byProject, o.dense, o.sort !== "activity"].filter(Boolean).length}>
+          {toggle("Show closed", closed, () => setParams(withFilters(params, { closed: !closed })), "Closed issues in the Issues column")}
+          {toggle("Show dropped", o.showDropped, () => set({ showDropped: !o.showDropped }), "Specs closed as not planned")}
+          {toggle("Hide shipped", o.hideShipped, () => set({ hideShipped: !o.hideShipped }))}
+          {toggle("Group by project", o.byProject, () => set({ byProject: !o.byProject }))}
+          {toggle("Compact", o.dense, () => set({ dense: !o.dense }))}
+          <MenuRow label="Sort">
+            <select value={o.sort} onChange={(e) => set({ sort: e.target.value as SortKey })} className={MENU_SELECT} aria-label="Sort">
+              <option value="activity">Recent activity</option><option value="progress">Progress</option>
+            </select>
+          </MenuRow>
+        </MenuButton>
       </div>
     </div>
   );
 }
 
 /** The whole page of the board. `issues` are the Issues column (see `boardIssues`); `kept` are the specs the shared filters and the board's options let through (see `boardSpecs`). */
-export function BoardPage({ kept, issues, loaded, params, setParams, openSpec, openTicket, ...c }: Ctx & {
-  kept: Task[]; issues: Task[]; loaded: boolean; params: URLSearchParams; setParams: (n: URLSearchParams) => void; openSpec: (id: string) => void; openTicket: (id: string) => void;
+export function BoardPage({ filter, kept, issues, loaded, params, setParams, openSpec, openTicket, ...c }: Ctx & {
+  filter: ReactNode; kept: Task[]; issues: Task[]; loaded: boolean; params: URLSearchParams; setParams: (n: URLSearchParams) => void; openSpec: (id: string) => void; openTicket: (id: string) => void;
 }) {
   const o = parseBoard(params);
   const [all, setAll] = useState(false);
@@ -210,7 +221,7 @@ export function BoardPage({ kept, issues, loaded, params, setParams, openSpec, o
   const v: View = { ...c, specs: shown, issues, loaded, o, openSpec, openTicket };
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
-      <Options params={params} setParams={setParams} />
+      <Options params={params} setParams={setParams} filter={filter} />
       {!loaded && <div className="px-4 pt-3 font-mono text-[11px] text-fg-3">Loading Deliveries…</div>}
       <div className="flex min-h-0 flex-1 flex-col pt-3">
         <Cards {...v} />

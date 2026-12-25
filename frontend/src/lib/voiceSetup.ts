@@ -65,19 +65,9 @@ export function onVoiceChanged(fn: () => void): () => void {
   return () => window.removeEventListener(VOICE_CHANGED, fn);
 }
 
-/** Settings' "On this page" title for a card: the voice card says "this machine" where Whisper transcribes. */
-export function sectionTitle(id: string, title: string, onThisMachine: boolean): string {
-  return id === "voice" && onThisMachine ? "Voice on this machine" : title;
-}
-
 /** The title of a failed screen: a model that downloaded but wouldn't load isn't "the download". */
 export function failedTitle(reason: string | undefined): string {
   return reason?.toLowerCase().startsWith("couldn't load") ? "Voice couldn't start" : "The download didn't finish";
-}
-
-/** Why this build has no voice: the server's reason as a sentence ("This build has no voice engine. … run ./setup.sh …."). */
-export function unavailableText(reason: string | undefined): string {
-  return sentence(reason) || "Voice isn't installed in this build.";
 }
 
 /** Where "Install voice" is: the tools to get, the build to start, the build running, Loft restarting, or the build failed. */

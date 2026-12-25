@@ -198,7 +198,7 @@ mod tests {
         st.db.save_permission(&PermissionRequest {
             id: id.into(), agent_id: agent_id.into(), source: "prompt".into(), tool_name: "Bash".into(),
             input: serde_json::json!({ "command": "git push https://x:ghp_abcdefghijklmnopqrstuvwxyz123456@github.com/o/r" }),
-            reason: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+            reason: String::new(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
         }).unwrap();
     }
 
@@ -287,7 +287,8 @@ mod tests {
         assert_eq!(got(&seen, &now_kind).last().unwrap().1["aps"]["alert"]["title"], serde_json::json!("Lead: round 2"));
     }
 
-    /// A Delivery stalled by the restart is news, though the first look takes what's waiting as old.
+    /// A Delivery the restart stalls again soon after Loft resumed it on its own is news, though the first look
+    /// takes what's waiting as old.
     #[tokio::test]
     async fn a_delivery_stalled_by_the_restart_is_pushed_on_the_first_look() {
         let seen = crate::apns::tests::fake_apns();
@@ -302,8 +303,14 @@ mod tests {
         (d.resume_to, d.stall_reason, d.stalled_at) = ("running".into(), "no_call".into(), now());
         st.db.save_delivery(&d).unwrap();
         permission(&st, "old", &dev.id);
+        // Spec #60's restart stall Loft resumes itself: nothing is pushed for it.
+        let mut quiet: crate::db::Delivery = serde_json::from_value(serde_json::json!({ "repo": "o/r", "spec": 60, "state": "final_review", "created_at": now() })).unwrap();
+        st.db.save_delivery(&quiet).unwrap();
+        // Loft resumed spec #40 on its own a moment ago, so this restart leaves it to the user.
+        (quiet.spec, quiet.auto_resumes) = (40, vec![now()]);
+        st.db.save_delivery(&quiet).unwrap();
 
-        crate::delivery::stall_lost_runs(&st);
+        assert_eq!(crate::delivery::stall_lost_runs(&st), [("o/r".to_string(), 60)]);
         let mut p = Pusher::default();
         tick(&st, &mut p).await;
         let pushes = got(&seen, &phone);

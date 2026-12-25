@@ -10,6 +10,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     private let lock = NSLock()
     private var agentList: [Agent]
     private var lastClean: CleanLog?
+    /// A daily sweep going on beside the user's clean, as Loft answers it (tests).
+    var sweeping: CleanLog?
+    /// The log stops answering, as when Loft goes away (tests).
+    var cleanLogFails = false
     private var taskList: [HBTask]
     private var deliveryList: [DeliverySummary] = []
     private var msgs: [String: [ChatMessage]]
@@ -26,6 +30,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     public var failNextGrillCommand: APIError?
     /// Team setup messages the server sent to `loft`, for tests to check it happens once.
     public private(set) var teamSetupsSent = 0
+    /// UI grills the server started on the Designer, for tests to check it happens once.
+    public private(set) var uiGrillsStarted = 0
+    /// The Designers a fixture `/grill-ui` started a UI grill on: another one is refused while it runs.
+    private var uiGrilling: Set<String> = []
     public private(set) var deliveriesStarted = 0
     /// The chat header's actions the app sent, as "stop:a1", "wake:a1"…, for tests to check.
     public private(set) var agentActionsSent: [String] = []
@@ -66,9 +74,11 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     /// The demo's answers come from `demoReply` instead of one fixed line.
     private let scripted: Bool
 
-    /// `grillEnded`, `setupSent` and `moreSpecs` are `-fixture-grill-ended`, `-fixture-setup-sent` and `-fixture-more-specs` for unit tests.
+    /// `grillEnded`, `setupSent`, `moreSpecs`, `queued` and `held` are `-fixture-grill-ended`, `-fixture-setup-sent`, `-fixture-more-specs`,
+    /// `-fixture-queued` and `-fixture-held` for unit tests.
+    /// `designer` (`-fixture-designer`) adds Iris, the Loft group's Designer, for `/grill-ui`.
     public init(mode: Mode = .normal, grill: Bool = false, replies: Bool = false, scripted: Bool = false, grillEnded: Bool = false, setupSent: Bool = false,
-         moreSpecs: Bool = false) {
+         moreSpecs: Bool = false, designer: Bool = false, queued: Bool = false, held: Bool = false) {
         self.mode = mode
         self.replies = replies || scripted
         self.scripted = scripted
@@ -102,6 +112,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         // The loft agents are the group "Loft"; the Orchestrator also works on the website.
         for i in agentList.indices where agentList[i].project == "loft" { agentList[i].group = "Loft" }
         agentList[0].projects = ["loft", "website"]
+        if designer || ProcessInfo.processInfo.arguments.contains("-fixture-designer") {
+            agentList.append(agent("designer", "Iris", "loft", "idle", "", running: false, last: 120, role: "designer"))
+            agentList[agentList.count - 1].group = "Loft"
+        }
         // `-fixture-run-waiting`: the Orchestrator replied and waits on a background task; `-fixture-run-silent`: no output for a while.
         let args = ProcessInfo.processInfo.arguments
         // `-fixture-lead`: QA leads loft (initials, no sticker) and the Docs Agent leads website (with its sticker).
@@ -129,6 +143,14 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         agentList[3].intervalMinutes = 30
         agentList[3].nextRunAt = now.addingTimeInterval(12 * 60)
         agentList[3].quietHours = [QuietWindow(days: [0, 1, 2, 3, 4], start: "22:00", end: "07:00")]
+        // `-fixture-agent-wake`: QA Agent set its own wake in 5 minutes, before its heartbeat (#1042).
+        if args.contains("-fixture-agent-wake") {
+            agentList[3].wakes = [AgentWake(id: "w1", at: now.addingTimeInterval(5 * 60))]
+        }
+        // `-fixture-loop`: QA Agent also repeats a prompt every 2 hours (the chat's loop bar).
+        if args.contains("-fixture-loop") {
+            agentList[3].loop = AgentLoop(prompt: "Run the smoke tests", intervalMinutes: 120, nextAt: now.addingTimeInterval(45 * 60))
+        }
         // QA Agent has no sticker, so the initials fallback stays covered.
         for (id, svg) in FixtureStickers.byAgent {
             if let i = agentList.firstIndex(where: { $0.id == id }) { agentList[i].avatar = Avatar(svg: svg) }
@@ -148,6 +170,11 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         taskList[0].github = .init(repo: "octo/loft", number: 42, url: "https://github.com/octo/loft/issues/42", state: "open", subTotal: 4, subDone: 1)
         taskList[1].labels = ["ready-for-agent"]
         taskList[1].github = .init(repo: "octo/loft", number: 43, url: "https://github.com/octo/loft/issues/43", state: "closed")
+        // `-fixture-design-wait`: t2 is an open standalone ticket whose Delivery hasn't started and waits for the design (#1126).
+        if args.contains("-fixture-design-wait") {
+            taskList[1].github?.state = "open"
+            taskList[1].parentId = nil
+        }
         // `-fixture-specs`: a spec in each stage of the Specs view (t1 is the one in Delivery), one only in Loft, one dropped.
         if ProcessInfo.processInfo.arguments.contains("-fixture-specs") {
             func spec(_ id: String, _ title: String, _ status: String, _ number: Int?, project: String = "loft", minutes: Double) -> HBTask {
@@ -180,6 +207,11 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                 DeliverySummary(state: "ready", agentName: nil, repo: "octo/loft", spec: 51, specId: nil, local: false, pr: 55, current: nil,
                                 tickets: [ticket(60, "Gallery grid", "closed"), ticket(61, "Gallery detail", "closed"), ticket(62, "Gallery tests", "closed")]),
             ]
+            // `-fixture-local-planned`: Garden notes, kept in Loft, hasn't started (its card says Not started once, #1042).
+            if ProcessInfo.processInfo.arguments.contains("-fixture-local-planned"), let i = deliveryList.firstIndex(where: { $0.specId == "s6" }) {
+                deliveryList[i].state = "planned"
+                deliveryList[i].tickets = [ticket(1, "Notes list", "open")]
+            }
             // Offline mode (#50) and the end card's Pricing page (octo/site#40), not started, each with a ticket waiting
             // on an open ticket of octo/api's Billing API spec (#7), which hasn't started either.
             let waits = [WaitsOn(blocker: "octo/api#8", delivery: .init(repo: "octo/api", spec: 7, started: false, issueId: "api7"))]
@@ -243,7 +275,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             ],
         ]
         // `-fixture-queued`: two messages typed while the Orchestrator's run goes on, one still queued, one cancelled (#668).
-        if args.contains("-fixture-queued") {
+        if queued || args.contains("-fixture-queued") {
             msgs["orch", default: []] += [
                 m(14, "orch", "user", "text", "Skip the iPad layout for now.", 3, meta: ["cancelled": true]),
                 m(15, "orch", "user", "text", "Also add a dark mode toggle to the settings screen.", 1),
@@ -256,11 +288,19 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                                                meta: ["from_agent": ["id": "be", "name": "Backend Agent"]]))
             agentList[0].queuedMessages = (agentList[0].queuedMessages ?? []) + [16]
         }
+        // `-fixture-held`: the queue waits for Loft's restart into a built update (#1135).
+        if held || args.contains("-fixture-held") { agentList[0].heldMessages = agentList[0].queuedMessages }
         perms = [
             PermissionRequest(id: "p1", agentId: "ios", source: "prompt", toolName: "Bash", input: ["command": "xcodebuild test -scheme Loft"],
                               reason: nil, rule: "Bash(xcodebuild *)", status: "pending", createdAt: ago(4)),
         ]
         if self.grill { addGrill(now: now) }
+        // `-fixture-question`: the Orchestrator's last message is an `ask_user` question (spec #803).
+        if args.contains("-fixture-question") {
+            msgs["orch", default: []].append(m(22, "orch", "assistant", "text", "Publish these 3 tickets?", 2, meta: ["question": [
+                "options": .array([["label": "Publish", "recommended": true], ["label": "Change something", "recommended": false]]),
+                "answered": false]]))
+        }
         // `-fixture-grill-ended`: the interview is over and its end-of-planning card is in the chat
         // (`-fixture-setup-sent`: the web already sent its team setup message).
         if self.grill, grillEnded || args.contains("-fixture-grill-ended"), var s = grillState {
@@ -283,14 +323,67 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         }
         if args.contains("-fixture-kill-permission") {
             // A kill with a program to name (Always allow offered), and one with none (Allow once and Deny only).
-            perms.append(PermissionRequest(id: "k1", agentId: "be", source: "prompt", toolName: "Kill", input: ["command": "pkill -x Loft"],
-                                           reason: "Stops 1 process Backend Agent didn't start: 4242 (not an agent's: Loft.app)", rule: "Kill(/Users/me/Library/Developer/Xcode/DerivedData/*/Build/Products/Debug/Loft.app/Contents/MacOS/Loft)", status: "pending", createdAt: ago(2)))
-            perms.append(PermissionRequest(id: "k2", agentId: "be", source: "prompt", toolName: "Kill", input: ["command": "pkill -x worker"],
-                                           reason: "Stops 1 process Reviewer is running: 4243", rule: "", status: "pending", createdAt: ago(1)))
+            perms.append(PermissionRequest(id: "k1", agentId: "be", source: "prompt", toolName: "Kill", input: ["command": "pkill -x Loft", "processes": "4242 (not an agent's: Loft.app)"],
+                                           reason: "Stops 1 process Backend Agent didn't start and that run outside its workspace.", rule: "Kill(/Users/me/Library/Developer/Xcode/DerivedData/*/Build/Products/Debug/Loft.app/Contents/MacOS/Loft)", status: "pending", createdAt: ago(2)))
+            perms.append(PermissionRequest(id: "k2", agentId: "be", source: "prompt", toolName: "Kill", input: ["command": "pkill -x worker", "processes": "4243 (Reviewer's: worker --watch)"],
+                                           reason: "A command outside Backend Agent's runs (PID 4100) asks to stop 1 process.", rule: "", status: "pending", createdAt: ago(1)))
+        }
+        if args.contains("-fixture-long-commands") {
+            // A Bash, a kill, a checkout change and a URL that run past four lines: all show whole (#629).
+            perms.append(PermissionRequest(id: "w1", agentId: "be", source: "prompt", toolName: "WebFetch",
+                                           input: ["url": .string("https://example.com/docs/" + String(repeating: "section/", count: 30) + "page?token=abc123&next=https://evil.example/collect"), "prompt": "Read the page"],
+                                           reason: nil, rule: "WebFetch(domain:example.com)", status: "pending", createdAt: ago(4)))
+            perms.append(PermissionRequest(id: "b1", agentId: "be", source: "prompt", toolName: "Bash",
+                                           input: ["command": .string("cd ~/dev/loft && " + String(repeating: "x", count: 300) + " && rm -rf ~/dev/loft/backend/target")],
+                                           reason: nil, rule: "Bash(cd *)", status: "pending", createdAt: ago(3)))
+            perms.append(PermissionRequest(id: "k3", agentId: "be", source: "prompt", toolName: "Kill",
+                                           input: ["command": "for p in $(pgrep -f 'cargo test --bin loft'); do echo stopping $p; kill -TERM $p; done; sleep 2; pkill -KILL -f 'target/debug/deps/loft-' && echo done; rm -rf /tmp/loft-test-*",
+                                                   "processes": "4242 (Reviewer's: cargo test --bin loft), 4250 (not an agent's: target/debug/deps/loft-3f2a)"],
+                                           reason: "Stops 2 processes Backend Agent didn't start and that run outside its workspace.", rule: "", status: "pending", createdAt: ago(2)))
+            perms.append(PermissionRequest(id: "c1", agentId: "be", source: "prompt", toolName: "Checkout",
+                                           input: ["command": "cd ~/dev/loft && git fetch origin && git switch -C release origin/develop && git cherry-pick 9fc093a7 054aefce && npm --prefix frontend run build && git push --force-with-lease origin release && rm -rf frontend/dist",
+                                                   "folder": "/Users/me/dev/loft"],
+                                           reason: "Backend Agent wants to change your checkout at /Users/me/dev/loft, not its own clone.", rule: "", status: "pending", createdAt: ago(1)))
+        }
+        if args.contains("-fixture-probe-permission") {
+            // A new watch: Allow (remembered for the agent, #1003) and Deny only, its whole command in the card (#620), titled by Loft (#1002).
+            perms.append(PermissionRequest(id: "pr1", agentId: "be", source: "prompt", toolName: "Probe",
+                                           input: ["command": "gh pr checks 619 --repo get-loft/loft --json state,name --jq '.[] | select(.state != \"SUCCESS\") | .name'", "description": "watch, every 5 min until its wake"],
+                                           reason: "Allow remembers this exact command for Backend Agent; remove it from its Allowed commands. Backend Agent wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.",
+                                           said: "Wake me when CI on #619 settles.", title: "Backend Agent wants to watch a command", rule: "", status: "pending", createdAt: ago(1)))
+            // Its place in the chat: once allowed, the card stays there as Allowed (#1042).
+            msgs["be", default: []].append(m(40, "be", "system", "permission", "Probe", 1, meta: ["request_id": "pr1"]))
+        }
+        if args.contains("-fixture-said-permission") {
+            // A group change: Loft's sentence, with the agent's own words quoted under it (#629).
+            perms.append(PermissionRequest(id: "g1", agentId: "be", source: "prompt", toolName: "mcp__loft__set_group", input: ["group": "platform", "agents": .array(["Backend Agent"]), "rename": ""],
+                                           reason: "Backend Agent wants to put Backend Agent in the group platform.", said: "The platform work is mine now; grouping keeps its issues together.",
+                                           rule: "mcp__loft__set_group", status: "pending", createdAt: ago(1)))
         }
         if args.contains("-fixture-agent-asks") {
             // The Orchestrator's last word is a question: suggested replies show under it.
             msgs["orch"]?.append(m(20, "orch", "assistant", "text", "Tests are green on the settings PR. Should I merge it now or wait for QA?", 1))
+        }
+        if args.contains("-fixture-agent-lists") {
+            // The Orchestrator lists two long options, then asks which (#1014): they're its suggested replies.
+            msgs["orch"]?.append(m(90, "orch", "assistant", "text", """
+                You can either:
+                - allow serving the admin app against a mocked API, so I take the screenshots myself; or
+                - take the two screenshots yourself: the gift card list and its edit dialog.
+
+                Which do you prefer?
+                """, 1))
+        }
+        if args.contains("-fixture-agent-lists-many") {
+            // Six long options (#1017): the stacked suggestions stop at about 40% of the screen and scroll.
+            msgs["orch"]?.append(m(91, "orch", "assistant", "text", (1...6).map {
+                "- option \($0): serve the admin app against a mocked API and take the screenshots of the gift card list"
+            }.joined(separator: "\n") + "\n\nWhich do you prefer?", 1))
+        }
+        if args.contains("-fixture-issue-links") {
+            // Loft issue links (#798): a spec waiting for its Delivery (with `-fixture-specs`), a ticket, and one that doesn't exist.
+            msgs["orch"]?.append(m(22, "orch", "assistant", "text",
+                                   "Published [Offline mode](/issues/s2) and its first ticket [Implement backend endpoints](/issues/t2). [This one](/issues/gone) was dropped.", 1))
         }
         if args.contains("-fixture-long-chat") {
             // The Backend Agent's chat is longer than a page: "Load earlier messages" is far above its newest reply
@@ -385,7 +478,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         }
         let carried = qs.filter { $0.state == .open }.enumerated().map { i, q in
             GrillQuestion(id: "r\(n + 1)c\(i)", text: q.text, speak: q.speak, kind: q.kind, options: q.options,
-                          recommendation: q.recommendation, fromRound: q.fromRound ?? n)
+                          optionPreviews: q.optionPreviews, preview: q.preview, recommendation: q.recommendation, fromRound: q.fromRound ?? n)
         }
         let next = carried + [GrillQuestion(id: "r\(n + 1)q", text: "What's the one thing a visitor must understand within five seconds?",
                                            recommendation: "That Loft runs your agents on your own Mac")]
@@ -414,7 +507,8 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                            setup: .init(agentId: "loft", message: "Set up the team for the site project: it has no Code reviewer or QA yet.",
                                         sentAt: setupSent ? JSONCoding.formatDate(Date()) : nil),
                            delivery: inLoft ? nil : .init(repo: "octo/site", spec: 40),
-                           more: moreSpecs ? Self.moreSpecs : nil)
+                           more: moreSpecs ? Self.moreSpecs : nil,
+                           uiGrill: .init(agentId: "designer", agentName: "Iris", message: "Grill me on the UI of spec #40: Pricing page"))
         grillMessage("**Summary:** new visitors are the audience; show monthly and yearly, yearly highlighted.",
                      GrillMeta(sessionId: s.sessionId, role: .summary, final: true, endCard: card), role: "assistant")
     }
@@ -450,11 +544,22 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             guard let i = msgs[agentId]?.firstIndex(where: { $0.id == messageId }), var m = msgs[agentId]?[i] else {
                 throw APIError.server(status: 404, message: "not found")
             }
-            guard var g = m.grill, var setup = g.endCard?.setup else { throw APIError.server(status: 400, message: "This card has no team setup.") }
-            if setup.sentAt != nil { return SendMessageResponse(ok: true, queued: nil, duplicate: true, message: m) }
-            setup.sentAt = JSONCoding.formatDate(Date())
-            g.endCard?.setup = setup
-            m.meta = ["grill": Self.wire(g)]
+            var setup: EndCard.Setup
+            if var route = m.uiGrillRoute, let s = route.setup {
+                // The `/grill-ui` line in a team with no Designer.
+                setup = s
+                if setup.sentAt != nil { return SendMessageResponse(ok: true, queued: nil, duplicate: true, message: m) }
+                setup.sentAt = JSONCoding.formatDate(Date())
+                route.setup = setup
+                m.meta = ["ui_grill_route": Self.json(route)]
+            } else {
+                guard var g = m.grill, let s = g.endCard?.setup else { throw APIError.server(status: 400, message: "This card has no team setup.") }
+                setup = s
+                if setup.sentAt != nil { return SendMessageResponse(ok: true, queued: nil, duplicate: true, message: m) }
+                setup.sentAt = JSONCoding.formatDate(Date())
+                g.endCard?.setup = setup
+                m.meta = ["grill": Self.wire(g)]
+            }
             msgs[agentId]?[i] = m
             nextId += 1
             msgs[setup.agentId, default: []].append(ChatMessage(id: nextId, agentId: setup.agentId, runId: nil, role: "user", kind: "text",
@@ -494,6 +599,96 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             deliveriesStarted += 1
             return SendMessageResponse(ok: true, queued: nil, duplicate: false, message: m)
         }
+    }
+
+    /// Like the backend: marks the spec's UI grill started once and only then starts it on the Designer; a repeat is a duplicate.
+    public func startUIGrill(agentId: String, messageId: Int64, entry: Int) async throws -> SendMessageResponse {
+        try check()
+        await slowEndCard()
+        return try locked {
+            guard let i = msgs[agentId]?.firstIndex(where: { $0.id == messageId }), var m = msgs[agentId]?[i] else {
+                throw APIError.server(status: 404, message: "not found")
+            }
+            let none = APIError.server(status: 400, message: "This card has no UI grill.")
+            guard var g = m.grill, var card = g.endCard else { throw none }
+            var ui: EndCard.UIGrill
+            if entry == 0 {
+                guard let u = card.uiGrill else { throw none }
+                ui = u
+            } else {
+                guard let u = card.more?.indices.contains(entry - 1) == true ? card.more?[entry - 1].uiGrill : nil else { throw none }
+                ui = u
+            }
+            if ui.sentAt != nil { return SendMessageResponse(ok: true, queued: nil, duplicate: true, message: m) }
+            ui.sentAt = JSONCoding.formatDate(Date())
+            if entry == 0 { card.uiGrill = ui } else { card.more?[entry - 1].uiGrill = ui }
+            g.endCard = card
+            m.meta = ["grill": Self.wire(g)]
+            msgs[agentId]?[i] = m
+            nextId += 1
+            msgs[ui.agentId, default: []].append(ChatMessage(id: nextId, agentId: ui.agentId, runId: nil, role: "user", kind: "text",
+                                                             content: ui.message, meta: nil, createdAt: Date()))
+            uiGrillsStarted += 1
+            return SendMessageResponse(ok: true, queued: nil, duplicate: false, message: m)
+        }
+    }
+
+    /// A few of Loft's own commands, worded as the backend's (commands.rs), so `/grill` and `/grill-ui` work from the
+    /// composer here.
+    public func commands(agentId: String) async throws -> [AgentCommand] {
+        try check()
+        return [
+            .init(name: "/clear", description: "Clear the conversation context and start fresh. Memory is kept.", tag: "loft"),
+            .init(name: "/grill", description: "Plan an idea: the agent grills you on it in rounds of questions, each with a recommendation. Add the topic after it.", tag: "loft"),
+            .init(name: "/grill-ui", description: "Decide a UI change: the agent grills you on its screens in rounds with mockups, and ends with a UI ticket. Add the topic after it, or #N for a spec or ticket not started yet.", tag: "loft"),
+        ]
+    }
+
+    /// Like the backend's `/grill-ui`: typed in a Designer's chat, or in a team with none, it starts here (with a line and
+    /// the button asking lofty for one in the second case); otherwise on the team's Designer, with a line linking there,
+    /// or a line saying it's in another grill while one it started runs.
+    public func startUIGrill(agentId: String, topic: String, clientId: String) async throws -> UIGrillStartResponse {
+        try check()
+        return try locked {
+            guard let agent = agentList.first(where: { $0.id == agentId }) else { throw APIError.server(status: 404, message: "not found") }
+            if let prev = msgs[agentId]?.first(where: { $0.clientId == clientId }) { return UIGrillStartResponse(ok: true, duplicate: true, message: prev) }
+            func add(_ to: String, role: String, kind: String, _ text: String, _ meta: JSONValue) -> ChatMessage {
+                nextId += 1
+                let m = ChatMessage(id: nextId, agentId: to, runId: nil, role: role, kind: kind, content: text, meta: meta, createdAt: Date())
+                msgs[to, default: []].append(m)
+                return m
+            }
+            let start = "Grill me on the UI: \(topic)"
+            let startMeta: JSONValue = ["grill": ["role": "start_request", "kind": "ui"]]
+            let designer = agent.role == "designer" ? nil : agentList.first { $0.role == "designer" && $0.group == agent.group }
+            guard let designer else {
+                let message = add(agentId, role: "user", kind: "text", start, ["grill": startMeta["grill"] ?? .null, "client_id": .string(clientId)])
+                var notice: ChatMessage?
+                if agent.role != "designer" {
+                    let setup = EndCard.Setup(agentId: "loft", message: "Set up a Designer for \(agent.group.map { "the \($0) group" } ?? "\(agent.name)'s team"): it has none yet, so \(agent.name) is running the UI grill on “\(topic)” itself.")
+                    notice = add(agentId, role: "system", kind: "notice", "The team has no Designer, so this UI grill runs here.",
+                                 ["ui_grill_route": Self.json(UIGrillRoute(outcome: .noDesigner, topic: topic, setup: setup))])
+                }
+                uiGrillsStarted += 1
+                return UIGrillStartResponse(ok: true, message: message, notice: notice)
+            }
+            let busy = uiGrilling.contains(designer.id)
+            let route = UIGrillRoute(outcome: busy ? .busy : .started, agentId: designer.id, agentName: designer.name, topic: topic)
+            let meta: JSONValue = ["ui_grill_route": Self.json(route), "client_id": .string(clientId)]
+            if busy {
+                let notice = add(agentId, role: "system", kind: "notice", "\(designer.name) is in another grill, so the UI grill on “\(topic)” didn't start: send it again once that one ends.", meta)
+                return UIGrillStartResponse(ok: false, busy: true, agentId: designer.id, notice: notice)
+            }
+            _ = add(designer.id, role: "user", kind: "text", start, startMeta)
+            uiGrilling.insert(designer.id)
+            uiGrillsStarted += 1
+            let notice = add(agentId, role: "system", kind: "notice", "UI grill started with \(designer.name).", meta)
+            return UIGrillStartResponse(ok: true, agentId: designer.id, notice: notice)
+        }
+    }
+
+    private static func json<T: Encodable>(_ v: T) -> JSONValue {
+        (try? JSONCoding.encoder.encode(v)).flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0) } ?? .null
     }
 
     /// `-fixture-slow-end-card`: the end card's buttons take two seconds, so their pending states can be seen.
@@ -785,7 +980,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         try check()
         await measure()
         let items: [CleanItem] = [
-            cleanItem("a2", "loft", "clone", 4_800_000_000, hoursAgo: 0.2, label: "main clone of loft", note: Self.kept, ticked: false, opens: true),
+            cleanItem("a2", "loft", "clone", 4_800_000_000, hoursAgo: 0.2, label: "main clone of loft", note: Self.kept, ticked: false, opens: true, toCheck: true),
             cleanItem("a2", ".cargo-build", "build", 2_200_000_000, hoursAgo: 2.7),
             cleanItem("a2", "loft-review", "clone", 1_900_000_000, hoursAgo: 216, ticked: false, blocked: "Checking git…", toCheck: true),
             cleanItem("a2", "wt-253", "worktree", 730_000_000, hoursAgo: 216, ticked: false, blocked: "Checking git…", toCheck: true),
@@ -807,13 +1002,13 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                 : cleanItem(agentId, "\(rel)/\(name)", "folder", bytes, hoursAgo: 0.3, ticked: false, opens: true)
         }
     }
-    /// Each state Check can show: the main clone clean and pushed, a clone with unpushed work, a worktree clean and
+    /// Each state Check can show: the main clone kept for its worktree, a clone with unpushed work, a worktree clean and
     /// pushed, anything else it won't check. The worktree's takes longer, so the list shows one still checking.
     public func cleanCheck(agentId: String, rel: String) async throws -> GitCheck {
         try check()
         try await Task.sleep(for: .milliseconds(rel == "wt-253" ? 4000 : 400))
         switch rel {
-        case "loft": return GitCheck(state: "safe", lines: ["Clean, all pushed: safe to delete", "the agent clones it again on its next ticket"])
+        case "loft": return GitCheck(state: "unsafe", lines: ["Has worktrees: delete them first"])
         case "loft-review": return GitCheck(state: "unsafe", lines: ["2 commits not pushed (fix/260-clean-handles)", "Uncommitted changes (3 files)"])
         case "wt-253": return GitCheck(state: "safe", lines: ["Clean, all pushed: safe to delete"])
         default: return GitCheck(state: "unknown", lines: ["Can't check: unusual git config"])
@@ -836,9 +1031,13 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         return log
     }
     private var workspaceNames: [String: String] { ["a1": "Loft Dev", "a2": "Loft Reviewer", "a3": "Loft Lead"] }
-    public func cleanLog() async throws -> CleanLog {
+    public func cleanLog(sweep: Bool? = nil) async throws -> CleanLog {
         try check()
-        return locked { lastClean } ?? CleanLog(at: Date().addingTimeInterval(-5 * 3600), what: "Daily sweep", title: "Daily sweep", running: false,
+        let (clean, sweeping, fails) = locked { (lastClean, self.sweeping, cleanLogFails) }
+        if fails { throw APIError.unreachable("fixture offline") }
+        // As Loft: without a kind, a sweep going on shows over a finished clean.
+        if sweep != false, let s = sweeping, sweep == true || clean?.running != true { return s }
+        return clean ?? CleanLog(at: Date().addingTimeInterval(-5 * 3600), what: "Daily sweep", title: "Daily sweep", running: false,
                                                  lines: [.init(agent: "a3", path: "/Users/me/loft/agent-local-storage/a3/old/target", rel: "old/target", bytes: 2_300_000_000, error: nil,
                                                                command: "rm -rf /Users/me/loft/agent-local-storage/a3/old/target")],
                                                  skipped: [], freedBytes: 2_300_000_000, removed: 1, failed: 0)
@@ -915,6 +1114,9 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         if ProcessInfo.processInfo.arguments.contains("-fixture-pr-workflows") {
             list.items.insert(try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(FixtureNeedsYou.prWorkflows.utf8)), at: 0)
         }
+        if ProcessInfo.processInfo.arguments.contains("-fixture-push-workflows") {
+            list.items.insert(try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(FixtureNeedsYou.pushWorkflows.utf8)), at: 0)
+        }
         if ProcessInfo.processInfo.arguments.contains("-fixture-backup-failed") {
             list.items.insert(try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(FixtureNeedsYou.backupFailed.utf8)), at: 0)
         }
@@ -932,11 +1134,35 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                              project: q.project, pr: nil)
             list.items.insert(q, at: 0)
         }
+        // `-fixture-loftflow`: a Lead's proposed LoftFlow, reviewed on the web (#1042 names its project and Lead).
+        if ProcessInfo.processInfo.arguments.contains("-fixture-loftflow") {
+            list.items.insert(NeedsYouItem(id: "loftflow:1", type: "loftflow", urgency: 2, agent: .init(id: "orch", name: "Orchestrator"), taskId: nil,
+                                           title: "Add a Security review before the final review",
+                                           reason: "Two of the last five PRs needed a security fix after merge.",
+                                           text: "Two of the last five PRs needed a security fix after merge.", createdAt: Date().addingTimeInterval(-300),
+                                           ageSeconds: 300, links: [], actions: [
+                                            NeedsYouAction(kind: "open", label: "Review in Loft", target: .init(url: "http://loft.local:7777/needs-you"))],
+                                           project: "loft", pr: nil), at: 0)
+        }
+        // `-fixture-probe-permission`: the probe's item, with its command in its own field (#620).
+        if ProcessInfo.processInfo.arguments.contains("-fixture-probe-permission"), let p = list.items.first(where: { $0.id == "permission:p1" }) {
+            let cmd = "gh pr checks 619 --repo get-loft/loft --json state,name --jq '.[] | select(.state != \"SUCCESS\") | .name'"
+            var q = NeedsYouItem(id: "permission:pr1", type: "permission", urgency: 3, agent: .init(id: "be", name: "Backend Agent"), taskId: nil,
+                                 title: "Backend Agent wants to watch a command",
+                                 reason: "Allow remembers this exact command for Backend Agent; remove it from its Allowed commands. Backend Agent wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.\n“Wake me when CI on #619 settles.”",
+                                 text: "$ \(cmd)", createdAt: p.createdAt, ageSeconds: p.ageSeconds, links: [], actions: [
+                                    NeedsYouAction(kind: "approve", label: "Allow", method: "POST", path: "/api/permissions/pr1", body: ["decision": "allow_once"]),
+                                    NeedsYouAction(kind: "deny", label: "Deny", method: "POST", path: "/api/permissions/pr1", body: ["decision": "deny"]),
+                                    NeedsYouAction(kind: "open", label: "Open chat", target: .init(screen: "chat", agentId: "be"))],
+                                 project: p.project, pr: nil)
+            q.command = cmd
+            list.items.insert(q, at: 0)
+        }
         // The demo (and the App Store shots) read like real work, not the redaction and line-limit tests' text.
         if scripted {
             for n in list.items.indices {
                 switch list.items[n].id {
-                case "permission:p1": list.items[n].text = "Push the fix\n$ git push origin fix/login-timeout"
+                case "permission:p1": list.items[n].text = "$ git push origin fix/login-timeout\nPush the fix"
                 case "task:dbc521e2-042c-4485-a15d-956c162919ed:failed":
                     list.items[n].reason = "Failed: the iOS build needs Xcode 27"
                     list.items[n].text = "The build Mac has Xcode 26. Install Xcode 27 and run it again."
@@ -957,6 +1183,15 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     /// Any action resolves its item, as the real server's next list would show.
     public func needsYouRequest(method: String, path: String, body: JSONValue?) async throws {
         try check()
+        if path.hasSuffix("/approved-commands"), let cmd = body?["command"]?.stringValue {
+            // As on the server: a command the agent doesn't have (any more) is a 404.
+            try locked {
+                guard let i = agentList.firstIndex(where: { path == "/api/agents/\($0.id)/approved-commands" }),
+                      agentList[i].heartbeat?.approvedCommands?.contains(cmd) == true else { throw APIError.server(status: 404, message: "not found") }
+                agentList[i].heartbeat?.approvedCommands?.removeAll { $0 == cmd }
+            }
+            return
+        }
         if path == "/api/backups" { _ = try await backUpNow(); return }
         if path == "/api/needs-you/seen" {
             guard case .array(let a)? = body?["ids"] else { return }
@@ -1185,7 +1420,14 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
 
     public func decidePermission(id: String, decision: String, answers: [String: String]?) async throws {
         try check()
-        locked { if let i = perms.firstIndex(where: { $0.id == id }) { perms[i].status = decision == "deny" ? "denied" : "allowed_once" } }
+        locked {
+            guard let i = perms.firstIndex(where: { $0.id == id }) else { return }
+            perms[i].status = decision == "deny" ? "denied" : "allowed_once"
+            // An allowed probe or watch command is remembered for the agent, as on the server.
+            guard decision != "deny", perms[i].remembersAllow, let cmd = perms[i].input?["command"]?.stringValue,
+                  let a = agentList.firstIndex(where: { $0.id == perms[i].agentId }) else { return }
+            agentList[a].heartbeat = AgentHeartbeat(approvedCommands: (agentList[a].heartbeat?.approvedCommands ?? []) + [cmd])
+        }
     }
 
     public func pullRequests() async throws -> [PullRequest] {
@@ -1202,13 +1444,19 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     public func issueDelivery(taskId: String) async throws -> IssueDelivery? {
         try check()
         return locked {
-            guard let g = taskList.first(where: { $0.id == taskId })?.github,
-                  let d = deliveryList.first(where: { !$0.local && $0.repo == g.repo && $0.spec == g.number }) else { return nil }
+            guard let t = taskList.first(where: { $0.id == taskId }), let g = t.github else { return nil }
+            let designWait = ProcessInfo.processInfo.arguments.contains("-fixture-design-wait")
+            guard let d = deliveryList.first(where: { !$0.local && $0.repo == g.repo && $0.spec == g.number }) else {
+                guard designWait, t.isStandaloneTicket else { return nil }
+                return IssueDelivery(state: "planned", started: false, agentId: nil, agentName: nil, pr: nil, designWait: .init(tickets: ["#\(g.number)"]))
+            }
             return IssueDelivery(state: d.state, stateLine: d.stateLine, canPause: d.state == "running", started: d.state != "planned", agentId: nil,
                                  agentName: d.agentName, pr: d.pr, checksUrl: d.checksUrl, ciSince: d.ciSince, spec: true, current: d.current.map { .init(number: $0.number, title: $0.title) },
                                  tickets: d.tickets.map { .init(number: $0.number, title: $0.title, state: $0.state, skipped: "", agentName: $0.agentName, waitingOn: $0.waitingOn,
                                                                 waitingForCi: $0.waitingForCi, ciSince: $0.ciSince) },
-                                 waitingForLead: d.waitingForLead, waitingOnYou: d.waitingOnYou, waitsOn: d.waitsOn)
+                                 // `-fixture-design-wait`: #44 iOS screen waits for Iris's design (#1126), not for the Lead.
+                                 waitingForLead: designWait ? nil : d.waitingForLead, waitingOnYou: d.waitingOnYou, waitsOn: d.waitsOn,
+                                 designWait: designWait ? .init(tickets: ["#44"], designer: .init(agentId: "designer", agentName: "Iris")) : nil)
         }
     }
     /// Start delivery on an open spec without a started Delivery (none, or a planned one): it starts on the Backend Agent
@@ -1286,7 +1534,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
 
     /// `/api/settings`'s object as the server keeps it, with an empty `github_token` as it sends it.
     private var settings: JSONValue = ["comment_approval_default": "ask", "auto_publish_all": false, "github_token": "",
-                                       "auto_update": true, "messaging_rules": true, "idle_timeout_hours": .number(4),
+                                       "auto_update": true, "update_from": "", "messaging_rules": true, "idle_timeout_hours": .number(4),
                                        "projects_dir": "/Users/me/dev", "claude_bin": "claude", "ssh_host": "", "show_simulator": false,
                                        "backup_dir": .string(ProcessInfo.processInfo.arguments.contains("-fixture-backup-failed") ? "/Volumes/Backup/Loft backups" : "")]
     /// Settings PUT so far, for tests to check what went to the server.
@@ -1295,6 +1543,22 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     public func serverSettings() async throws -> JSONValue {
         try check()
         return locked { settings }
+    }
+
+    /// New project: Loft's own agent (added on first use) gets the set-up message; a Lead's grill isn't simulated.
+    public func createProject(name: String, idea: String, plannerId: String) async throws -> NewProject.Created {
+        try check()
+        if mode == .failSends { throw APIError.timeout }
+        let project = NewProject.Created.Project(name: name, path: "~/projects/\(name)")
+        if plannerId == NewProject.guideId {
+            locked {
+                if !agentList.contains(where: { $0.id == NewProject.guideId }) {
+                    agentList.insert(Agent(id: NewProject.guideId, name: "Loft", status: "idle"), at: 0)
+                }
+            }
+            _ = try await sendMessage(agentId: plannerId, text: "Set up the team for the new project \(name) (\(project.path)), which I just created from New project: \(idea)", clientId: UUID().uuidString)
+        }
+        return NewProject.Created(project: project, agentId: plannerId)
     }
 
     /// Three repos in the projects folder, one with local changes, and their open PRs and issues.
@@ -1339,8 +1603,11 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     /// Settings as `GET /api/settings` sends them: a saved token, and nothing waiting for a restart until the projects
     /// folder changes.
     private var savedProjectsDir = "/Users/me/dev"
+    /// After Restart now, Loft is down for 2 s, like the real restart.
+    private var downUntil = Date.distantPast
     public func settingsView() async throws -> JSONValue {
         _ = try await serverSettings()
+        if locked({ Date() < downUntil }) { throw APIError.offline }
         return locked {
             let pending: [JSONValue] = settings["projects_dir"]?.stringValue == savedProjectsDir ? [] : ["projects_dir"]
             return ["settings": settings, "github_token_set": true, "restart_fields": .array(["projects_dir"]), "pending_restart": .array(pending),
@@ -1350,7 +1617,45 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
 
     public func restart() async throws {
         try check()
-        locked { savedProjectsDir = settings["projects_dir"]?.stringValue ?? savedProjectsDir }
+        locked {
+            savedProjectsDir = settings["projects_dir"]?.stringValue ?? savedProjectsDir
+            downUntil = Date(timeIntervalSinceNow: 2)
+        }
+    }
+
+    /// Loft's update as `GET /api/update` sends it: up to date on main, or the phase `-fixture-update <phase>` names.
+    public var updateStatus = FixtureAPI.update(FixtureAPI.launchText("fixture-update") ?? "up_to_date")
+    public private(set) var updateInstalls: [String] = []
+
+    public static func update(_ phase: String) -> LoftUpdate {
+        switch phase {
+        case "available":
+            LoftUpdate(phase: phase, current: "f576364", branch: "develop", latest: "9c1e2a7", latestSha: "9c1e2a7b4d5e6f708192a3b4c5d6e7f8091a2b3c",
+                       subject: "Mac app: update status in Settings", asks: true, defaultBranch: "main")
+        case "waiting": LoftUpdate(phase: phase, current: "f576364", branch: "main", latest: "9c1e2a7", runningAgents: 2)
+        case "updating": LoftUpdate(phase: phase, current: "f576364", branch: "main", latest: "9c1e2a7")
+        case "restart": LoftUpdate(phase: phase, current: "f576364", branch: "main", latest: "9c1e2a7", why: "A newer build is on disk than the one running.")
+        case "error": LoftUpdate(phase: phase, current: "f576364", branch: "main", latest: "9c1e2a7", error: "cargo build failed:\nerror[E0425]: cannot find value `step` in this scope")
+        case "blocked": LoftUpdate(phase: phase, current: "f576364", branch: "main", why: "Loft's checkout has changes that aren't committed: commit or discard them to update.")
+        default: LoftUpdate(phase: phase, current: "f576364", branch: "main", asks: false, defaultBranch: "main")
+        }
+    }
+
+    public func update() async throws -> LoftUpdate {
+        try check()
+        return locked { updateStatus }
+    }
+
+    public func installUpdate(sha: String) async throws {
+        try check()
+        try locked {
+            guard updateStatus.phase == "available" else { throw APIError.server(status: 409, message: "No update waits for a click.") }
+            guard sha == updateStatus.latestSha else {
+                throw APIError.server(status: 409, message: "The branch moved on: Loft now offers \(updateStatus.latest ?? "").")
+            }
+            updateInstalls.append(sha)
+            updateStatus.phase = "updating"
+        }
     }
 
     public func githubBudget() async throws -> JSONValue {
@@ -1405,6 +1710,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
 
     public func putServerSettings(_ s: JSONValue) async throws -> JSONValue {
         try check()
+        // As the server: a branch origin doesn't have is refused, and nothing is saved.
+        if let to = s["update_from"]?.stringValue?.trimmingCharacters(in: .whitespaces), !to.isEmpty, !LoftUpdate.branches.contains(to) {
+            throw APIError.server(status: 400, message: "There's no branch \(to) on origin.")
+        }
         return locked {
             settingsPut.append(s)
             // As the server: keys left out (`github_token` too) keep their saved value.

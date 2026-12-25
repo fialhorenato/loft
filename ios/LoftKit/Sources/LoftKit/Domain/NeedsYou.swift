@@ -47,6 +47,11 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     public var pr: PullRequestRef?
     /// Seen on some client (the list was opened there, web or iPhone). Seen items stay listed, less prominent.
     public var seen: Bool?
+    /// On a permission to run a command (Bash, Probe): just the command, without the agent's description. Older
+    /// servers send none.
+    public var command: String?
+    /// With `command`, on a Bash permission: the agent's description of it, shown apart from the command.
+    public var description: String?
 
     public struct PullRequestRef: Codable, Hashable {
         /// "owner/name"
@@ -57,8 +62,19 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     }
 
     public var isPullRequest: Bool { pr != nil || type.hasPrefix("pr_") }
-    /// A PR that changes CI workflows (`pr_workflows`): shown with the warning, never folded into its project.
-    public var changesWorkflows: Bool { type == "pr_workflows" }
+    /// A PR or a push that changes CI workflows (`pr_workflows`, `push_workflows`): shown with the warning, never folded
+    /// into its project.
+    public var changesWorkflows: Bool { type == "pr_workflows" || type == "push_workflows" }
+    /// The warning's words: a push has no PR.
+    public var workflowWarning: String { type == "push_workflows" ? WorkflowWarning.pushText : WorkflowWarning.text }
+
+    /// A Lead's proposed LoftFlow: "Proposed by Loft Lead for loft", as the web card names both; nil on other items.
+    public var proposedBy: String? {
+        guard type == "loftflow" else { return nil }
+        let by = "Proposed by \(agent?.name ?? "the Lead")"
+        guard let p = project, !p.isEmpty else { return by }
+        return "\(by) for \(p)"
+    }
 
     /// Answerable by typing (a reply, an interview answer, a task comment).
     public var answerAction: NeedsYouAction? { actions.first { $0.kind == "answer" } }
@@ -71,6 +87,33 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     /// "Answer them in the chat." isn't shown.
     public func asksQuestions(_ permissions: [PermissionRequest]) -> Bool {
         permissions.contains { "permission:\($0.id)" == id && $0.isQuestions }
+    }
+
+    /// A permission's reason, shown above its command where a row shows the command in its place (the Mac list): what
+    /// Loft says it asks, and for a probe or watch that Allow remembers it. Nil when there's no command, or none to say.
+    public func reasonAboveText(_ permissions: [PermissionRequest]) -> String? {
+        guard type == "permission", !text.isEmpty, !reason.isEmpty, !asksQuestions(permissions) else { return nil }
+        return reason
+    }
+
+    /// The command a permission asks to run, as `$ command`, shown whole so you see what Allow once runs: the item's
+    /// own field, or for a probe on an older server, the pending request's input.
+    public func shownCommand(_ permissions: [PermissionRequest]) -> String? {
+        if let c = command, !c.isEmpty { return "$ \(c)" }
+        return permissions.first { "permission:\($0.id)" == id }?.probeCommand
+    }
+
+    /// A permission to run a command: the item carries `command` (Bash, Probe), or on an older server its pending
+    /// request is a heartbeat probe. Never told by the title, so rewording it can't turn the check off.
+    public func runsCommand(_ permissions: [PermissionRequest]) -> Bool {
+        guard type == "permission" else { return false }
+        return command != nil || permissions.contains { "permission:\($0.id)" == id && $0.toolName == "Probe" }
+    }
+
+    /// The actions offered: no Allow for a command that can't be shown, so nothing runs unseen.
+    public func shownActions(_ permissions: [PermissionRequest]) -> [NeedsYouAction] {
+        guard runsCommand(permissions), shownCommand(permissions) == nil else { return actions }
+        return actions.filter { $0.kind != "approve" && $0.kind != "approve_always" }
     }
 }
 

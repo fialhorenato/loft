@@ -16,7 +16,7 @@ use crate::sys::Canonical;
 
 const ACTIVITY_DAYS: i64 = 182;
 const GIT_TTL: Duration = Duration::from_secs(120);
-/// The Repos page's GitHub numbers are kept this long; its Refresh button asks again sooner.
+/// The Projects page's GitHub numbers are kept this long; its Refresh button asks again sooner.
 const GITHUB_TTL: Duration = Duration::from_secs(15 * 60);
 /// Stars, forks, watchers and the description change rarely: read every few hours.
 const META_TTL: Duration = Duration::from_secs(6 * 3600);
@@ -27,7 +27,11 @@ const PROBLEM_TTL: Duration = Duration::from_secs(10);
 pub struct RepoCache {
     git: Mutex<Option<(Instant, Vec<RepoSummary>)>>,
     github: Mutex<HashMap<String, Cached>>,
+    /// Per GitHub repo: commit author emails to GitHub logins, from its recent commits on GitHub.
+    logins: Mutex<HashMap<String, (Instant, HashMap<String, String>)>>,
     problems: Mutex<HashMap<String, (Instant, Option<Flag>)>>,
+    /// Per GitHub repo: its merged PRs and closed issues for the Stats tab (stats.rs).
+    pub(crate) stats: Mutex<HashMap<String, (Instant, crate::stats::GithubTimes)>>,
 }
 
 /// A repo's GitHub numbers as last read, with what's needed to ask again cheaply.
@@ -111,6 +115,29 @@ pub struct Commit {
     pub timestamp: i64,
     pub insertions: Option<i64>,
     pub deletions: Option<i64>,
+    /// The author's GitHub login, when Loft could tell it (see [`activity`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
+}
+
+/// One author of a repo's commits in the last 30 days, for its Project page.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Contributor {
+    pub name: String,
+    pub login: Option<String>,
+    /// Commits in the last 30 days, counted by day as `RepoSummary::daily`.
+    pub commits: i64,
+    /// Their newest commit (Unix seconds).
+    pub last: i64,
+    /// Their commits per day for the last ACTIVITY_DAYS days, oldest first, to light their days in the heatmap.
+    pub daily: Vec<i64>,
+}
+
+/// A repo's recent commits and its contributors of the last 30 days, each with their GitHub login when known.
+#[derive(Debug, Clone, Serialize)]
+pub struct Activity {
+    pub commits: Vec<Commit>,
+    pub contributors: Vec<Contributor>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -139,7 +166,7 @@ pub struct GithubItem {
     pub updated_at: String,
 }
 
-/// Git processes running at once. The Repos scan asks 9 things of every repo in parallel; with a few
+/// Git processes running at once. The Projects scan asks 9 things of every repo in parallel; with a few
 /// dozen repos that's hundreds of processes and pipes, past launchd's 256 open files, so spawns failed
 /// ("spawning git") and repos showed no GitHub remote.
 const GIT_AT_ONCE: usize = 16;
@@ -167,7 +194,7 @@ pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// A project name as Loft stores it: a name or tag, or a folder path relative to the projects folder
-/// (`work/isa`, as the Repos scan names nested repos). Never absolute, never `..`, `.` or empty parts,
+/// (`work/isa`, as the Projects scan names nested repos). Never absolute, never `..`, `.` or empty parts,
 /// so it can't name a folder outside the projects folder.
 pub fn project_name(raw: &str) -> Result<String, String> {
     let p = raw.trim();
@@ -194,7 +221,7 @@ pub fn project_dir(state: &AppState, project: &str) -> Option<std::path::PathBuf
     let root = state.settings.boot().projects_dir.canonical().ok()?;
     let dir = root.join(&name).canonical().ok()?;
     let workspaces = state.cfg.storage_dir.canonical().unwrap_or_else(|_| state.cfg.storage_dir.clone());
-    (dir.starts_with(&root) && !dir.starts_with(&workspaces)).then_some(dir)
+    (crate::sys::within(&dir, &root) && !crate::sys::within(&dir, &workspaces)).then_some(dir)
 }
 
 /// What's off about a project: `hint` is only worth a neutral note, otherwise the agent really can't work there.
@@ -422,6 +449,7 @@ async fn fill(dir: &Path, s: &mut RepoSummary) -> Result<()> {
                     timestamp: f[3].parse().unwrap_or(0),
                     insertions: num_before("insertion"),
                     deletions: num_before("deletion"),
+                    login: None,
                 });
             }
         }
@@ -512,15 +540,27 @@ pub async fn list(state: &AppState, force: bool) -> Vec<RepoSummary> {
     out
 }
 
+/// The folder of project `name`, checked before it is joined: on Windows `\\host\share\x` would replace the
+/// projects folder and open a share.
+fn repo_dir(state: &AppState, name: &str) -> Result<PathBuf> {
+    let Some(name) = project_name(name).ok().filter(|n| !n.is_empty()) else { anyhow::bail!("unknown repo {name}") };
+    let dir = state.settings.boot().projects_dir.join(&name);
+    anyhow::ensure!(dir.join(".git").is_dir(), "unknown repo {name}");
+    Ok(dir)
+}
+
 pub async fn recent_commits(state: &AppState, name: &str, limit: usize) -> Result<Vec<Commit>> {
-    let dir = state.settings.boot().projects_dir.join(name);
-    anyhow::ensure!(
-        name.split('/').all(|c| !c.is_empty() && c != "." && c != "..") && dir.join(".git").is_dir(),
-        "unknown repo {name}"
-    );
+    Ok(read_commits(&repo_dir(state, name)?, limit).await?.into_iter().map(|(c, _)| c).collect())
+}
+
+/// The last `limit` commits on HEAD, each with its author's email; none while HEAD is unborn (nothing committed yet).
+async fn read_commits(dir: &Path, limit: usize) -> Result<Vec<(Commit, String)>> {
+    if git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).await.is_err() {
+        return Ok(vec![]);
+    }
     let out = git(
-        &dir,
-        &["log", &format!("-{limit}"), "--shortstat", "--format=@@%H%x1f%s%x1f%an%x1f%ct"],
+        dir,
+        &["log", &format!("-{limit}"), "--shortstat", "--format=@@%H%x1f%s%x1f%an%x1f%ct%x1f%ae"],
     )
     .await?;
     let mut commits = vec![];
@@ -528,7 +568,7 @@ pub async fn recent_commits(state: &AppState, name: &str, limit: usize) -> Resul
         let mut lines = chunk.lines().filter(|l| !l.trim().is_empty());
         let Some(head) = lines.next() else { continue };
         let f: Vec<&str> = head.split('\u{1f}').collect();
-        if f.len() != 4 {
+        if f.len() != 5 {
             continue;
         }
         let stat = lines.next().unwrap_or("");
@@ -537,16 +577,123 @@ pub async fn recent_commits(state: &AppState, name: &str, limit: usize) -> Resul
                 .find(|p| p.contains(word))
                 .and_then(|p| p.split_whitespace().next()?.parse().ok())
         };
-        commits.push(Commit {
-            hash: f[0].into(),
-            subject: f[1].into(),
-            author: f[2].into(),
-            timestamp: f[3].parse().unwrap_or(0),
-            insertions: num("insertion"),
-            deletions: num("deletion"),
-        });
+        commits.push((
+            Commit {
+                hash: f[0].into(),
+                subject: f[1].into(),
+                author: f[2].into(),
+                timestamp: f[3].parse().unwrap_or(0),
+                insertions: num("insertion"),
+                deletions: num("deletion"),
+                login: None,
+            },
+            f[4].to_lowercase(),
+        ));
     }
     Ok(commits)
+}
+
+/// `GET /api/repos/{name}/activity`: the Project page's last 30 commits and the authors of the last 30 days
+/// (most commits first), each with their GitHub login: from a GitHub noreply email, else from the repo's recent
+/// commits on GitHub (one read an hour), else none.
+pub async fn activity(state: &AppState, name: &str) -> Result<Activity> {
+    let dir = repo_dir(state, name)?;
+    let since = format!("--since={ACTIVITY_DAYS} days ago");
+    let log_args = ["log", "--all", since.as_str(), "--format=%an%x1f%ae%x1f%ct"];
+    let (commits, log) = tokio::join!(read_commits(&dir, 30), git(&dir, &log_args));
+    let (commits, log) = (commits?, log?);
+
+    let today = Local::now().date_naive();
+    // By email: one person under two names is one contributor, named as in their newest commit.
+    let mut by: Vec<(String, Contributor)> = vec![];
+    for line in log.lines() {
+        let f: Vec<&str> = line.split('\u{1f}').collect();
+        let (Some(name), Some(email), Some(ts)) = (f.first(), f.get(1), f.get(2).and_then(|t| t.trim().parse::<i64>().ok())) else { continue };
+        let Some(age) = Local.timestamp_opt(ts, 0).single().map(|dt| (today - dt.date_naive()).num_days()).filter(|a| (0..ACTIVITY_DAYS).contains(a)) else { continue };
+        let email = email.to_lowercase();
+        let i = match by.iter().position(|(e, _)| *e == email) {
+            Some(i) => i,
+            None => {
+                by.push((email.clone(), Contributor { name: name.to_string(), login: None, commits: 0, last: ts, daily: vec![0; ACTIVITY_DAYS as usize] }));
+                by.len() - 1
+            }
+        };
+        let c = &mut by[i].1;
+        if ts > c.last {
+            c.last = ts;
+            c.name = name.to_string();
+        }
+        c.daily[(ACTIVITY_DAYS - 1 - age) as usize] += 1;
+        if age < 30 {
+            c.commits += 1;
+        }
+    }
+    by.retain(|(_, c)| c.commits > 0);
+
+    let emails: Vec<&str> = by.iter().map(|(e, _)| e.as_str()).chain(commits.iter().map(|(_, e)| e.as_str())).collect();
+    let logins = logins(state, name, &emails).await;
+    // One GitHub login under several emails is one person: their commits and days add up, named (and spelled) as in their newest commit.
+    let mut contributors: Vec<Contributor> = vec![];
+    for (e, c) in by {
+        let c = Contributor { login: logins.get(&e).cloned(), ..c };
+        let same = c.login.as_ref().and_then(|l| contributors.iter_mut().find(|o| o.login.as_ref().is_some_and(|ol| ol.eq_ignore_ascii_case(l))));
+        match same {
+            Some(o) => {
+                o.commits += c.commits;
+                o.daily.iter_mut().zip(&c.daily).for_each(|(a, b)| *a += b);
+                if c.last > o.last {
+                    o.last = c.last;
+                    o.name = c.name;
+                    o.login = c.login;
+                }
+            }
+            None => contributors.push(c),
+        }
+    }
+    contributors.sort_by(|a, b| b.commits.cmp(&a.commits).then(b.last.cmp(&a.last)));
+    let commits = commits.into_iter().map(|(c, e)| Commit { login: logins.get(&e).cloned(), ..c }).collect();
+    Ok(Activity { commits, contributors })
+}
+
+/// The login in a GitHub noreply email: `123+octo@users.noreply.github.com` or `octo@users.noreply.github.com`.
+fn noreply_login(email: &str) -> Option<String> {
+    let user = email.strip_suffix("@users.noreply.github.com")?;
+    let login = user.split_once('+').map_or(user, |(_, l)| l);
+    (!login.is_empty()).then(|| login.to_string())
+}
+
+/// How long a repo's emails-to-logins read from GitHub is kept.
+const LOGINS_TTL: Duration = Duration::from_secs(3600);
+
+/// The GitHub logins of `emails` (lowercase) in project `name`: noreply emails say theirs; the rest are looked up
+/// in the repo's last 100 commits on GitHub, read only when one is left and kept an hour.
+async fn logins(state: &AppState, name: &str, emails: &[&str]) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = emails.iter().filter_map(|e| Some((e.to_string(), noreply_login(e)?))).collect();
+    if emails.iter().all(|e| out.contains_key(*e)) {
+        return out;
+    }
+    let Ok(slug) = github_repo(state, name).await else { return out };
+    let cached = state.repos.logins.lock().unwrap().get(&slug).filter(|(at, _)| at.elapsed() < LOGINS_TTL).map(|(_, m)| m.clone());
+    let known = match cached {
+        Some(m) => m,
+        None => {
+            let Ok(v) = crate::github::as_source("repos", crate::github::get(state, &format!("/repos/{slug}/commits?per_page=100"))).await else { return out };
+            let m: HashMap<String, String> = v
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| Some((c["commit"]["author"]["email"].as_str()?.to_lowercase(), c["author"]["login"].as_str()?.to_string())))
+                .collect();
+            state.repos.logins.lock().unwrap().insert(slug, (Instant::now(), m.clone()));
+            m
+        }
+    };
+    for e in emails {
+        if let Some(l) = known.get(*e).filter(|_| !out.contains_key(*e)) {
+            out.insert(e.to_string(), l.clone());
+        }
+    }
+    out
 }
 
 // ---- GitHub ------------------------------------------------------------
@@ -780,7 +927,7 @@ mod tests {
         let st = crate::mirror::tests::state();
         let projects = st.settings.boot().projects_dir.clone();
         // Agents' workspaces inside the projects folder, as with ~/dev/loft/agent-local-storage.
-        let cfg = crate::state::Config { port: 0, storage_dir: projects.join("loft").join("agent-local-storage"), xcrun: "no-xcrun".into(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone() };
+        let cfg = crate::state::Config { port: 0, storage_dir: projects.join("loft").join("agent-local-storage"), xcrun: "no-xcrun".into(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone() };
         let st = crate::state::AppState { cfg: std::sync::Arc::new(cfg), ..st };
         let fake = crate::github::tests::own_fake(&st);
         let git_in = |d: &std::path::Path, args: &[&str]| assert!(crate::sys::command("git").arg("-C").arg(d).args(args).output().unwrap().status.success());
@@ -823,6 +970,70 @@ mod tests {
         git_in(&real, &["remote", "add", "origin", "git@github.com:octo/real.git"]);
         assert_eq!(super::github_repo(&st, "real").await.unwrap(), "octo/real");
         assert!(fake.seen("/").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_project_pages_activity_counts_30_days_by_author_with_their_github_logins() {
+        use serde_json::json;
+        let st = crate::mirror::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        crate::mirror::tests::project(&st, "act", Some("https://github.com/octo/act"));
+        let dir = st.settings.boot().projects_dir.join("act");
+        let now = chrono::Utc::now().timestamp();
+        let commit = |name: &str, email: &str, days_ago: i64, msg: &str| {
+            let date = format!("@{} +0000", now - days_ago * 86400 - 60);
+            let ok = crate::sys::command("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", &format!("user.name={name}"), "-c", &format!("user.email={email}"), "commit", "-q", "--allow-empty", "-m", msg])
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_DATE", &date)
+                .env("GIT_COMMITTER_DATE", &date)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        };
+        commit("Old Timer", "old@x.io", 40, "too old for the 30 days");
+        commit("Rosa", "rosa@x.io", 10, "first");
+        commit("Dev Agent", "123+dev-agent@users.noreply.github.com", 3, "agent");
+        commit("Rosa Lima", "Rosa@x.io", 1, "second");
+        commit("Rosa at work", "rosa@work.io", 2, "from work");
+        fake.route("GET", "/repos/octo/act/commits", 200, json!([
+            { "commit": { "author": { "email": "rosa@x.io" } }, "author": { "login": "rosa-lima" } },
+            { "commit": { "author": { "email": "rosa@work.io" } }, "author": { "login": "Rosa-Lima" } },
+            { "commit": { "author": { "email": "nobody@x.io" } }, "author": null },
+        ]));
+
+        let a = super::activity(&st, "act").await.unwrap();
+        let people: Vec<(&str, Option<&str>, i64)> = a.contributors.iter().map(|c| (c.name.as_str(), c.login.as_deref(), c.commits)).collect();
+        assert_eq!(people, [("Rosa Lima", Some("rosa-lima"), 3), ("Dev Agent", Some("dev-agent"), 1)], "by email, then by GitHub login (two emails, one person), named as in the newest commit; no one older than 30 days");
+        assert_eq!(a.contributors[0].daily.iter().sum::<i64>(), 3);
+        assert_eq!(a.contributors[0].daily.len(), 182);
+        assert_eq!(a.contributors[0].last, now - 86400 - 60);
+        assert_eq!(a.commits.len(), 5);
+        let firsts: Vec<(&str, Option<&str>)> = a.commits[..2].iter().map(|c| (c.subject.as_str(), c.login.as_deref())).collect();
+        assert_eq!(firsts, [("from work", Some("Rosa-Lima")), ("second", Some("rosa-lima"))], "HEAD first, each with its email's login");
+        assert_eq!(a.commits[4].login, None, "an email GitHub doesn't know has no login");
+        assert_eq!(fake.seen("/repos/octo/act/commits").len(), 1);
+
+        // The logins are kept: opening the page again reads nothing on GitHub.
+        super::activity(&st, "act").await.unwrap();
+        assert_eq!(fake.seen("/").len(), 1);
+        assert_eq!(super::noreply_login("octo@users.noreply.github.com").as_deref(), Some("octo"));
+        assert_eq!(super::noreply_login("octo@example.com"), None);
+    }
+
+    #[tokio::test]
+    async fn a_repo_with_no_commits_yet_has_no_activity_and_no_error() {
+        let st = crate::mirror::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        // As New project leaves it: `git init` and nothing committed.
+        crate::mirror::tests::project(&st, "fresh", Some(""));
+        let a = super::activity(&st, "fresh").await.expect("an unborn HEAD is no commits, not an error");
+        assert!(a.commits.is_empty() && a.contributors.is_empty());
+        assert!(super::recent_commits(&st, "fresh", 30).await.unwrap().is_empty());
+        assert!(fake.seen("/").is_empty(), "nothing to look up on GitHub");
     }
 
     #[tokio::test]

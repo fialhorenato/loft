@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "react-router";
 import { BookOpen, CircleHelp, ExternalLink, Keyboard, Mic, Search, SquareSlash, X } from "lucide-react";
 import glossaryMd from "../../../GLOSSARY.md?raw";
-import { api, type AgentCommand } from "../lib/api";
+import { api, type AgentCommand, type UpdateStatus } from "../lib/api";
 import { useAgents } from "../hooks/lists";
 import { cx } from "../lib/format";
 import { parseGlossary } from "../lib/glossary";
@@ -10,13 +10,17 @@ import { formatCombo, loadCombos, openShortcut } from "../lib/shortcuts";
 import { openTalk } from "../lib/talk";
 import { useOffered } from "../hooks/useOffered";
 import { Dialog } from "./Dialog";
+import { ErrorLine } from "./Callout";
+import { errorText } from "../lib/useAction";
 import { Tip } from "./HoverTip";
+import { UpdateRow } from "./UpdateStatus";
+import { updateNotice } from "../lib/updateFrom";
 
 const REPO = "https://github.com/get-loft/loft";
 
-/** The top bar's Help (?): Talk (the top bar has no mic), shortcuts, chat commands, search, the glossary and the repo. On a phone, where the live dot
- *  doesn't fit, it also says whether the event stream is connected. */
-export function HelpMenu({ live }: { live: boolean }) {
+/** The top bar's Help (?): Talk (the top bar has no mic), shortcuts, chat commands, search, the glossary and the repo. Below 768 px, where the status pill
+ *  doesn't fit, it also says whether the event stream is connected and gives the Update row, and the update's notice dot sits on its icon. */
+export function HelpMenu({ live, update }: { live: boolean; update: UpdateStatus | null }) {
   const [open, setOpen] = useState(false);
   const [shown, setShown] = useState<"commands" | "glossary" | null>(null);
   const box = useRef<HTMLDivElement>(null);
@@ -37,6 +41,8 @@ export function HelpMenu({ live }: { live: boolean }) {
     setOpen(false);
     f();
   };
+  // The pill's notice, which it can't show below 768 px.
+  const notice = update && updateNotice(update);
   const row = "flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-[13px] text-fg hover:bg-white/5 focus-visible:bg-white/5 focus-visible:outline-none";
   // A row's own shortcut; hidden on touch, where keys mean nothing.
   const kbd = (k: string) => <kbd className="ml-auto rounded border border-b-2 border-line-strong bg-ink-850 px-1.5 font-mono text-[10.5px] text-fg-2 [@media(pointer:coarse)]:hidden">{k}</kbd>;
@@ -45,22 +51,26 @@ export function HelpMenu({ live }: { live: boolean }) {
       <Tip name="Help" off={open}>
         <button
           type="button"
-          aria-label="Help"
+          aria-label={notice ? `Help: ${notice.label}` : "Help"}
           aria-haspopup="menu"
           aria-expanded={open}
           onClick={() => setOpen(!open)}
           className={cx("rounded-full p-1.5 transition-colors", open ? "bg-white/[0.08] text-fg" : "text-fg-3 hover:text-fg")}
         >
-          <CircleHelp className="size-4" />
+          <span className="relative block">
+            <CircleHelp className="size-4" />
+            {notice && <span data-help-notice className={cx("absolute -right-0.5 -top-0.5 size-1.5 rounded-full md:hidden", notice.dot)} />}
+          </span>
         </button>
       </Tip>
       {open && (
         <div role="menu" aria-label="Help" className="absolute right-0 top-full z-50 mt-2 flex w-64 flex-col rounded-lg border border-line-strong bg-ink-800/95 p-1 shadow-xl backdrop-blur">
-          <div className="flex items-center gap-2 px-2.5 py-1.5 text-[12.5px] text-fg-2 sm:hidden">
+          <div className="flex items-center gap-2 px-2.5 py-1.5 text-[12.5px] text-fg-2 md:hidden">
             <span className={cx("size-1.5 rounded-full", live ? "bg-good" : "bg-bad")} />
             {live ? "Connected" : "Reconnecting…"}
           </div>
-          <hr className="my-1 border-line sm:hidden" />
+          {update && <div className="-mx-1 md:hidden"><UpdateRow s={update} live={live} /></div>}
+          <hr className="my-1 border-line md:hidden" />
           {voice && (
             <button role="menuitem" autoFocus className={row} onClick={pick(() => openTalk())}>
               <Mic className="size-3.5 text-fg-3" /> Talk to an agent {kbd("T")}
@@ -106,10 +116,12 @@ function CommandsDialog({ onClose }: { onClose: () => void }) {
   const id = /^\/agents\/([^/]+)/.exec(pathname)?.[1] ?? agents?.[0]?.id;
   const name = agents?.find((a) => a.id === id)?.name;
   const [list, setList] = useState<AgentCommand[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     if (!id) return;
     let stale = false;
-    api.commands(id).then((l) => !stale && setList(l)).catch(() => !stale && setList([]));
+    setError(null);
+    api.commands(id).then((l) => !stale && setList(l), (e) => !stale && setError(`Couldn't load the commands: ${errorText(e)}. Close and open them again to retry.`));
     return () => { stale = true; };
   }, [id]);
   return (
@@ -118,6 +130,8 @@ function CommandsDialog({ onClose }: { onClose: () => void }) {
       <p className="mb-3 text-[12.5px] text-fg-3">Type <kbd className="font-mono text-fg-2">/</kbd> in a chat's message box to pick one.{name && ` These are ${name}'s.`}</p>
       {!id ? (
         <p className="text-[13px] text-fg-2">Create an agent to see its commands.</p>
+      ) : error ? (
+        <ErrorLine error={error} />
       ) : !list ? (
         <div className="skeleton h-24 rounded-lg" />
       ) : (

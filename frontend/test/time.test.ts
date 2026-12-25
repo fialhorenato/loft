@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { dayLabel, fmtClock, fmtDate, fmtDateTime, fmtDayTime, fmtDuration, fmtMonth, nextRunText, relTime } from "../src/lib/time.ts";
+import { dayLabel, fmtClock, fmtDate, fmtDateTime, fmtDayTime, fmtDuration, fmtMonth, nextRunText, relTime, relTimeShort } from "../src/lib/time.ts";
 
 const now = new Date(2026, 9, 27, 12, 0).getTime(); // Tue 12:00 local
 const ago = (s: number) => new Date(now - s * 1000).toISOString();
@@ -14,6 +14,15 @@ test("relTime words the past and the future the same way", () => {
   assert.equal(relTime(ago(-3 * 86400), now), "in 3d");
   assert.equal(relTime(ago(90 * 86400), now), "3mo ago");
   assert.equal(relTime(ago(800 * 86400), now), "2y ago");
+});
+
+test("relTimeShort is relTime for dense rows: no ago, now ahead of time, empty when unknown", () => {
+  assert.deepEqual([10, 40 * 60, 42 * 60, 3 * 3600, 5 * 86400, 60 * 86400, 800 * 86400].map((s) => relTimeShort(ago(s), now)), ["now", "40m", "42m", "3h", "5d", "2mo", "2y"]);
+  assert.equal(relTimeShort(now / 1000 - 600, now), "10m", "epoch seconds");
+  assert.equal(relTimeShort(ago(-300), now), "now", "clock skew reads as now");
+  assert.equal(relTimeShort(null, now), "");
+  assert.equal(relTimeShort("", now), "");
+  assert.equal(relTimeShort("not a date", now), "");
 });
 
 test("relTime takes epoch seconds, and says never for no time", () => {

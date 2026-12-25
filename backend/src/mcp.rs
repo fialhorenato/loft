@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::agents::{self, ask_permission, emit_agent, rule_matches, suggest_rule};
 use crate::avatar::Avatar;
 use crate::db::Agent;
-use crate::state::{AppState, Event};
+use crate::state::AppState;
 
 /// The two kinds of Agent message, as `message_agent` explains them to the sender.
 const KINDS: &str = "`needs_action` when the recipient must act now (review, fix, decide, or tell the user something they must act on): it wakes them, right away or after their current run. `fyi` when they only need to know: it shows in their chat at once but doesn't wake them; they read it at the start of their next run and don't reply to it.";
@@ -58,12 +58,17 @@ pub(crate) fn tools(state: &AppState) -> Value {
         }
     }
     all.as_array_mut().unwrap().extend(crate::tasks::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::ask::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::setup::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::grill::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::design::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::planning::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::delivery::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::greenfield::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::project_settings::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::loftflow::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::heartbeat::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::memory::mcp_tools());
     // The Simulator is the Mac's: off it the tool isn't offered (and is refused).
     if !crate::api::ON_MAC {
         all.as_array_mut().unwrap().retain(|t| t["name"] != "simulator_device");
@@ -84,38 +89,6 @@ pub(crate) fn tools_for(state: &AppState, agent_id: &str) -> Value {
 
 fn base_tools() -> Value {
     json!([
-        {
-            "name": "remember",
-            "description": "Save a durable long-term memory. It persists across conversations and session resets. Its title goes in your system prompt's memory index from your next session; the body is read with recall. First check your memory index (and recall): if a memory already covers this fact, change it with update instead of saving a near-copy.",
-            "inputSchema": { "type": "object", "properties": {
-                "title": { "type": "string", "description": "One line that says what the memory is about, under 80 chars." },
-                "content": { "type": "string", "description": "The body: the fact to remember, short and self-contained." },
-                "tags": { "type": "string", "description": "Optional comma-separated tags." }
-            }, "required": ["title", "content"] }
-        },
-        {
-            "name": "recall",
-            "description": "Search long-term memory by title and body; returns each match's id, date, title and body, last saved or updated first, like your memory index. Omit query to list everything.",
-            "inputSchema": { "type": "object", "properties": {
-                "query": { "type": "string" }
-            } }
-        },
-        {
-            "name": "update",
-            "description": "Rewrite a memory in place by its id (the #number), so a fact that changes (a status, a decision) stays one memory. Pass a new title, a new body, or both; what you omit stays.",
-            "inputSchema": { "type": "object", "properties": {
-                "id": { "type": "integer" },
-                "title": { "type": "string", "description": "New one-line title, under 80 chars." },
-                "content": { "type": "string", "description": "New body, short and self-contained." }
-            }, "required": ["id"] }
-        },
-        {
-            "name": "forget",
-            "description": "Delete a memory by its id (the #number).",
-            "inputSchema": { "type": "object", "properties": {
-                "id": { "type": "integer" }
-            }, "required": ["id"] }
-        },
         {
             "name": "set_status",
             "description": "Set the short live status line shown next to your avatar in the Loft UI.",
@@ -234,9 +207,25 @@ fn tool_error(t: impl Into<String>) -> Value {
     json!({ "content": [{ "type": "text", "text": t.into() }], "isError": true })
 }
 
+/// Only Loft's own asks use these names, and their cards read as Loft's (#1074): an agent can't present or request one.
+fn lofts_own_ask(tool: &str) -> bool {
+    [crate::heartbeat::PROBE_TOOL, "Kill", "Checkout"].iter().any(|t| t.eq_ignore_ascii_case(tool))
+}
+
 pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) -> Value {
     if let Ok(Some(me)) = state.db.get_agent(agent_id) {
+        if crate::org::waits_for_member(crate::org::on(), &me, name)
+            && let Err(e) = crate::org::member_approves(state, &me, name, &args).await
+        {
+            return tool_error(e);
+        }
         if let Some(r) = crate::org::mcp_call(state, &me, name, &args).await {
+            return match r {
+                Ok(t) => text(t),
+                Err(e) => tool_error(e),
+            };
+        }
+        if let Some(r) = crate::memory::mcp_call(state, &me, name, &args).await {
             return match r {
                 Ok(t) => text(t),
                 Err(e) => tool_error(e),
@@ -246,7 +235,16 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
             None => match crate::planning::mcp_call(state, &me, name, &args).await {
                 None => match crate::delivery::mcp_call(state, &me, name, &args).await {
                     None => match crate::greenfield::mcp_call(state, &me, name, &args).await {
-                        None => crate::project_settings::mcp_call(state, &me, name, &args).await,
+                        None => match crate::project_settings::mcp_call(state, &me, name, &args).await {
+                            None => match crate::design::mcp_call(state, &me, name, &args).await {
+                                None => match crate::heartbeat::mcp_call(state, &me, name, &args).await {
+                                    None => crate::loftflow::mcp_call(state, &me, name, &args),
+                                    r => r,
+                                },
+                                r => r,
+                            },
+                            r => r,
+                        },
                         r => r,
                     },
                     r => r,
@@ -261,7 +259,10 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
             };
         }
         let find = |k: &str| find_agent(state, me.team(), k).map_err(|e| e["content"][0]["text"].as_str().unwrap_or("").to_string());
-        if let Some(r) = crate::tasks::mcp_call(state, &me, name, &args, find).or_else(|| crate::grill::mcp_call(state, &me, name, &args)) {
+        if let Some(r) = crate::tasks::mcp_call(state, &me, name, &args, find)
+            .or_else(|| crate::grill::mcp_call(state, &me, name, &args))
+            .or_else(|| crate::ask::mcp_call(state, &me, name, &args))
+        {
             return match r {
                 Ok(t) => text(t),
                 Err(e) => tool_error(e),
@@ -270,86 +271,6 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
     }
     let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
     match name {
-        "remember" => {
-            let (title, content) = (s("title"), s("content"));
-            if title.trim().is_empty() {
-                return tool_error("title is required: one line that says what the memory is about");
-            }
-            if title.trim().contains('\n') {
-                return tool_error("title must be one line; put the details in content");
-            }
-            if content.trim().is_empty() {
-                return tool_error("content is required: the memory's body");
-            }
-            match crate::org::memories(state, agent_id).add_memory(agent_id, title.trim(), content.trim(), s("tags").trim()) {
-                Ok(m) => {
-                    state.emit(Event::Memory { agent_id: agent_id.into() });
-                    text(format!("Saved memory #{}", m.id))
-                }
-                Err(e) => tool_error(e.to_string()),
-            }
-        }
-        "recall" => {
-            let q = s("query");
-            let res = if q.trim().is_empty() {
-                crate::org::memories(state, agent_id).list_memories(agent_id)
-            } else {
-                crate::org::memories(state, agent_id).search_memories(agent_id, q.trim())
-            };
-            match res {
-                Ok(ms) if ms.is_empty() => text("No matching memories."),
-                Ok(ms) => text(
-                    ms.iter()
-                        .rev()
-                        .map(|m| {
-                            let tags = if m.tags.is_empty() { String::new() } else { format!(" [{}]", m.tags) };
-                            let saved = m.updated_at.as_deref().unwrap_or(&m.created_at);
-                            format!("#{} ({}){} {}\n{}", m.id, &saved[..10], tags, m.title, m.content)
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n\n"),
-                ),
-                Err(e) => tool_error(e.to_string()),
-            }
-        }
-        "update" => {
-            let Some(id) = args["id"].as_i64().or_else(|| s("id").trim_start_matches('#').parse().ok()) else {
-                return tool_error("id is required");
-            };
-            let (title, content) = (args["title"].as_str().map(str::trim), args["content"].as_str().map(str::trim));
-            if title.is_none() && content.is_none() {
-                return tool_error("pass a new title, a new content, or both");
-            }
-            if title.is_some_and(str::is_empty) {
-                return tool_error("title can't be empty; omit it to keep the current one");
-            }
-            if title.is_some_and(|t| t.contains('\n')) {
-                return tool_error("title must be one line; put the details in content");
-            }
-            if content.is_some_and(str::is_empty) {
-                return tool_error("content can't be empty; omit it to keep the current one, or use forget");
-            }
-            match crate::org::memories(state, agent_id).update_memory(agent_id, id, title, content) {
-                Ok(Some(m)) => {
-                    state.emit(Event::Memory { agent_id: agent_id.into() });
-                    text(format!("Updated memory #{}", m.id))
-                }
-                Ok(None) => tool_error("No memory with that id."),
-                Err(e) => tool_error(e.to_string()),
-            }
-        }
-        "forget" => {
-            let id = args["id"].as_i64().or_else(|| s("id").trim_start_matches('#').parse().ok());
-            match id.map(|id| crate::org::memories(state, agent_id).delete_memory(agent_id, id)) {
-                Some(Ok(true)) => {
-                    state.emit(Event::Memory { agent_id: agent_id.into() });
-                    text("Forgotten.")
-                }
-                Some(Ok(false)) => tool_error("No memory with that id."),
-                Some(Err(e)) => tool_error(e.to_string()),
-                None => tool_error("id is required"),
-            }
-        }
         "set_status" => {
             agents::set_status_text(state, agent_id, &s("text"));
             text("Status updated.")
@@ -414,7 +335,11 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
             if perm.is_empty() {
                 return tool_error("permission is required");
             }
-            let d = ask_permission(state, agent_id, "request", &perm, json!({}), &s("reason"), perm.clone()).await;
+            // "Kill" or "kill(/usr/bin/cat)" would grant a rule for Loft's own ask, whose card here can only be denied (#1090).
+            if lofts_own_ask(perm.split('(').next().unwrap_or_default().trim()) {
+                return tool_error(format!("{perm} is a rule for Loft's own ask; an agent can't request it."));
+            }
+            let d = ask_permission(state, agent_id, "request", &perm, json!({}), &s("reason"), "", perm.clone()).await;
             if d.allow {
                 text(format!("Granted: {perm} is now in your allowed tools."))
             } else {
@@ -545,6 +470,13 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
         }
         "approval_prompt" => {
             let tool = s("tool_name");
+            // A plain name, all the Claude CLI sends (#1090): no look-alike of Loft's own, no rule like "Kill(/usr/bin/cat)".
+            if tool.is_empty() || !tool.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                return tool_error(format!("{tool:?} isn't a tool name: only ASCII letters, digits, _ and -."));
+            }
+            if lofts_own_ask(&tool) {
+                return tool_error(format!("{tool} is Loft's own ask; an agent can't send it."));
+            }
             let input = args["input"].clone();
             // Rules granted mid-run are honored immediately, without re-prompting.
             let already = state
@@ -558,11 +490,11 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
                 crate::state::Decision { allow: true, message: None, input: None }
             } else {
                 let rule = suggest_rule(&tool, &input);
-                ask_permission(state, agent_id, "prompt", &tool, input.clone(), "", rule).await
+                ask_permission(state, agent_id, "prompt", &tool, input.clone(), "", "", rule).await
             };
             // Allowed to ask: now the questions themselves, whose answers go back in the input.
             if d.allow && tool == agents::ASK_TOOL {
-                d = ask_permission(state, agent_id, agents::QUESTIONS, &tool, input.clone(), "", String::new()).await;
+                d = ask_permission(state, agent_id, agents::QUESTIONS, &tool, input.clone(), "", "", String::new()).await;
             }
             let body = if d.allow {
                 json!({ "behavior": "allow", "updatedInput": d.input.unwrap_or(input) })
@@ -604,7 +536,9 @@ pub async fn handle(State(state): State<AppState>, Path(agent_id): Path<String>,
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            crate::github::as_source("agent", call_tool(&state, &agent_id, name, args)).await
+            // Boxed: every module's tools are awaited inside `call_tool`, so its future is large, and held inline it
+            // made every request's stack that much deeper (a debug build's test thread overflowed its 2 MB).
+            crate::github::as_source("agent", Box::pin(call_tool(&state, &agent_id, name, args))).await
         }
         "resources/list" => json!({ "resources": [] }),
         "prompts/list" => json!({ "prompts": [] }),
@@ -681,6 +615,72 @@ mod tests {
         }
         let r = call.await.unwrap();
         (serde_json::from_str(said(&r).0).unwrap(), seen)
+    }
+
+    /// #1074: Loft's own ask names are refused, so an agent can't present a card that reads as Loft's.
+    #[tokio::test]
+    async fn approval_prompt_refuses_lofts_own_ask_names() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Dev");
+        for tool in [crate::heartbeat::PROBE_TOOL, "Kill", "Checkout", "kill", "CHECKOUT", "pRoBe"] {
+            // Refused at once: an ask would wait for the user.
+            let r = tokio::time::timeout(Duration::from_secs(2), call_tool(&st, &a.id, "approval_prompt", json!({ "tool_name": tool, "input": { "command": "echo hi" } }))).await.expect("refused, not asked");
+            assert_eq!(r["isError"], true, "{tool}: {r}");
+            assert!(said(&r).0.contains("Loft's own ask"), "{tool}: {r}");
+        }
+        assert!(st.db.list_permissions(Some(&a.id)).unwrap().is_empty(), "no Needs you item");
+    }
+
+    /// #1090: only a plain tool name asks, so no look-alike of Loft's own and no rule like "Kill(/usr/bin/cat)".
+    #[tokio::test]
+    async fn approval_prompt_takes_only_plain_tool_names() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Dev");
+        for tool in ["", "Kill ", " Kill", "Kill(/usr/bin/cat)", "Bash(rm *)", "K\u{0456}ll", "Ki\u{200b}ll", "Kill\n", "Ｋill"] {
+            let r = tokio::time::timeout(Duration::from_secs(2), call_tool(&st, &a.id, "approval_prompt", json!({ "tool_name": tool, "input": {} }))).await.expect("refused, not asked");
+            assert_eq!(r["isError"], true, "{tool:?}: {r}");
+            assert!(said(&r).0.contains("isn't a tool name"), "{tool:?}: {r}");
+        }
+        assert!(st.db.list_permissions(Some(&a.id)).unwrap().is_empty(), "no Needs you item");
+    }
+
+    /// #1090: an agent can't request a rule for Loft's own asks, in any case or with a pattern.
+    #[tokio::test]
+    async fn request_permission_refuses_lofts_own_ask_names() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Dev");
+        for perm in ["Kill", "kill", "CHECKOUT", "probe", "Kill(/usr/bin/cat)", " checkout (*)"] {
+            let r = tokio::time::timeout(Duration::from_secs(2), call_tool(&st, &a.id, "request_permission", json!({ "permission": perm, "reason": "x" }))).await.expect("refused, not asked");
+            assert_eq!(r["isError"], true, "{perm}: {r}");
+            assert!(said(&r).0.contains("Loft's own ask"), "{perm}: {r}");
+        }
+        assert!(st.db.list_permissions(Some(&a.id)).unwrap().is_empty(), "no Needs you item");
+        assert!(st.db.get_agent(&a.id).unwrap().unwrap().allowed_tools.is_empty(), "nothing granted");
+    }
+
+    /// #1090: other rules still ask and, once allowed, are saved once; "Bash(kill *)" is a Bash rule, not Loft's Kill.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn request_permission_still_grants_other_rules() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Dev");
+        for perm in ["Bash(git *)", "mcp__x__y", "WebFetch", "Bash(kill *)"] {
+            let (st2, id) = (st.clone(), a.id.clone());
+            let call = tokio::spawn(async move { call_tool(&st2, &id, "request_permission", json!({ "permission": perm, "reason": "x" })).await });
+            let pending = || st.db.list_permissions(Some(&a.id)).unwrap().into_iter().find(|p| p.status == "pending");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !call.is_finished() {
+                    if let Some(p) = pending() {
+                        agents::decide(&st, &p.id, "allow_once", None, None, None).unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("asked and answered");
+            let r = call.await.unwrap();
+            assert!(said(&r).0.starts_with("Granted"), "{perm}: {r}");
+            assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().allowed_tools.iter().filter(|t| *t == perm).count(), 1, "{perm} saved once");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -786,6 +786,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remember_takes_a_type_a_source_and_a_scope_and_guards_untrusted_ones() {
+        let st = crate::tasks::tests::state();
+        let mut a = crate::tasks::tests::agent(&st, "Worker");
+        let call = |a: &Agent, args: Value| { let st = st.clone(); let id = a.id.clone(); async move { said(&call_tool(&st, &id, "remember", args).await).0.to_string() } };
+        let r = call(&a, json!({ "title": "Use tabs", "content": "A blog says tabs.", "type": "feedback", "source": "web" })).await;
+        assert!(r.contains("only the user's own words"), "{r}");
+        let r = call(&a, json!({ "title": "x", "content": "y", "type": "mood" })).await;
+        assert!(r.starts_with("type must be one of"), "{r}");
+        let r = call(&a, json!({ "title": "CI", "content": "GitHub Actions", "type": "reference", "scope": "team" })).await;
+        assert!(r.contains("you have no team"), "{r}");
+        a.group = "Acme".into();
+        st.db.save_agent(&a).unwrap();
+        let b = crate::tasks::tests::agent(&st, "Mate");
+        st.db.update_agent(&b.id, |b| b.group = "Acme".into()).unwrap();
+        let r = call(&a, json!({ "title": "CI", "content": "GitHub Actions", "type": "reference", "scope": "team", "source": "user" })).await;
+        assert!(r.starts_with("Saved memory #") && r.contains("as yours"), "{r}");
+        let seen = said(&call_tool(&st, &b.id, "recall", json!({ "query": "ci" })).await).0.to_string();
+        assert!(seen.contains("reference · team Acme ·") && !seen.contains("the user said"), "a teammate recalls it, not as the user's: {seen}");
+        let m = &st.db.list_visible(&b.id, "Acme").unwrap()[0];
+        assert_eq!((m.kind.as_str(), m.source.as_str(), m.agent_id.as_str()), ("reference", "agent_run", a.id.as_str()));
+        // Updating keeps the old text in its history; forgetting keeps it too.
+        let r = said(&call_tool(&st, &b.id, "update", json!({ "id": m.id, "content": "GitHub Actions, then Buildkite for iOS" })).await).0.to_string();
+        assert_eq!(r, format!("Updated memory #{}", m.id));
+        assert_eq!(st.db.memory_history(&b.id, "Acme", m.id).unwrap()[0].content, "GitHub Actions");
+        said(&call_tool(&st, &a.id, "forget", json!({ "id": m.id })).await);
+        let r = said(&call_tool(&st, &a.id, "update", json!({ "id": m.id, "content": "z" })).await).0.to_string();
+        assert_eq!(r, "That memory was forgotten.");
+    }
+
+    #[tokio::test]
     async fn recall_matches_title_or_body_and_returns_the_body() {
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Worker");
@@ -793,9 +823,9 @@ mod tests {
         let r = st.db.add_memory(&a.id, "Release day", "Releases ship on Friday mornings.", "").unwrap();
         let recall = |q: &'static str| { let st = st.clone(); let id = a.id.clone(); async move { said(&call_tool(&st, &id, "recall", json!({ "query": q })).await).0.to_string() } };
         let by_title = recall("deploys").await;
-        assert_eq!(by_title, format!("#{} ({}) [ops] Deploys\nEvery deploy goes to staging first.", d.id, &d.created_at[..10]));
+        assert_eq!(by_title, format!("<memory id=\"{}\" about=\"project · {}\" tags=\"ops\">\nDeploys\nEvery deploy goes to staging first.\n</memory>", d.id, &d.created_at[..10]));
         let by_body = recall("friday").await;
-        assert!(by_body.starts_with(&format!("#{} ", r.id)) && by_body.ends_with("Releases ship on Friday mornings."), "{by_body}");
+        assert!(by_body.starts_with(&format!("<memory id=\"{}\" ", r.id)) && by_body.ends_with("Releases ship on Friday mornings.\n</memory>"), "{by_body}");
         let all = recall("").await;
         assert!(all.contains("staging first.") && all.contains("Friday mornings."), "{all}");
         assert_eq!(recall("nothing like it").await, "No matching memories.");
@@ -807,7 +837,7 @@ mod tests {
         let a = crate::tasks::tests::agent(&st, "Worker");
         let status = st.db.add_memory(&a.id, "Release status", "Release is in QA.", "").unwrap();
         let deploys = st.db.add_memory(&a.id, "Deploys", "Every deploy goes to staging first.", "").unwrap();
-        let ids = |text: String| text.split("\n\n").map(|m| m.split(' ').next().unwrap().to_string()).collect::<Vec<_>>();
+        let ids = |text: String| text.split("<memory id=\"").skip(1).map(|m| format!("#{}", m.split('"').next().unwrap())).collect::<Vec<_>>();
         let all = said(&call_tool(&st, &a.id, "recall", json!({})).await).0.to_string();
         assert_eq!(ids(all), [format!("#{}", deploys.id), format!("#{}", status.id)], "newest first");
         call_tool(&st, &a.id, "update", json!({ "id": status.id, "content": "Release shipped." })).await;

@@ -111,7 +111,7 @@ public struct WidgetSnapshot: Equatable {
     }
 
     /// What a permission will run, as the server's text says it (backend `permission_text`): the `$ command` line for
-    /// Bash (never the agent's own description above it), else the first line (a path or URL). Nil for a tool with no
+    /// Bash (never the agent's own description after it), else the first line (a path or URL). Nil for a tool with no
     /// one-line form (its JSON). Only shown: Approve opens the app, which shows the whole command.
     static func permissionSubject(_ text: String) -> String? {
         let lines = text.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\n")

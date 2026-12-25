@@ -19,7 +19,7 @@ export const tasksList = createLiveList<Task>(api.tasks, (ts, e) => {
   return ts;
 });
 
-// No events: the projects folder rarely changes; a reconnect or the Repos page's Refresh reads it again.
+// No events: the projects folder rarely changes; a reconnect or the Projects page's Refresh reads it again.
 export const reposList = createLiveList<Repo>(() => api.repos(), (rs) => rs);
 
 /** All agents, kept current. */

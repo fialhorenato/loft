@@ -12,7 +12,7 @@ import { verdicts } from "../../lib/verdicts";
 import { mergeability, type MergeIcon, type Tone } from "../../lib/mergeability";
 import { useAction } from "../../lib/useAction";
 
-const METHOD_LABEL: Record<string, string> = { squash: "Squash and merge", merge: "Create merge commit", rebase: "Rebase and merge" };
+export const METHOD_LABEL: Record<string, string> = { squash: "Squash and merge", merge: "Create merge commit", rebase: "Rebase and merge" };
 
 /** The method a PR's Merge uses: its project's merge method, as Loft last read it, which the server merges with. */
 export function mergeMethod(pr: PullRequest): string {
@@ -89,6 +89,40 @@ export function useCatchUp(pr: PullRequest) {
   }, [pr.id]);
 }
 
+/** A PR's branches and size, in one wrapping mono line; `children` follow on it. `wrap` lets a long branch name break. */
+export function MetaLine({ pr, wrap, className, children }: { pr: PullRequest; wrap?: boolean; className?: string; children?: React.ReactNode }) {
+  return (
+    <div className={cx("flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-fg-3", className)}>
+      {pr.head_ref && (
+        <span className={cx("flex items-center gap-1", wrap && "min-w-0 flex-wrap")}>
+          <span className={cx("rounded bg-white/[0.05] px-1.5 py-px text-fg-2", wrap && "[overflow-wrap:anywhere]")}>{pr.head_ref}</span>
+          <ArrowRight className="size-3" />
+          <span className={cx("rounded bg-white/[0.05] px-1.5 py-px text-fg-2", wrap && "[overflow-wrap:anywhere]")}>{pr.base_ref}</span>
+        </span>
+      )}
+      {pr.state === "open" && !!pr.behind_by && <span className="text-warn">{pr.behind_by} behind {pr.base_ref}</span>}
+      {(pr.additions > 0 || pr.deletions > 0) && (
+        <span>
+          <span className="text-good">+{pr.additions}</span> <span className="text-bad">−{pr.deletions}</span>
+        </span>
+      )}
+      {pr.changed_files > 0 && <span>{pr.changed_files} file{pr.changed_files === 1 ? "" : "s"}</span>}
+      {pr.commits > 0 && <span>{pr.commits} commit{pr.commits === 1 ? "" : "s"}</span>}
+      {pr.comments > 0 && <span>{pr.comments} comment{pr.comments === 1 ? "" : "s"}</span>}
+      {children}
+    </div>
+  );
+}
+
+/** The warning for a PR that changes its repo's workflows or actions. */
+export function WorkflowsCallout({ className }: { className?: string }) {
+  return (
+    <Callout tone="warn" icon={<AlertTriangle />} className={className}>
+      It changed <code className="font-mono">.github/workflows/</code> or <code className="font-mono">.github/actions/</code>: on a branch of the repo those run with its secrets as soon as they're pushed, so its CI may already have run. Read the change and its Actions runs.
+    </Callout>
+  );
+}
+
 export function PullRequestCard({ pr, after }: { pr: PullRequest; after?: number | null }) {
   const method = mergeMethod(pr);
   const [confirming, setConfirming] = useState(false);
@@ -149,30 +183,11 @@ export function PullRequestCard({ pr, after }: { pr: PullRequest; after?: number
           <span>{pr.title || `Pull request #${pr.number}`}</span>
           <ExternalLink className="mt-1 size-3.5 shrink-0 opacity-40 transition group-hover:opacity-100" />
         </a>
-        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-fg-3">
-          {pr.head_ref && (
-            <span className="flex items-center gap-1">
-              <span className="rounded bg-white/[0.05] px-1.5 py-px text-fg-2">{pr.head_ref}</span>
-              <ArrowRight className="size-3" />
-              <span className="rounded bg-white/[0.05] px-1.5 py-px text-fg-2">{pr.base_ref}</span>
-            </span>
-          )}
-          {pr.state === "open" && !!pr.behind_by && <span className="text-warn">{pr.behind_by} behind {pr.base_ref}</span>}
-          {(pr.additions > 0 || pr.deletions > 0) && (
-            <span>
-              <span className="text-good">+{pr.additions}</span> <span className="text-bad">−{pr.deletions}</span>
-            </span>
-          )}
-          {pr.changed_files > 0 && <span>{pr.changed_files} file{pr.changed_files === 1 ? "" : "s"}</span>}
-          {pr.commits > 0 && <span>{pr.commits} commit{pr.commits === 1 ? "" : "s"}</span>}
-          {pr.comments > 0 && <span>{pr.comments} comment{pr.comments === 1 ? "" : "s"}</span>}
-        </div>
+        <MetaLine pr={pr} className="mt-2" />
       </div>
 
       {pr.state === "open" && pr.changes_workflows && (
-        <Callout tone="warn" icon={<AlertTriangle />} className="mx-4 mb-3">
-          It changed <code className="font-mono">.github/workflows/</code> or <code className="font-mono">.github/actions/</code>: on a branch of the repo those run with its secrets as soon as they're pushed, so its CI may already have run. Read the change and its Actions runs.
-        </Callout>
+        <WorkflowsCallout className="mx-4 mb-3" />
       )}
 
       {/* merge box */}

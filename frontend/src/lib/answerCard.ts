@@ -1,5 +1,6 @@
-/** The answer card above the composer when the agent's latest message asks you something. The asks and either/or
- * rules are the iPhone's (`ChatReplies.asksSomething` / `offersAChoice`), so both apps offer a card for the same messages. */
+/** The answer card above the composer when the agent's latest message asks you something. The asks, either/or and
+ * listed-options rules are the iPhone's (`ChatReplies.asksSomething` / `offersAChoice` / `listedReplies`), so both
+ * apps offer the same answers for the same messages. */
 
 /** The text outside ``` code blocks. */
 const prose = (text: string) => text.split("```").filter((_, i) => i % 2 === 0).join("\n");
@@ -43,10 +44,10 @@ export function listedOptions(text: string): string[] {
     const line = lines[i];
     if (!line.trim()) continue;
     // A nested item or an item's second line belongs to the item above it.
-    if (/^\s{2,}/.test(line)) continue;
+    if (/^(\t|\s{2,})/.test(line)) continue;
     const m = LIST_ITEM.exec(line.trim());
     if (!m) break;
-    items.unshift(m[1].replace(/\*\*|__|`/g, "").replace(/[\s,;.]+$/, "").replace(/\s+or$/i, "").trim());
+    items.unshift(m[1].replace(/\*\*|__|`/g, "").replace(/\s+or$/i, "").replace(/[\s,;.]+$/, "").trim());
   }
   return items.filter(Boolean);
 }
@@ -54,15 +55,27 @@ export function listedOptions(text: string): string[] {
 /** Words a question asking for something other than yes or no starts with ("Which port?", "Qual porta?"). */
 const OPEN_WORDS = new Set(["what", "which", "where", "when", "why", "how", "who", "whom", "whose", "qual", "quais", "quando", "onde", "porque", "como", "quem", "quanto", "quantos", "quantas", "que"]);
 
+/** The question's last sentence, normalized, without a leading "So,", "And", "OK," or "Then" ("So, which one?"). */
+function lastSentence(q: string): string {
+  return normalize(q.split(/(?<=[.!?])\s+/).filter(Boolean).at(-1) ?? "").replace(/^(so|and|ok|okay|then) /, "");
+}
+
 /** The question's last sentence starts like a yes/no question: not "what…", "which…", nor an either/or. */
 export function yesNo(q: string): boolean {
   if (offersAChoice(q)) return false;
-  const sentence = q.split(/(?<=[.!?])\s+/).filter(Boolean).at(-1) ?? "";
-  const first = normalize(sentence).split(" ")[0] ?? "";
-  return !!first && !OPEN_WORDS.has(first) && !normalize(sentence).startsWith("o que") && !normalize(sentence).startsWith("por que");
+  const n = lastSentence(q);
+  const first = n.split(" ")[0] ?? "";
+  return !!first && !OPEN_WORDS.has(first) && !n.startsWith("o que") && !n.startsWith("por que");
 }
 
-type Msg = { id: number; role: string; kind: string; content: string };
+/** The question asks you to pick one of the listed options: its last sentence starts with "which" ("qual") or says
+ * "prefer" ("Which do you prefer?", "Qual preferes?"). An either/or names its own options, so it doesn't. */
+export function picksOne(q: string): boolean {
+  const n = lastSentence(q);
+  return /^(which|qual|quais) /.test(`${n} `) || /(^| )prefer(s|es|e)?( |$)/.test(n);
+}
+
+type Msg = { id: number; role: string; kind: string; content: string; meta?: Record<string, any> | null };
 
 export type AnswerCard<M extends Msg = Msg> = { message: M; question: string; answers: string[] };
 
@@ -70,13 +83,17 @@ export type AnswerCard<M extends Msg = Msg> = { message: M; question: string; an
 const MAX_OPTIONS = 6;
 
 /** The card for the agent's latest chat message when it asks something; null while a permission, an AskUserQuestion
- * or a grill waits on the user (they have their own cards), or when the user had the last word. */
+ * or a grill waits on the user (they have their own cards), when the user had the last word, or for an `ask_user`
+ * question: its buttons are under it. */
 export function answerCard<M extends Msg>(messages: M[], waitingOnYou: boolean): AnswerCard<M> | null {
   if (waitingOnYou) return null;
   const m = messages.findLast((x) => x.kind === "text" || x.role === "user");
-  if (!m || m.role !== "assistant" || m.kind !== "text" || !asksSomething(m.content)) return null;
+  if (!m || m.role !== "assistant" || m.kind !== "text" || m.meta?.question || !asksSomething(m.content)) return null;
   const q = question(m.content);
   const options = listedOptions(m.content);
-  const answers = offersAChoice(q) ? (options.length >= 2 && options.length <= MAX_OPTIONS ? options : []) : yesNo(q) ? ["Yes", "No"] : [];
+  const listed = options.length >= 2 && options.length <= MAX_OPTIONS ? options : [];
+  // A yes/no question after a list (the Lead's tickets, "Publish these?") is about the whole list; only a question
+  // that picks ("Which do you prefer?", "Merge now or wait?") picks from it. "What do you think?" gets Reply….
+  const answers = yesNo(q) ? ["Yes", "No"] : picksOne(q) ? listed : [];
   return { message: m, question: q, answers };
 }

@@ -3,7 +3,7 @@
 import { NEEDS_YOU_LABEL } from "./taskStatus.ts";
 
 /** Where an `open` action goes. */
-export type NeedsYouTarget = { screen?: string; agent_id?: string; task_id?: string; url?: string };
+type NeedsYouTarget = { screen?: string; agent_id?: string; task_id?: string; url?: string };
 
 export type NeedsYouAction = {
   kind: string;
@@ -28,6 +28,15 @@ export type NeedsYouItem = {
   links: { label: string; url?: string; path?: string }[];
   actions: NeedsYouAction[];
   project: string | null;
+  /** PR items only: the pull request it is about. */
+  pr?: { number: number; title: string } | null;
+  /** A Lead's LoftFlow proposal only: the flow now and the proposed one. */
+  loftflow?: import("./loftflow.ts").FlowProposal | null;
+  /** Permission items for a shell command: the exact command, and apart from it the agent's description (Bash only). */
+  command?: string | null;
+  description?: string | null;
+  /** Permission items: the tool asked about (the title may be clipped). */
+  tool?: string | null;
   /** Seen on some client (the list was opened there). Seen items stay listed, less prominent. */
   seen?: boolean;
 };
@@ -38,8 +47,10 @@ export type NeedsYouList = { version: number; count: number; urgent: number; new
 /** A page of this web app (`to`), or another site (`href`). */
 export type Place = { to: string } | { href: string };
 
-/** A Loft page on this Mac (Settings → Push, Backups, Disk) opens here; anything else (GitHub, Screen Sharing) outside. */
+/** A Loft page on this Mac (Settings → Push, Backups, Disk), or a path of this app (`/settings/clean?agent=…`, sent
+ * when Loft has no Tailscale address), opens here; anything else (GitHub, Screen Sharing) outside. */
 function urlPlace(url: string, host: string): Place {
+  if (url.startsWith("/") && !url.startsWith("//") && !url.startsWith("/api")) return { to: url };
   try {
     const u = new URL(url);
     if ((u.protocol === "http:" || u.protocol === "https:") && u.hostname === host && !u.pathname.startsWith("/api")) return { to: `${u.pathname}${u.search}${u.hash}` };
@@ -61,8 +72,10 @@ export function placeOf(t: NeedsYouTarget | undefined, host: string): Place | nu
 
 /** What an item card shows besides its text: the places to go (open actions, then links, each place once, never this
  * page), the requests it can send, its answer box and its Done check (the `dismiss` action: it takes the item out of
- * the list). */
-export type ItemView = {
+ * the list). `command`: the command a permission asks to run, shown alone and in the open, never behind Details, so the
+ * user sees exactly what they allow. */
+type ItemView = {
+  command: string | null;
   open: { label: string; place: Place }[];
   calls: NeedsYouAction[];
   answer: NeedsYouAction | null;
@@ -83,6 +96,7 @@ export function itemView(i: NeedsYouItem, host: string): ItemView {
   for (const l of i.links) add(l.label, l.path ? { to: l.path } : l.url ? urlPlace(l.url, host) : null);
   const http = (a: NeedsYouAction) => a.kind !== "open" && !!a.path && !!a.method;
   return {
+    command: i.type === "permission" ? (i.command ?? null) : null,
     open,
     calls: i.actions.filter((a) => http(a) && a.kind !== "answer" && a.kind !== "dismiss"),
     answer: i.actions.find((a) => http(a) && a.kind === "answer") ?? null,
@@ -103,23 +117,9 @@ export function urgencyOf(u: number): { label: string; tone: "bad" | "warn" | "a
   return { label: "To review", tone: "muted" };
 }
 
-/** The counter's numbers: the items the user hasn't seen, and how many of those are urgent. */
-export type Counts = { count: number; urgent: number };
-
-/** The counter from the list: only what hasn't been seen. */
-export function countsOf(l: Pick<NeedsYouList, "new" | "new_urgent">): Counts {
-  return { count: l.new ?? 0, urgent: l.new_urgent ?? 0 };
-}
-
-/** The counter after a live event: a `needs_you` event carries the new unseen counts; any other leaves it. */
-export function countAfter(c: Counts, e: { type: string; new?: number; new_urgent?: number }): Counts {
-  if (e.type !== "needs_you" || typeof e.new !== "number") return c;
-  return { count: e.new, urgent: e.new_urgent ?? 0 };
-}
-
-/** Amber only when something unseen is urgent. */
-export function badgeTone(c: Counts): "warn" | "accent" {
-  return c.urgent > 0 ? "warn" : "accent";
+/** The top bar's count: what the user hasn't seen, plus every pending permission, seen or not, as an agent waits on it. */
+export function buttonCount(items: Pick<NeedsYouItem, "type" | "seen">[]): number {
+  return items.filter((i) => !i.seen || i.type === "permission").length;
 }
 
 /** The counter's number: nothing at zero, "99+" past 99. */
@@ -128,10 +128,9 @@ export function badgeText(count: number): string {
   return count > 99 ? "99+" : String(count);
 }
 
-export function badgeTitle(c: Counts): string {
-  if (c.count <= 0) return "Nothing new needs you";
-  const things = `${c.count} new ${c.count === 1 ? "thing needs" : "things need"} you`;
-  return c.urgent > 0 ? `${things}, ${c.urgent} urgent` : things;
+export function badgeTitle(count: number): string {
+  if (count <= 0) return "Nothing needs you";
+  return `${count} ${count === 1 ? "thing needs" : "things need"} you`;
 }
 
 /** The items to mark seen: the ones shown that no client has seen yet. */
@@ -158,6 +157,11 @@ export function headline(total: number, fresh: number): string {
   return fresh > 0 ? `${fresh} new · ${total} in all` : `${total} waiting, none new`;
 }
 
+/** The empty list's line about what runs instead: "6 agents working · 4 Deliveries running". */
+export function runningLine(working: number, deliveries: number): string {
+  return `${working} ${working === 1 ? "agent" : "agents"} working · ${deliveries} ${deliveries === 1 ? "Delivery" : "Deliveries"} running`;
+}
+
 /** What Mark all done does: the items that offer Done go (`ids`, what the call sends), the others stay. */
 export function clearAll(items: NeedsYouItem[]): { ids: string[]; clear: number; stay: number } {
   const ids = items.filter((i) => i.actions.some((a) => a.kind === "dismiss")).map((i) => i.id);
@@ -168,7 +172,7 @@ export function clearAll(items: NeedsYouItem[]): { ids: string[]; clear: number;
 export const clearTitle = (n: number) => `Mark ${n} ${n === 1 ? "item" : "items"} done?`;
 
 /** The tag that opens an item: what kind of thing waits, in the `.chip` look with a tone's colour. */
-export type KindTag = { label: string; tone: "bad" | "warn" | "info" | "good" };
+type KindTag = { label: string; tone: "bad" | "warn" | "info" | "good" };
 
 export function kindTag(type: string): KindTag {
   switch (type) {
@@ -185,10 +189,13 @@ export function kindTag(type: string): KindTag {
     case "mac_access":
       return { label: "Permission", tone: "warn" };
     case "pr_workflows":
+    case "push_workflows":
     case "actions_quota":
       return { label: "CI warning", tone: "warn" };
     case "pr_review":
       return { label: "Review", tone: "info" };
+    case "loftflow":
+      return { label: "LoftFlow", tone: "warn" };
     case "pr_ready":
     case "task_done":
     case "delivery_done":
@@ -209,6 +216,12 @@ export function shortTitle(title: string, project: string | null): { text: strin
 /** Whether a `needs_you` event's ids differ from the items shown, so the page reloads. */
 export function idsChanged(shown: string[], ids: string[]): boolean {
   return shown.length !== ids.length || shown.some((id, n) => id !== ids[n]);
+}
+
+/** Whether the page reloads on a `needs_you` event: its ids differ, or a LoftFlow proposal shows, which changes in place
+ *  (its Now, out of date) with the same id. */
+export function reloadsOn(shown: string[], ids: string[]): boolean {
+  return shown.some((id) => id.startsWith("loftflow:")) || idsChanged(shown, ids);
 }
 
 /** Where closing Needs you leads: back to the page it was opened from, or home when this tab started on it (opened

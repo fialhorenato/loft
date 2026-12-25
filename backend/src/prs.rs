@@ -400,7 +400,7 @@ async fn mark_ready_if_due(state: &AppState, pr: &mut PullRequest) {
 
 /// A key for what a PR changes in GitHub Actions workflows or local actions (also renamed from there), from GitHub's
 /// files list: None when it changes none.
-fn workflows_key(files: &[Value]) -> Option<String> {
+pub(crate) fn workflows_key(files: &[Value]) -> Option<String> {
     use sha2::{Digest, Sha256};
     let ci = |f: &Value, k: &str| f[k].as_str().is_some_and(|n| n.starts_with(".github/workflows/") || n.starts_with(".github/actions/"));
     let mut changed: Vec<String> = files
@@ -1173,6 +1173,50 @@ mod tests {
         fake.route("GET", &format!("/repos/{slug}/pulls/4/files"), 200, json!([{ "filename": "old/ci.yml", "previous_filename": ".github/workflows/ci.yml" }]));
         let pr = register(&st, &dev.id, slug, 4, None).await.unwrap();
         assert_eq!(pr.changes_workflows, Some(true));
+    }
+
+    /// #708: an agent's push whose workflow change is the open PR's shows on the PR's item (its commit and Actions
+    /// run), not as a second item.
+    #[tokio::test]
+    async fn a_push_with_the_open_prs_change_adds_its_commit_and_run_to_the_prs_item() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let pr = draft_pr(&st, &fake, "wf-pushed", 3, &[], &["src/a.rs", ".github/workflows/ci.yml"]).await;
+        assert_eq!(pr.changes_workflows, Some(true));
+        let sha = "a".repeat(40);
+        crate::workflow_pushes::tests::clone_with(&st, "wf-pushed", "octo/wf-pushed", &[("feat/ci", &crate::workflow_pushes::tests::pushed(&"0".repeat(40), &sha, 5))]);
+        fake.route("GET", &format!("/repos/octo/wf-pushed/compare/develop...{sha}"), 200, json!({ "files": [{ "filename": "src/a.rs" }, { "filename": ".github/workflows/ci.yml" }] }));
+        fake.route("GET", &format!("/repos/octo/wf-pushed/actions/runs?head_sha={sha}&per_page=30"), 200, json!({ "workflow_runs": [{ "path": ".github/workflows/ci.yml", "html_url": "https://github.com/octo/wf-pushed/actions/runs/9" }] }));
+        crate::workflow_pushes::check(&st).await;
+
+        let items = crate::needs_you::collect(&st).unwrap();
+        assert!(items.iter().all(|i| i.kind != "push_workflows"), "the PR's item shows it");
+        let v = crate::needs_you::snapshot(&st).unwrap();
+        let i = v["items"].as_array().unwrap().iter().find(|i| i["type"] == "pr_workflows").unwrap();
+        assert_eq!(i["links"], json!([
+            { "label": "Pull request", "url": pr.url },
+            { "label": "Commit", "url": format!("https://github.com/octo/wf-pushed/compare/develop...{sha}") },
+            { "label": "Actions run", "url": "https://github.com/octo/wf-pushed/actions/runs/9" },
+        ]));
+
+        // #1069: merged or closed before the user dismissed the PR's item: the push shows as an item of its own.
+        let id = i["id"].as_str().unwrap().to_string();
+        let set_state = |state: &str| {
+            let mut p = st.db.get_pull_request(&pr.id).unwrap().unwrap();
+            p.state = state.into();
+            st.db.save_pull_request(&p).unwrap();
+        };
+        let kinds = || crate::needs_you::collect(&st).unwrap().into_iter().map(|i| i.kind).filter(|k| k.ends_with("_workflows")).collect::<Vec<_>>();
+        for state in ["merged", "closed"] {
+            set_state(state);
+            assert_eq!(kinds(), ["push_workflows"], "{state}");
+        }
+
+        // Dismissed, then merged: the push doesn't come back as an item of its own.
+        set_state("open");
+        let _ = crate::needs_you::dismiss_item(axum::extract::State(st.clone()), axum::extract::Path(id)).await.unwrap();
+        set_state("merged");
+        assert!(kinds().is_empty(), "{:?}", kinds());
     }
 
     /// #701: a PR stored before `changes_workflows` existed has its files read once more, so it's flagged too; and a

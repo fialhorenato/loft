@@ -36,7 +36,15 @@ export function ResultLine({ said, className }: { said: { ok: boolean; text: str
   );
 }
 
-/** An action's error, under or beside its button: red, announced, nothing when there is none. */
-export function ErrorLine({ error, className }: { error: string | null | undefined; className?: string }) {
-  return <ResultLine said={error ? { ok: false, text: error } : null} className={className} />;
+/** An action's error, under or beside its button: red, announced, nothing when there is none.
+ *  With `onRetry` it is a failed load's error, with "Try again" beside it. */
+export function ErrorLine({ error, className, onRetry }: { error: string | null | undefined; className?: string; onRetry?: () => void }) {
+  if (!onRetry) return <ResultLine said={error ? { ok: false, text: error } : null} className={className} />;
+  if (!error) return null;
+  return (
+    <div className={cx("flex flex-wrap items-center gap-3", className)}>
+      <ResultLine said={{ ok: false, text: error }} className="min-w-0 flex-1" />
+      <button type="button" className="btn text-[12.5px]" onClick={onRetry}>Try again</button>
+    </div>
+  );
 }

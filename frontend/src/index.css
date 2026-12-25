@@ -30,7 +30,7 @@
   --color-seq-4: #c8f26d;
 
   /* status — reserved, always paired with icon/label */
-  --color-good: #7fd99a;
+  --color-good: #5fd4b8;
   --color-warn: #f2c46d;
   --color-bad: #f27d6d;
   --color-info: #8cb8ff;
@@ -40,9 +40,33 @@
   --color-series-user: #78a326;
   --color-series-auto: #8c7cf0;
 
+  /* three or more series (projects, agents), in this fixed order; the sixth and later fold into other */
+  --color-chart-1: #b8e05a;
+  --color-chart-2: #4da3ff;
+  --color-chart-3: #ff8a5c;
+  --color-chart-4: #2ec4a6;
+  --color-chart-5: #a78bfa;
+  --color-chart-other: #4a4d54;
+
   --animate-pulse-soft: pulse-soft 2s ease-in-out infinite;
-  --animate-rise: rise 0.5s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  --animate-rise: rise 0.5s cubic-bezier(0.2, 0.7, 0.2, 1) backwards;
   --animate-star: star 2.4s ease-in-out infinite;
+  --animate-breathe: breathe 1.4s ease-in-out infinite;
+}
+
+/* A pending button breathes until the server answers. */
+@keyframes breathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+/* A resolved row (For you) slides out, then collapses. Its element is a one-row grid around an overflow-hidden child. */
+@keyframes row-out {
+  0% { opacity: 1; transform: translateX(0); grid-template-rows: 1fr; }
+  45% { opacity: 0; transform: translateX(24px); grid-template-rows: 1fr; }
+  100% { opacity: 0; transform: translateX(24px); grid-template-rows: 0fr; border-color: transparent; }
+}
+.row-out {
+  animation: row-out 0.32s ease-in forwards;
 }
 
 @keyframes pulse-soft {
@@ -66,6 +90,120 @@
 .quote-flash {
   border-radius: 12px;
   animation: quote-flash 1.8s ease-out;
+}
+/* A Project page's heatmap cells light column by column; contributor pictures pop in. */
+@keyframes heat-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.heat-cell {
+  animation: heat-in 0.35s ease-out both;
+}
+@keyframes pop-in {
+  from { opacity: 0; transform: scale(0.6); }
+  to { opacity: 1; transform: scale(1); }
+}
+.pop-in {
+  animation: pop-in 0.35s cubic-bezier(0.3, 1.6, 0.5, 1) both;
+}
+/* A line drawn left to right (a path with pathLength="1"): drawn at rest, so it shows whole under reduced motion. */
+@keyframes spark-draw {
+  from { stroke-dashoffset: 1; }
+}
+.spark-draw {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 0;
+  animation: spark-draw 0.6s cubic-bezier(0.2, 0.7, 0.2, 1) backwards;
+}
+/* A chart's bars grow from the baseline (each column sets its own delay). */
+@keyframes bar-grow {
+  from { transform: scaleY(0); }
+}
+.bar-grow {
+  transform-box: fill-box;
+  transform-origin: bottom;
+  animation: bar-grow 0.5s cubic-bezier(0.2, 0.7, 0.2, 1) backwards;
+}
+/* A 100% share bar opens from the left, without squashing its rounded ends. */
+@keyframes open-left {
+  from { clip-path: inset(0 100% 0 0); }
+}
+.open-left {
+  animation: open-left 0.6s cubic-bezier(0.2, 0.7, 0.2, 1) backwards;
+}
+/* A Delivery's progress bar fills from the left, segment by segment (each segment sets its own delay). */
+@keyframes seg-fill {
+  from { transform: scaleX(0); }
+}
+.seg-fill {
+  transform-origin: left;
+  animation: seg-fill 0.4s cubic-bezier(0.2, 0.7, 0.2, 1) backwards;
+}
+/* A running segment carries a slow light sweep. */
+@keyframes seg-sweep {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(250%); }
+}
+.seg-sweep {
+  position: relative;
+  overflow: hidden;
+}
+.seg-sweep::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 40%;
+  background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.55), transparent);
+  animation: seg-sweep 2.6s ease-in-out infinite;
+}
+/* The Home's two glows drift on a ~60s loop: position and a little scale, never intensity. Each takes its own path. */
+@keyframes glow-drift-lime {
+  0%, 100% { transform: translate(0, 0) scale(1); }
+  33% { transform: translate(-100px, 40px) scale(1.08); }
+  66% { transform: translate(-40px, 90px) scale(0.95); }
+}
+@keyframes glow-drift-info {
+  0%, 100% { transform: translate(0, 0) scale(1); }
+  33% { transform: translate(90px, 50px) scale(0.95); }
+  66% { transform: translate(30px, -20px) scale(1.08); }
+}
+.glow-drift-lime {
+  animation: glow-drift-lime 60s ease-in-out infinite;
+  will-change: transform;
+}
+.glow-drift-info {
+  animation: glow-drift-info 60s ease-in-out infinite;
+  will-change: transform;
+}
+/* A `segmented` control's active pill (ElasticPill.tsx): switching tabs, the edge in front runs first and the one behind
+   follows 110ms later (--pill-dl / --pill-dr), each with a slight rebound, so it stretches between the tabs for a moment. */
+.elastic-pill {
+  opacity: 0;
+  transition:
+    left 420ms cubic-bezier(0.34, 1.45, 0.5, 1) var(--pill-dl, 0ms),
+    right 420ms cubic-bezier(0.34, 1.45, 0.5, 1) var(--pill-dr, 0ms),
+    opacity 200ms;
+}
+.elastic-pill[data-mode="fade"] {
+  transition: opacity 200ms;
+}
+.elastic-pill[data-mode="still"] {
+  transition: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .elastic-pill {
+    transition: none !important;
+  }
+}
+/* Under reduced motion, nothing inside animates: every element renders in its final state. */
+@media (prefers-reduced-motion: reduce) {
+  .motion-calm, .motion-calm * {
+    animation: none !important;
+    transition: none !important;
+  }
+  .motion-calm .seg-sweep::after {
+    display: none;
+  }
 }
 @keyframes shimmer {
   0% { background-position: -200% 0; }
@@ -114,7 +252,7 @@ body::after {
     @apply font-mono text-[10.5px] uppercase tracking-[0.14em] text-fg-3;
   }
   .panel {
-    @apply rounded-2xl border border-line bg-ink-900/70 backdrop-blur-sm;
+    @apply rounded-2xl border border-line bg-ink-850/70 backdrop-blur-sm;
   }
   .hairline-grid {
     background-image:
@@ -137,10 +275,22 @@ body::after {
   /* A message footer's action: a 28px ghost pill, with a 44px hit area on touch. */
   .msg-act {
     @apply relative inline-flex h-7 items-center gap-1.5 rounded-full px-2 font-sans text-[12px] text-fg-3 transition-colors hover:bg-white/[0.08] hover:text-fg focus-visible:text-fg focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-50;
-    @media (pointer: coarse) {
+    @media (width < 48rem) {
       &::after {
         content: "";
         @apply absolute -inset-y-2 inset-x-0;
+      }
+    }
+  }
+  /* A small button with a 44px hit area on a phone: an invisible 44px box centered on it (the chat header's). The box
+     can reach past the button, so it must not reach another control: give a control narrower than 44px a 44px slot
+     (or neighbours 44px apart, centre to centre), as DESIGN.md says. */
+  .hit-44 {
+    @apply relative;
+    @media (width < 48rem) {
+      &::after {
+        content: "";
+        @apply absolute top-1/2 left-1/2 size-11 -translate-x-1/2 -translate-y-1/2;
       }
     }
   }

@@ -62,10 +62,26 @@ pub fn earliest_due(agents: &[Agent]) -> Option<(DateTime<Utc>, String)> {
         if let Some(t) = a.repeat.as_ref().and_then(|l| parse(&l.next_at)) {
             due.push((t, format!("loop: {}", a.name)));
         }
+        for w in a.wakes.iter().filter(|w| w.enabled) {
+            if let Some(t) = parse(&w.at) {
+                due.push((t, format!("wake: {}", a.name)));
+            }
+            // A watched command is checked every `MIN_WAKE` minutes.
+            if w.watch.is_some() {
+                let checked = w.watch_checked_at.as_deref().and_then(parse);
+                if let Some(t) = checked {
+                    due.push((t + Duration::minutes(crate::heartbeat::MIN_WAKE), format!("watch: {}", a.name)));
+                }
+            }
+        }
         for s in &a.schedules {
             if let Some(t) = parse(&s.next_at) {
                 due.push((t, format!("schedule: {}", a.name)));
             }
+        }
+        // Memory consolidation in its off hours (dream.rs).
+        if let Some(t) = a.next_dream_at.as_deref().and_then(parse) {
+            due.push((t, format!("dream: {}", a.name)));
         }
     }
     due.into_iter().min_by_key(|(t, _)| *t)
@@ -112,7 +128,16 @@ fn busy(state: &AppState, agents: &[Agent]) -> Vec<String> {
     queued.sort();
     queued.dedup();
     why.extend(queued.into_iter().map(|n| format!("{n} has work queued")));
-    if rt.clean.running {
+    let mut probing: Vec<String> = rt.probing.iter().filter(|id| !id.starts_with("watch:")).map(|id| name(id)).collect();
+    probing.sort();
+    why.extend(probing.into_iter().map(|n| format!("{n}'s heartbeat probes are running")));
+    if rt.probing.iter().any(|id| id.starts_with("watch:")) {
+        why.push("a watched command is running".into());
+    }
+    let mut dreaming: Vec<String> = rt.dreaming.iter().map(|id| name(id)).collect();
+    dreaming.sort();
+    why.extend(dreaming.into_iter().map(|n| format!("{n}'s memory is being tidied")));
+    if rt.clean.running || rt.sweep.running {
         why.push("a clean of agents' build output is running".into());
     }
     drop(rt);
@@ -158,6 +183,27 @@ mod tests {
         a.interval_minutes = 0;
         let r = report(vec![], &[a], false, now);
         assert_eq!((r.wake_at.as_str(), r.wake_for.as_str()), ("2026-11-27T16:00:00+00:00", "safety net"));
+    }
+
+    #[test]
+    fn wakes_for_an_agents_own_wake_and_its_watched_command() {
+        let st = state();
+        let now = at("2026-11-27T10:00:00Z");
+        let mut a = agent(&st, "Watcher");
+        let wake = |at: &str, watch: Option<&str>, checked: Option<&str>| crate::heartbeat::Wake {
+            id: "w".into(), at: at.into(), reason: "look at CI".into(), created_at: "2026-11-27T09:00:00Z".into(), enabled: true,
+            watch: watch.map(String::from), approved: true, refused: None, watch_fingerprint: None, watch_output: None, watch_checked_at: checked.map(String::from),
+        };
+        a.wakes.push(wake("2026-11-27T12:00:00Z", None, None));
+        let r = report(vec![], std::slice::from_ref(&a), false, now);
+        assert_eq!((r.wake_at.as_str(), r.wake_for.as_str()), ("2026-11-27T12:00:00+00:00", "wake: Watcher"));
+        // A watched command is looked at again `MIN_WAKE` (5) minutes after its last check.
+        a.wakes[0] = wake("2026-11-27T12:00:00Z", Some("gh pr checks 4"), Some("2026-11-27T09:58:00Z"));
+        let r = report(vec![], std::slice::from_ref(&a), false, now);
+        assert_eq!((r.wake_at.as_str(), r.wake_for.as_str()), ("2026-11-27T10:03:00+00:00", "watch: Watcher"));
+        // One the user turned off doesn't wake the machine.
+        a.wakes[0].enabled = false;
+        assert_eq!(report(vec![], &[a], false, now).wake_for, "safety net");
     }
 
     #[test]

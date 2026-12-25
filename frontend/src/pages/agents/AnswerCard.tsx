@@ -19,12 +19,17 @@ export function AnswerCard({ card, agentName, busy, onAnswer, onReply }: {
           <div className="line-clamp-3 [overflow-wrap:anywhere] text-[13px] text-fg">{card.question}</div>
         </div>
       </div>
-      <div className="mt-2 flex flex-wrap gap-2 pl-6">
-        {card.answers.map((a) => (
-          <button key={a} type="button" className="btn max-w-full text-[12.5px]" disabled={busy} onClick={() => onAnswer(a)} title={`Send “${a}”`}>
-            <span className="truncate">{a}</span>
-          </button>
-        ))}
+      {/* Only the options scroll; Reply… is the row's last item, so it stays in view (beside Yes / No, or below a long list). */}
+      <div className="mt-2 flex flex-wrap items-center gap-2 pl-6">
+        {card.answers.length > 0 && (
+          <div className="flex max-h-[40dvh] min-w-0 flex-wrap gap-2 overflow-y-auto">
+            {card.answers.map((a) => (
+              <button key={a} type="button" className="btn max-w-full rounded-2xl text-[12.5px]" disabled={busy} onClick={() => onAnswer(a)} title={`Send “${a}”`} aria-label={a}>
+                <span className="line-clamp-3 text-left">{a}</span>
+              </button>
+            ))}
+          </div>
+        )}
         <button type="button" className="btn-ghost text-[12.5px] text-fg-2" onClick={onReply}>
           <Reply className="size-3.5" aria-hidden /> Reply…
         </button>

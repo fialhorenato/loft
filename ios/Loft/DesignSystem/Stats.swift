@@ -108,7 +108,7 @@ struct ContextChip: View {
         .fixedSize()
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
-        .foregroundStyle(over ? Theme.attention : .secondary)
+        .foregroundStyle(over ? Theme.attentionInk : .secondary)
         .background((over ? Theme.attention : Color.secondary).opacity(0.15), in: Capsule())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(!session ? "No session" : tokens.map { "Context \(Self.short($0)) tokens" + (over ? ", past the 80k smart zone" : "") }

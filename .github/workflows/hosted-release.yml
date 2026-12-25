@@ -8,8 +8,10 @@ on:
     tags: ["hosted-v*"]
   workflow_dispatch:
 
+# Read-only by default: only `publish` writes (the release). Actions are pinned by commit, as in ci.yml: a tag can be
+# moved to other code.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -22,9 +24,12 @@ jobs:
             arch: aarch64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Rust stable
+        run: rustup update stable --no-self-update && rustup default stable
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       # The hosted machines keep voice: whisper.cpp needs CMake (on the runner) and libclang.
@@ -45,18 +50,28 @@ jobs:
           echo "${GITHUB_SHA}" > out/loft/VERSION
           tar -C out -czf loft-hosted-${{ matrix.arch }}.tar.gz loft
           sha256sum loft-hosted-${{ matrix.arch }}.tar.gz > loft-hosted-${{ matrix.arch }}.tar.gz.sha256
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: loft-hosted-${{ matrix.arch }}
           path: loft-hosted-${{ matrix.arch }}.tar.gz*
 
-  # Loft grew up on macOS: this shows what still assumes a Mac. It doesn't hold back a release.
+  # Hosted machines run Linux: a release waits for the tests to pass there.
   test-linux:
     runs-on: ubuntu-24.04
-    continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Rust stable
+        run: rustup update stable --no-self-update && rustup default stable
+      # Some tests commit in throwaway repos, as on a machine where git knows the user.
+      - name: Git identity
+        run: |
+          git config --global user.name "Loft CI"
+          git config --global user.email "ci@loft.invalid"
       # Both ways: Loft must build and test without voice (no CMake or LLVM), and with it.
       - name: Without voice
         run: cargo test --locked
@@ -69,12 +84,14 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/hosted-v')
-    needs: build
+    needs: [build, test-linux]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: loft-hosted-*

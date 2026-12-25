@@ -236,7 +236,7 @@ pub fn refuse(dir: &Path, loft: &[&Path]) -> Option<&'static str> {
 /// Whether `dir` is inside `loft` once symlinks are resolved. `dir` may not exist yet: its deepest
 /// existing folder is resolved and the rest added back.
 pub fn inside(dir: &Path, loft: &Path) -> bool {
-    resolved(dir).starts_with(resolved(loft))
+    crate::sys::within(&resolved(dir), &resolved(loft))
 }
 
 fn resolved(p: &Path) -> PathBuf {

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { groupByTeam, teamBadge, outsideWarning, projectChoices, projectsOf, teamOf, withProject, withTyped } from "../src/lib/team.ts";
+import { groupByTeam, lastOfTeam, teamBadge, outsideWarning, projectChoices, projectsOf, teamOf, withProject, withTyped } from "../src/lib/team.ts";
 
 const a = (name: string, group: string | undefined, project: string, projects?: string[]) => ({ name, group, project, projects });
 
@@ -61,4 +61,13 @@ test("the header badge is the group, the main project and +N; the tip lists them
   assert.equal(teamBadge(a("Same", "api", "api", ["api"])).text, "api", "a group named after its only project says it once");
   assert.equal(teamBadge(a("One", "acme", "api", ["api"])).compact, "", "without others a phone shows no badge");
   assert.equal(teamBadge(a("Old", undefined, "api")).text, "api · +0".replace(" · +0", ""));
+});
+
+test("the last agent of a team is the only one of its own left in it", () => {
+  const ag = (id: string, group: string, shared_by: string | null = null) => ({ id, group, project: "", shared_by });
+  const [dev, qa, guest, loose] = [ag("d", "Acme"), ag("q", " Acme "), ag("g", "Acme", "pedro"), ag("l", "")];
+  assert.equal(lastOfTeam(dev, [dev, qa, guest, loose]), false);
+  assert.equal(lastOfTeam(dev, [dev, guest, loose]), true, "a shared agent isn't one of the team's");
+  assert.equal(lastOfTeam(guest, [guest]), false, "deleting a shared agent takes nothing");
+  assert.equal(lastOfTeam(loose, [loose]), false, "no group, no team");
 });

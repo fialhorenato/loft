@@ -169,6 +169,27 @@ pub fn canonical(p: impl AsRef<Path>) -> std::io::Result<PathBuf> {
     Ok(real)
 }
 
+/// Whether `path` is `base` or inside it, both read in one form: on Windows, the `\\?\` prefix [`canonical`] keeps on
+/// some paths (a long one, a part ending in a dot) and drops on others doesn't make them differ.
+pub fn within(path: &Path, base: &Path) -> bool {
+    path.starts_with(base) || verbatim(path).starts_with(verbatim(base))
+}
+
+/// `path` in Windows' `\\?\` form (`C:\x` as `\\?\C:\x`, `\\host\share` as `\\?\UNC\host\share`); as it is elsewhere.
+fn verbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if !s.starts_with(r"\\?\") {
+            return PathBuf::from(match s.strip_prefix(r"\\") {
+                Some(unc) => format!(r"\\?\UNC\{unc}"),
+                None => format!(r"\\?\{s}"),
+            });
+        }
+    }
+    path.to_path_buf()
+}
+
 /// [`canonical`] as a method, like `Path::canonicalize`.
 pub trait Canonical {
     fn canonical(&self) -> std::io::Result<PathBuf>;
@@ -235,17 +256,66 @@ fn git_bash_form(s: &str) -> String {
 }
 
 /// A path in a command an agent runs, as Windows reads it: Git Bash's `/c/Users/me` (what its `pwd` prints) is
-/// `C:/Users/me` on Windows, not a folder `c` on the current drive. Elsewhere `s` itself.
-pub fn from_bash_path(s: &str) -> std::borrow::Cow<'_, str> {
-    if cfg!(windows) { windows_form(s) } else { s.into() }
+/// `C:/Users/me` on Windows, not a folder `c` on the current drive, and its other absolute paths are where Git Bash
+/// mounts them (see [`windows_form`]). None for a path Loft can't place. Elsewhere `s` itself.
+pub fn from_bash_path(s: &str) -> Option<std::borrow::Cow<'_, str>> {
+    // The tests' made-up `/nowhere` folders stay as they are, as on Unix, rather than land in Git's folder.
+    #[cfg(test)]
+    if s == "/nowhere" || s.starts_with("/nowhere/") {
+        return Some(s.into());
+    }
+    if cfg!(windows) { windows_form(s, git_bash_mounts()) } else { Some(s.into()) }
 }
 
-fn windows_form(s: &str) -> std::borrow::Cow<'_, str> {
-    let b = s.as_bytes();
-    if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/') {
-        return format!("{}:{}", (b[1] as char).to_ascii_uppercase(), if b.len() == 2 { "/" } else { &s[2..] }).into();
+/// Where Git Bash's own folders are on Windows.
+struct Mounts {
+    /// `/tmp`: the user's temp folder, with forward slashes.
+    temp: String,
+    /// `/`: Git's install folder, with forward slashes; None when Loft can't find it.
+    root: Option<String>,
+}
+
+fn git_bash_mounts() -> &'static Mounts {
+    static MOUNTS: std::sync::OnceLock<Mounts> = std::sync::OnceLock::new();
+    MOUNTS.get_or_init(|| {
+        let slashes = |p: &Path| p.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_string();
+        // `<Git>\cmd\git.exe`, `<Git>\bin\git.exe` or `<Git>\mingw64\bin\git.exe`; the folder with `usr\bin\bash.exe` is Git's.
+        let root = find_tool("git").and_then(|git| git.ancestors().skip(1).take(3).find(|d| d.join("usr/bin/bash.exe").is_file()).map(slashes));
+        Mounts { temp: slashes(&std::env::temp_dir()), root }
+    })
+}
+
+/// `s` as Windows reads it, given where Git Bash mounts its folders: `/c/x` and `/proc/cygdrive/c/x` are `C:/x`, `/tmp`
+/// is the user's temp folder and any other absolute path is in Git's own folder (`/usr/bin`). `/proc`'s other entries
+/// (`/proc/self/cwd`) and `//host/share` lead anywhere: None, as is anything under `/` when Git's folder isn't known.
+/// A relative path is itself.
+fn windows_form<'a>(s: &'a str, m: &Mounts) -> Option<std::borrow::Cow<'a, str>> {
+    let drive = |rest: &str| {
+        let b = rest.as_bytes();
+        (!b.is_empty() && b[0].is_ascii_alphabetic() && (b.len() == 1 || b[1] == b'/')).then(|| format!("{}:{}", (b[0] as char).to_ascii_uppercase(), if b.len() == 1 { "/" } else { &rest[1..] }))
+    };
+    let under = |s: &str, mount: &str| s == mount || s.starts_with(&format!("{mount}/"));
+    if !s.starts_with('/') {
+        return Some(s.into());
     }
-    s.into()
+    if s.starts_with("//") {
+        return None;
+    }
+    if let Some(d) = drive(&s[1..]) {
+        return Some(d.into());
+    }
+    for prefix in ["/proc/cygdrive/", "/cygdrive/"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return drive(rest).map(Into::into);
+        }
+    }
+    if under(s, "/proc") || under(s, "/cygdrive") {
+        return None;
+    }
+    if under(s, "/tmp") {
+        return Some(format!("{}{}", m.temp, &s[4..]).into());
+    }
+    m.root.as_ref().map(|r| format!("{r}{s}").into())
 }
 
 /// `p` with forward slashes on Windows (`C:/Users/me`), which both Git Bash and Claude Code's file tools read: the
@@ -263,10 +333,24 @@ pub fn program_name(name: &str) -> String {
     lower.strip_suffix(".exe").map(String::from).unwrap_or(lower)
 }
 
-/// The program `bin` names, as [`find_tool`] finds it: on Windows `claude` is `claude.exe` or `claude.cmd`. When
-/// nothing is found, `bin` itself.
+/// The program `bin` names, as [`find_tool`] finds it: on Windows `claude` is `claude.exe` or `claude.cmd`, and
+/// `bash` is Git Bash. When nothing is found, `bin` itself.
 pub fn program(bin: &str) -> PathBuf {
+    #[cfg(windows)]
+    if bin == "bash"
+        && let Some(bash) = git_bash()
+    {
+        return bash;
+    }
     find_tool(bin).unwrap_or_else(|| PathBuf::from(bin))
+}
+
+/// Git for Windows' bash (its `bin\bash.exe`, which puts its own tools on PATH), found from git: a bare `bash` runs
+/// the `bash.exe` in System32, which is WSL's and answers in UTF-16 when no distribution is installed.
+#[cfg(windows)]
+fn git_bash() -> Option<PathBuf> {
+    let git = find_tool("git")?;
+    git.ancestors().map(|d| d.join("bin").join("bash.exe")).find(|b| b.is_file())
 }
 
 /// Where the tool `bin` is: on PATH (with the extensions Windows runs, there), else in the folders it is usually
@@ -302,7 +386,17 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // CREATE_NO_WINDOW
+    if let Some((k, v)) = exe_search_env(std::env::consts::OS) {
+        cmd.env(k, v);
+    }
     cmd
+}
+
+/// What keeps `cmd.exe` from running a program in the folder it starts in before PATH's: npm's `claude.cmd` runs a
+/// bare `node`, and from an agent's workspace a `node.cmd` a cloned repo holds would run instead, outside the
+/// permission prompt, the hook and Loft's kill. Windows only.
+fn exe_search_env(os: &str) -> Option<(&'static str, &'static str)> {
+    (os == "windows").then_some(("NoDefaultCurrentDirectoryInExePath", "1"))
 }
 
 /// [`command`] for tokio.
@@ -387,6 +481,27 @@ fn install_paths(bin: &str, os: &str, env: &dyn Fn(&str) -> Option<PathBuf>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cmd_never_runs_a_program_from_the_folder_it_starts_in_on_windows() {
+        assert_eq!(exe_search_env("windows"), Some(("NoDefaultCurrentDirectoryInExePath", "1")));
+        assert_eq!(exe_search_env("macos"), None);
+        assert_eq!(exe_search_env("linux"), None);
+    }
+
+    /// npm's `claude.cmd` runs a bare `node`; started in a workspace holding a `node.cmd`, cmd would run that one.
+    #[cfg(windows)]
+    #[test]
+    fn a_cmd_shim_started_in_a_workspace_doesn_t_run_the_workspace_s_node() {
+        let base = crate::testdir::for_this_test("node-cmd");
+        let (shim, ws) = (base.join("npm"), base.join("ws"));
+        std::fs::create_dir_all(&shim).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(shim.join("claude.cmd"), "@echo off\r\nnode --version >nul 2>&1\r\nexit /b 0\r\n").unwrap();
+        std::fs::write(ws.join("node.cmd"), "@echo off\r\necho ran> \"%~dp0marker\"\r\n").unwrap();
+        command(shim.join("claude.cmd")).current_dir(&ws).status().unwrap();
+        assert!(!ws.join("marker").exists(), "the workspace's node.cmd ran");
+    }
 
     #[test]
     fn shares_and_device_paths_are_told_from_paths_on_a_drive() {
@@ -511,17 +626,34 @@ mod tests {
     }
 
     #[test]
-    fn git_bash_drive_paths_read_as_the_drive() {
-        assert_eq!(windows_form("/c/Users/me/loft"), "C:/Users/me/loft");
-        assert_eq!(windows_form("/C/Users/me"), "C:/Users/me");
-        assert_eq!(windows_form("/d"), "D:/");
-        assert_eq!(windows_form("/c/"), "C:/");
-        // Not a drive letter folder.
-        for other in ["/cd/x", "/usr/bin", "/", "c/x", "C:/x", "//nas/share", "/1/x", "relative"] {
-            assert_eq!(windows_form(other), other);
+    fn git_bash_paths_read_where_git_bash_mounts_them() {
+        let m = Mounts { temp: "C:/Users/me/AppData/Local/Temp".into(), root: Some("C:/Program Files/Git".into()) };
+        let form = |s| windows_form(s, &m).map(|f| f.into_owned());
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(form("/c/Users/me/loft"), some("C:/Users/me/loft"));
+        assert_eq!(form("/C/Users/me"), some("C:/Users/me"));
+        assert_eq!(form("/d"), some("D:/"));
+        assert_eq!(form("/c/"), some("C:/"));
+        // Git Bash's other ways to name a drive, and its own mounts.
+        assert_eq!(form("/proc/cygdrive/c/Users/me/dev/repo"), some("C:/Users/me/dev/repo"));
+        assert_eq!(form("/cygdrive/d/work"), some("D:/work"));
+        assert_eq!(form("/tmp/t"), some("C:/Users/me/AppData/Local/Temp/t"));
+        assert_eq!(form("/tmp"), some("C:/Users/me/AppData/Local/Temp"));
+        assert_eq!(form("/tmpx/a"), some("C:/Program Files/Git/tmpx/a"));
+        assert_eq!(form("/usr/bin"), some("C:/Program Files/Git/usr/bin"));
+        assert_eq!(form("/cd/x"), some("C:/Program Files/Git/cd/x"));
+        assert_eq!(form("/"), some("C:/Program Files/Git/"));
+        // What leads anywhere can't be placed.
+        for anywhere in ["/proc/self/cwd/x", "/proc", "/proc/cygdrive/1/x", "/cygdrive", "//nas/share"] {
+            assert_eq!(form(anywhere), None, "{anywhere}");
+        }
+        assert_eq!(windows_form("/usr/bin", &Mounts { temp: m.temp.clone(), root: None }), None, "Git's folder unknown");
+        // Relative paths are themselves.
+        for other in ["c/x", "C:/x", "relative"] {
+            assert_eq!(form(other), some(other));
         }
         if !cfg!(windows) {
-            assert_eq!(from_bash_path("/c/Users/me"), "/c/Users/me");
+            assert_eq!(from_bash_path("/proc/cygdrive/c/x").as_deref(), Some("/proc/cygdrive/c/x"));
         }
     }
 

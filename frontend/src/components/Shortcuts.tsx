@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router";
-import { CircleDot, ExternalLink, FileText, GitPullRequest, Search, X } from "lucide-react";
+import { CircleDot, ExternalLink, FileText, GitPullRequest, Loader2, Search, X } from "lucide-react";
 import { api, roleLabel, type Agent, type PullRequest, type Task } from "../lib/api";
 import { useAgents, usePullRequests, useTasks } from "../hooks/lists";
 import { isSpec, specProgress } from "../lib/issueOrder";
@@ -134,7 +134,7 @@ const GROUPS = [
 
 const SWITCHER = "Search";
 
-function Switcher({ onClose }: { onClose: () => void }) {
+export function Switcher({ onClose }: { onClose: () => void }) {
   const navigate = useNavigate();
   const { items: agents, failed } = useAgents();
   const { items: tasks, failed: tasksFailed } = useTasks();
@@ -205,8 +205,13 @@ function Switcher({ onClose }: { onClose: () => void }) {
       </div>
       <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto p-1.5" role="listbox" aria-label="Results">
         {failed && <p className="px-3 py-4 text-[12.5px] text-fg-3">Couldn't load agents.</p>}
+        {!agents && !failed && (
+          <div className="space-y-1.5 p-1" aria-busy="true" aria-label="Loading agents">
+            {[0, 1, 2].map((i) => <div key={i} className="skeleton h-9 rounded-md" />)}
+          </div>
+        )}
         {typed && failedNote && <p className="px-3 py-2 text-[12px] text-fg-3">Couldn't load {failedNote}.</p>}
-        {agents && shown.length === 0 && <p className="px-3 py-4 text-[12.5px] text-fg-3">{!typed ? "No agents yet." : loading ? "Searching…" : "Nothing matches."}</p>}
+        {agents && shown.length === 0 && <p className="px-3 py-4 text-[12.5px] text-fg-3">{!typed ? "No agents yet." : loading ? <span className="inline-flex items-center gap-2"><Loader2 className="size-3.5 animate-spin" aria-hidden /> Searching…</span> : "Nothing matches."}</p>}
         {GROUPS.map((g) => {
           const hits = shown.flatMap((h, i) => (h.kind === g.kind ? [{ h, i }] : []));
           if (!hits.length) return null;

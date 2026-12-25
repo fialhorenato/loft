@@ -1,12 +1,19 @@
 mod actions;
 mod agents;
+mod heartbeat;
+mod memory;
+mod dream;
 mod apns;
 mod api;
+mod ask;
 mod avatar;
 mod backup;
 mod commands;
 mod db;
 mod delivery;
+mod design;
+mod design_md;
+mod derived_data;
 mod file_search;
 mod folders;
 mod devices;
@@ -27,6 +34,7 @@ mod hosted;
 mod org;
 mod kill_guard;
 mod lead_delivery;
+mod loftflow;
 mod chat_commands;
 mod login;
 mod loops;
@@ -52,6 +60,7 @@ mod setup;
 mod signing;
 mod simulator;
 mod state;
+mod stats;
 mod storage;
 mod sweep;
 mod sys;
@@ -66,6 +75,7 @@ mod uploads;
 mod voice;
 mod whisper;
 mod workflows;
+mod workflow_pushes;
 mod usage;
 
 use std::path::PathBuf;
@@ -90,6 +100,7 @@ fn main() -> anyhow::Result<()> {
     }
     // Before any thread starts: read once, and kept from everything Loft runs (see updater::take_restart_by_exit).
     updater::take_restart_by_exit();
+    updater::take_build_failed();
     serve()
 }
 
@@ -103,6 +114,7 @@ fn api_routes() -> Router<AppState> {
         .route("/hosted/handoffs/{id}", post(org::decide))
         .route("/agents/{id}/share", post(org::set_shared))
         .route("/update", get(api::update_status))
+        .route("/update/install", post(api::install_update))
         .route("/usage", get(api::usage))
         .route("/claude/login", get(login::get))
         .route("/claude/login/terminal", post(login::open_terminal))
@@ -117,17 +129,23 @@ fn api_routes() -> Router<AppState> {
         .route("/repos", get(api::list_repos))
         .route("/repos/github", get(api::github))
         .route("/repos/{name}/commits", get(api::repo_commits))
+        .route("/repos/{name}/activity", get(api::repo_activity))
         .route("/projects/lead-delivery", get(lead_delivery::get_route).put(lead_delivery::put_route))
+        .route("/projects/loftflow", get(loftflow::get_route).put(loftflow::put_route))
+        .route("/projects/loftflow/proposals/{id}", post(loftflow::decide_route))
+        .route("/projects/loftflow/draft", post(loftflow::draft_route))
         .route("/projects", post(new_project::create))
         .route("/projects/check", get(new_project::check))
         .route("/project-settings", get(project_settings::get).put(project_settings::put))
         .route("/project-settings/branches", get(project_settings::branches))
         .route("/project-settings/merge-methods", get(project_settings::merge_methods))
+        .route("/project-settings/labels", get(project_settings::labels))
         .route("/project-settings/reviewer", post(project_settings::create_reviewer))
         .route("/project-settings/apply-team", post(project_settings::apply_team))
         .route("/agents", get(api::list_agents).post(api::create_agent))
         .route("/agent-templates", get(setup::templates_route))
         .route("/agents/summary", get(api::agents_summary))
+        .route("/stats/weeks", get(api::stats_weeks))
         .route("/agents/order", put(api::reorder_agents))
         .route("/agents/{id}", get(api::get_agent).patch(api::update_agent).delete(api::delete_agent))
         .route("/agents/{id}/workspace-size", get(api::workspace_size))
@@ -141,9 +159,11 @@ fn api_routes() -> Router<AppState> {
         .route("/workspaces/{id}/stop-processes", post(processes::stop_left_running))
         .route("/agents/{id}/messages", get(api::list_messages).post(api::send_message).delete(api::clear_messages))
         .route("/agents/{id}/messages/{mid}/team-setup", post(planning::send_team_setup))
+        .route("/agents/{id}/messages/{mid}/ui-grill", post(planning::start_ui_grill))
         .route("/agents/{id}/messages/{mid}/start-delivery", post(delivery::start_from_card))
         .route("/deliveries/state", get(delivery::state_route))
         .route("/deliveries/summary", get(delivery::summary_route))
+        .route("/deliveries/live", get(delivery::live_route))
         .route("/deliveries/merge", post(delivery::merge_route))
         .route("/deliveries/resume", post(delivery::resume_route))
         .route("/deliveries/reopen", post(delivery::reopen_route))
@@ -163,11 +183,23 @@ fn api_routes() -> Router<AppState> {
         .route("/agents/{id}/command", post(chat_commands::run))
         .route("/agents/{id}/schedules", post(schedules::add))
         .route("/agents/{id}/schedules/{sid}", axum::routing::delete(schedules::cancel))
+        .route("/agents/{id}/heartbeats", get(heartbeat::list))
+        .route("/agents/{id}/heartbeat/check", post(heartbeat::check_now))
+        .route("/agents/{id}/wakes/{wid}", post(heartbeat::toggle_wake))
+        .route("/agents/{id}/probes/{pid}", post(heartbeat::toggle_probe))
+        .route("/agents/{id}/approved-commands", delete(heartbeat::forget_command))
         .route("/agents/{id}/sessions", get(api::list_sessions))
         .route("/agents/{id}/resume-session", post(api::resume_session))
         .route("/agents/{id}/avatar/redraw", post(api::redraw_avatar))
         .route("/agents/{id}/memories", get(api::list_memories).post(api::add_memory))
-        .route("/agents/{id}/memories/{mid}", delete(api::delete_memory))
+        .route("/agents/{id}/memories/ended", get(api::ended_memories))
+        .route("/agents/{id}/memories/export", get(api::export_memories))
+        .route("/agents/{id}/memories/import", post(api::import_memories))
+        .route("/agents/{id}/memories/dream", post(api::dream_now))
+        .route("/agents/{id}/memories/{mid}", delete(api::delete_memory).patch(api::edit_memory))
+        .route("/agents/{id}/memories/{mid}/history", get(api::memory_history))
+        .route("/agents/{id}/memories/{mid}/restore", post(api::restore_memory))
+        .route("/memory/status", get(api::memory_status))
         .route("/agents/{id}/files", get(api::list_files))
         .route("/agents/{id}/ls", get(api::list_dir))
         .route("/agents/{id}/find", get(api::find_files))
@@ -178,6 +210,7 @@ fn api_routes() -> Router<AppState> {
         .route("/simulator/stream", get(simulator::stream))
         .route("/simulator/input", post(simulator::input))
         .route("/agents/{id}/grill", get(grill::get_active))
+        .route("/agents/{id}/ui-grill", post(grill::start_ui_grill))
         .route("/grill/commands", get(grill::command_catalog))
         .route("/grill/{id}", get(grill::get))
         .route("/grill/{id}/command", post(grill::command))
@@ -273,6 +306,7 @@ async fn serve() -> anyhow::Result<()> {
         storage_dir,
         xcrun: "xcrun".into(),
         xcode: state::XcodeLookup::system(),
+        derived_data: derived_data::dir(),
     };
     std::fs::create_dir_all(&cfg.storage_dir)?;
     agents::remove_old_agent_files(&cfg.storage_dir);
@@ -313,15 +347,31 @@ async fn serve() -> anyhow::Result<()> {
     // The cache that filled while sccache was on by default isn't trusted (#757).
     sccache::reset_once(state.settings.dir()).await;
     // Before any run starts: the runs Deliveries were waiting on were lost with the last process.
-    delivery::stall_lost_runs(&state);
+    // The work the last process held for its restart, which also says whether it restarted on purpose.
+    let held = agents::take_held(&state);
+    let lost = delivery::stall_lost_runs(&state);
     tokio::spawn(agents::scheduler(state.clone()));
     tokio::spawn(loops::scheduler(state.clone()));
+    // Memory: the embedding model loads in the background (recall is keyword-only until then), and dreams run in
+    // agents' off hours.
+    if let Ok(home) = storage::data_home() {
+        memory::start(home.join("loft").join("models"), state.db.clone());
+    }
+    tokio::spawn(dream::scheduler(state.clone()));
     tokio::spawn(prs::poller(state.clone()));
     tokio::spawn(github_inbox::poller(state.clone()));
     tokio::spawn(prs::backfill(state.clone()));
     tokio::spawn(delivery::track_open_prs(state.clone()));
+    // Agents can run now: the Deliveries the restart stalled carry on, as the user's Resume would.
+    tokio::spawn({
+        let state = state.clone();
+        async move { delivery::resume_after_restart(&state, lost).await }
+    });
+    // And the work the last process held for its restart.
+    agents::start_held_after_restart(&state, held);
     tokio::spawn(agents::backfill_context(state.clone()));
     tokio::spawn(updater::clear_set_aside());
+    tokio::spawn(updater::find_older_build(root.clone()));
     // Hosted machines get new versions from the control plane, never by pulling and building on the machine.
     if !hosted::on() {
         tokio::spawn(updater::updater(state.clone(), root.clone()));
@@ -344,6 +394,9 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(actions::poller(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(sweep::scheduler(state.clone()));
+    // Measured again after each sweep or clean, and for an agent when its run ends.
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || sweep::measure_notes(&st));
     if api::ON_MAC && !hosted::on() {
         tokio::spawn(simulator::tidier(state.clone()));
     }
@@ -413,6 +466,69 @@ mod tests {
         assert_eq!(status(http.get(&bin).header("sec-fetch-site", "cross-site")).await, 403);
         assert_eq!(status(http.get(&bin).header("sec-fetch-site", "same-origin")).await, 404);
         assert_eq!(status(http.get(&bin)).await, 404);
+    }
+
+    /// Serves `app` on a free port; its address.
+    async fn serve(st: &AppState) -> String {
+        let dist = crate::testdir::for_this_test("dist-paths");
+        std::fs::create_dir_all(&dist).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let router = app(st, &dist);
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        addr
+    }
+
+    /// The status of a GET of `path`, sent as written: an HTTP client would take a `..` out of the URL, a page's
+    /// own request needn't.
+    async fn raw_get(addr: &str, path: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut out = vec![];
+        c.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).split(' ').nth(1).unwrap_or_default().to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_is_served_only_for_a_plain_agent_id() {
+        let st = tasks::tests::state();
+        let file = "2f1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a11.png";
+        // `<storage>/../uploads/<file>`: what an id of `..` reaches.
+        for dir in [st.cfg.storage_dir.join("a/uploads"), st.cfg.storage_dir.parent().unwrap().join("uploads")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), b"\x89PNG\r\n").unwrap();
+        }
+        let addr = serve(&st).await;
+        assert_eq!(raw_get(&addr, &format!("/api/agents/a/uploads/{file}")).await, "200");
+        assert_eq!(raw_get(&addr, &format!("/api/agents/../uploads/{file}")).await, "404", "an id of .. leaves the workspaces");
+        assert_eq!(raw_get(&addr, &format!("/api/agents/%2E%2E/uploads/{file}")).await, "404");
+    }
+
+    /// On Unix a backslash is a plain character, so these are real folders: reaching them shows the name is used
+    /// before it is checked, which on Windows replaces the base folder and opens the share.
+    #[cfg(unix)]
+    #[allow(clippy::join_absolute_paths, reason = "a plain name on Unix")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn names_shaped_like_a_windows_share_are_refused_before_they_name_a_path() {
+        let st = tasks::tests::state();
+        let share = r"\\host\share";
+        let up = st.cfg.storage_dir.join(share).join("uploads");
+        std::fs::create_dir_all(&up).unwrap();
+        let file = "2f1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a11.png";
+        std::fs::write(up.join(file), b"\x89PNG\r\n").unwrap();
+        let repo = st.settings.boot().projects_dir.join(share);
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [&["init", "-q"][..], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]] {
+            assert!(crate::sys::command("git").arg("-C").arg(&repo).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").status().unwrap().success());
+        }
+        let addr = serve(&st).await;
+        let enc = "%5C%5Chost%5Cshare";
+        assert_eq!(raw_get(&addr, &format!("/api/agents/{enc}/uploads/{file}")).await, "404");
+        assert_eq!(raw_get(&addr, &format!("/api/repos/{enc}/commits")).await, "400");
+        assert_eq!(raw_get(&addr, &format!("/api/repos/{enc}/activity")).await, "400");
+        assert!(repos::recent_commits(&st, share, 1).await.is_err());
+        assert!(repos::activity(&st, share).await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

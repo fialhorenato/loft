@@ -117,14 +117,14 @@ struct ComposerView: View {
             if let message = speech.state.message {
                 Label(message, systemImage: speech.state.isRecording ? "waveform" : "mic.slash")
                     .font(.caption)
-                    .foregroundStyle(speech.state.isRecording ? Theme.failure : .secondary)
+                    .foregroundStyle(speech.state.isRecording ? Theme.failureInk : .secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityIdentifier("speechStatus")
             }
             if !store.canWrite {
                 Text("Offline. Messages can be sent once you reconnect.")
                     .font(.caption)
-                    .foregroundStyle(Theme.attention)
+                    .foregroundStyle(Theme.attentionInk)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             let photos = attachments.wrappedValue.filter { !$0.isVideo }
@@ -134,7 +134,7 @@ struct ComposerView: View {
                 }
                 .accessibilityIdentifier("draftPhotos")
                 if let why = photosRefusal {
-                    Text(why).font(.caption).foregroundStyle(Theme.failure).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(why).font(.caption).foregroundStyle(Theme.failureInk).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             if let v = attachments.wrappedValue.first(where: \.isVideo) {
@@ -247,10 +247,17 @@ struct ComposerView: View {
                 .accessibilityIdentifier("sendButton")
                 .sensoryFeedback(.impact(weight: .light), trigger: store.pending.count) { old, new in new > old }
             }
-            Text("/ commands · @ agents and files · # specs, issues and PRs")
-                .font(.caption2).foregroundStyle(.tertiary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityIdentifier("composerHint")
+            // `/grill-ui ` waiting for its topic says what to add, as a quiet line like the web's.
+            Group {
+                if UIGrillRoute.awaitsTopic(text) {
+                    Text(UIGrillRoute.hint).foregroundStyle(.secondary)
+                } else {
+                    Text("/ commands · @ agents and files · # specs, issues and PRs").foregroundStyle(.tertiary)
+                }
+            }
+            .font(.caption2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityIdentifier("composerHint")
         }
         .padding(.horizontal, Theme.gutter)
         .padding(.top, 8)

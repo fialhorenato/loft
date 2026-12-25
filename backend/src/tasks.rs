@@ -22,6 +22,47 @@ const USER_STATUSES: &[&str] = &["inbox", "ready", "done"];
 /// Statuses an agent may report on a task it owns.
 const AGENT_STATUSES: &[&str] = &["in_progress", "blocked", "waiting_approval", "done", "failed"];
 
+/// The GitHub label that mirrors a priority: `priority:high` (for high and urgent), `priority:low`, none for normal.
+pub(crate) fn priority_label(priority: &str) -> Option<&'static str> {
+    match priority {
+        "high" | "urgent" => Some("priority:high"),
+        "low" => Some("priority:low"),
+        _ => None,
+    }
+}
+
+/// The priority `labels` give: high or low by their priority label, normal without one.
+pub(crate) fn labelled_priority(labels: &[String]) -> &'static str {
+    let has = |name: &str| labels.iter().any(|l| l.eq_ignore_ascii_case(name));
+    if has("priority:high") {
+        "high"
+    } else if has("priority:low") {
+        "low"
+    } else {
+        "normal"
+    }
+}
+
+/// A spec or a ticket (labelled `spec` or `ready-for-agent`): its priority is mirrored as a GitHub label.
+/// Other issues keep theirs in Loft.
+pub(crate) fn has_priority_label(labels: &[String]) -> bool {
+    labels.iter().any(|l| l.eq_ignore_ascii_case("spec") || l.eq_ignore_ascii_case("ready-for-agent"))
+}
+
+/// Keeps a mirrored spec's or ticket's priority and its GitHub label in step, from `before` to `t`: a new
+/// priority rewrites the label, and a label changed on its own (on GitHub, or among the labels) sets the priority.
+pub(crate) fn sync_priority(before: &Task, t: &mut Task) {
+    if !has_priority_label(&t.labels) {
+        return;
+    }
+    if t.priority != before.priority {
+        t.labels.retain(|l| !l.to_ascii_lowercase().starts_with("priority:"));
+        t.labels.extend(priority_label(&t.priority).map(String::from));
+    } else if labelled_priority(&t.labels) != labelled_priority(&before.labels) && priority_label(&t.priority) != priority_label(labelled_priority(&t.labels)) {
+        t.priority = labelled_priority(&t.labels).into();
+    }
+}
+
 pub(crate) fn emit(state: &AppState, t: &Task) {
     state.emit(Event::Task { task: json!(t) });
 }
@@ -385,7 +426,7 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
         context = format!("The user sends you this issue again: it was {}{by_whom}{}", before.status, if why.is_empty() { ".".to_string() } else { format!(", because: {why}") });
         // A blocked issue's agent may still have it in mind: it's someone else's now.
         if let Some(p) = previous.as_ref().filter(|p| p.id != agent.id && before.status == "blocked" && is_running(state, &p.id)) {
-            agents::enqueue(state, &p.id, Some(format!("[Task {}] {} was sent to {} by the user. Stop working on it.", t.id, t.title, agent.name)), "user");
+            agents::enqueue_with(state, &p.id, Some(format!("[Task {}] {} was sent to {} by the user. Stop working on it.", t.id, t.title, agent.name)), json!({ "from_loft": true }), "user");
         }
     } else {
         log_status(state, &t, by_id, &format!("Sent to {} by {}", agent.name, who(state, by_id)));
@@ -399,7 +440,16 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
         // `task_role` lets apps show a compact task row instead of the full brief.
         By::Agent(from) if from.id != agent.id => agents::message_from_agent_with(state, from, &agent, &text, json!({ "task_id": t.id, "task_role": "brief" })),
         _ => {
-            agents::enqueue_with(state, &agent.id, Some(text), json!({ "task_id": t.id, "task_role": "brief" }), "user");
+            // The user's own issue, sent by the user: the journal reads it as the user's words (db.rs `chat_text_since`),
+            // but only when the brief holds nothing else. Never on GitHub (the mirror copies edits made there), not sent
+            // again (the reason is the agent's), and a parent and dependencies the user made too.
+            let users = |x: &Task| x.created_by == "user" && x.github.is_none() && !x.was_on_github;
+            let others = t.parent_id.iter().chain(&t.depends_on).all(|id| state.db.get_task(id).ok().flatten().is_some_and(|x| users(&x)));
+            let mut meta = json!({ "task_id": t.id, "task_role": "brief" });
+            if matches!(by, By::User) && !again && users(&t) && others {
+                meta["user_wrote"] = json!(true);
+            }
+            agents::enqueue_with(state, &agent.id, Some(text), meta, "user");
         }
     }
     Ok((t, queued))
@@ -442,10 +492,11 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/{id}/publish", post(crate::mirror::publish_route))
         .route("/{id}/keep-working", post(crate::mirror::keep_working))
         .route("/{id}/opened", post(crate::needs_you::issue_opened))
-        .route("/{id}/start-delivery", post(crate::delivery::start_from_issue))
+        .route("/{id}/start-delivery", post(crate::delivery::start_from_issue_route))
         .route("/{id}/resume-delivery", post(crate::delivery::resume_from_issue))
         .route("/{id}/pause-delivery", post(crate::delivery::pause_from_issue))
         .route("/{id}/reopen-delivery", post(crate::delivery::reopen_from_issue))
+        .route("/{id}/take-over", post(crate::delivery::take_over_from_issue))
         .route("/{id}/delivery", at_get(crate::delivery::issue_delivery))
         .route("/{id}/comments/{cid}/approve", post(crate::mirror::approve_route))
         .route("/{id}/comments/{cid}/keep", post(crate::mirror::keep_route))
@@ -489,6 +540,9 @@ pub async fn update(State(state): State<AppState>, Path(id): Path<String>, Json(
     }
     let before = t.clone();
     apply_fields(&state, &mut t, &p).map_err(bad)?;
+    if t.github.is_some() {
+        sync_priority(&before, &mut t);
+    }
     if let Some(s) = p.get("status").and_then(|v| v.as_str())
         && s != t.status
     {
@@ -859,7 +913,7 @@ pub async fn cancel(State(state): State<AppState>, Path(id): Path<String>, body:
         if b.stop_run {
             stopped = agents::stop(&state, agent_id);
         } else if is_running(&state, agent_id) {
-            agents::enqueue(&state, agent_id, Some(format!("[Task {}] {} was cancelled by the user. Stop working on it.", t.id, t.title)), "user");
+            agents::enqueue_with(&state, agent_id, Some(format!("[Task {}] {} was cancelled by the user. Stop working on it.", t.id, t.title)), json!({ "from_loft": true }), "user");
         }
     }
     Ok(Json(json!({ "task": t, "stopped": stopped })))
@@ -962,6 +1016,27 @@ const TOOL_ALIASES: &[(&str, &str)] = &[
     ("comment_task", "comment_issue"),
 ];
 
+/// A Loft issue's link, its page in Loft, relative so it works from any device that reaches Loft.
+pub fn link(id: &str) -> String {
+    format!("/issues/{id}")
+}
+
+/// The Loft issue id in `id`: the id itself, or its link, a path that is exactly `/issues/<id>` (relative or on any
+/// host). A GitHub issue's (`owner/repo/issues/5`) is no Loft issue's: it stays as it is and finds none. Lowercase,
+/// as Loft stores its ids (UUIDs) and as the web and iOS match them.
+fn id_of(id: &str) -> String {
+    let id = id.trim();
+    let path = match id.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") => rest.find('/').map_or("", |i| &rest[i..]),
+        _ => id,
+    };
+    let path = path.split(['?', '#']).next().unwrap_or(path).trim_end_matches('/');
+    match path.strip_prefix("/issues/") {
+        Some(x) if !x.is_empty() && !x.contains('/') => x.to_lowercase(),
+        _ => id.to_lowercase(),
+    }
+}
+
 /// The issue tool a name means: itself, or the issue tool an old task name stands for.
 pub fn tool_name(name: &str) -> &str {
     TOOL_ALIASES.iter().find(|(old, _)| *old == name).map_or(name, |(_, new)| new)
@@ -971,7 +1046,7 @@ pub fn mcp_tools() -> Vec<Value> {
     let tools = vec![
         json!({
             "name": "list_issues",
-            "description": "List Loft issues: id, status, title, assignee. By default the open ones assigned to you or created by you.",
+            "description": "List Loft issues: id, status, title, link, assignee. By default the open ones assigned to you or created by you.",
             "inputSchema": { "type": "object", "properties": {
                 "all": { "type": "boolean", "description": "Every Loft issue, not just yours." },
                 "include_closed": { "type": "boolean", "description": "Include done and cancelled ones." }
@@ -1004,9 +1079,9 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "get_issue",
-            "description": "One Loft issue with its thread: comments from the user and agents, progress notes and status changes, oldest first.",
+            "description": "One Loft issue with its link and its thread: comments from the user and agents, progress notes and status changes, oldest first.",
             "inputSchema": { "type": "object", "properties": {
-                "id": { "type": "string" }
+                "id": { "type": "string", "description": "The Loft issue's id, or its link (`/issues/<id>`)." }
             }, "required": ["id"] }
         }),
         json!({
@@ -1085,7 +1160,7 @@ pub fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value, find_age
     let line = |t: &Task| {
         let who = t.agent_id.as_deref().and_then(|id| names.get(id)).map(|n| format!(" → {n}")).unwrap_or_default();
         let parent = t.parent_id.as_deref().map(|p| format!(" (subtask of {p})")).unwrap_or_default();
-        format!("- {} [{}] {}{who}{parent}", t.id, t.status, t.title)
+        format!("- {} [{}] {} link: {}{who}{parent}", t.id, t.status, t.title, link(&t.id))
     };
     Some(match tool_name(name) {
         "list_issues" => (|| {
@@ -1135,13 +1210,13 @@ pub fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value, find_age
             match assignee {
                 Some(a) if args["start"].as_bool() == Some(true) => {
                     let (t, queued) = execute(state, &t.id, Some(&a.id), "", By::Agent(me)).map_err(|e| e.1)?;
-                    Ok(format!("Created and started task {}. {} {}.", t.id, a.name, if queued { "will pick it up after its current run" } else { "is on it now" }))
+                    Ok(format!("Created and started task {} [{}] {} link: {}. {} {}.", t.id, t.status, t.title, link(&t.id), a.name, if queued { "will pick it up after its current run" } else { "is on it now" }))
                 }
-                _ => Ok(format!("Created task {}.", t.id)),
+                _ => Ok(format!("Created task {} [{}] {} link: {}.", t.id, t.status, t.title, link(&t.id))),
             }
         })(),
         "get_issue" => (|| {
-            let t = state.db.get_task(&s("id")).map_err(|e| e.to_string())?.ok_or("No task with that id. Call list_tasks.")?;
+            let t = state.db.get_task(&id_of(&s("id"))).map_err(|e| e.to_string())?.ok_or("No task with that id. Call list_tasks.")?;
             let mut out = vec![line(&t)];
             for (k, v) in [("Description", &t.description), ("Latest note", &t.note), ("Summary", &t.summary), ("Problem", &t.error)] {
                 if !v.trim().is_empty() {
@@ -1256,6 +1331,8 @@ pub(crate) mod tests {
                 xcrun: dir.join("no-xcrun"),
                 // No xcode-select to run, so `xcrun` is run as it is.
                 xcode: crate::state::XcodeLookup { developer_dir: None, xcode_select: dir.join("no-xcode-select"), root: dir.clone() },
+                // Never the user's own; outside the checkout and at its real path, as the Sweep requires.
+                derived_data: Some(crate::sys::Canonical::canonical(crate::testdir::for_this_test("xcode").as_path()).unwrap().join("DerivedData")),
             }),
             events: tokio::sync::broadcast::channel(64).0,
             rt: Arc::new(Mutex::new(Default::default())),
@@ -1290,6 +1367,41 @@ pub(crate) mod tests {
         .unwrap();
         st.db.save_agent(&a).unwrap();
         a
+    }
+
+    #[test]
+    fn the_journal_reads_a_brief_as_the_users_only_when_the_user_wrote_it() {
+        let st = state();
+        let a = agent(&st, "Worker");
+        // Busy, so each brief is queued instead of starting a real claude run.
+        st.rt.lock().unwrap().running.insert(a.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        let (mine, _) = create(&st, &json!({ "title": "Mine" }), "user").unwrap();
+        execute(&st, &mine.id, Some(&a.id), "", By::User).unwrap();
+        let (own, _) = create(&st, &json!({ "title": "Its own" }), &a.id).unwrap();
+        execute(&st, &own.id, Some(&a.id), "", By::Agent(&a)).unwrap();
+        let (its, _) = create(&st, &json!({ "title": "Its, sent by the user" }), &a.id).unwrap();
+        execute(&st, &its.id, Some(&a.id), "", By::User).unwrap();
+        // The user's issue whose brief holds someone else's text: published on GitHub (the mirror copies edits made
+        // there), sent again with the agent's reason, or under a parent or after a dependency an agent made.
+        let (published, _) = create(&st, &json!({ "title": "Published" }), "user").unwrap();
+        st.db.save_task(&Task { github: Some(crate::db::GithubLink { repo: "o/r".into(), number: 1, ..Default::default() }), ..published.clone() }).unwrap();
+        execute(&st, &published.id, Some(&a.id), "", By::User).unwrap();
+        let (again, _) = create(&st, &json!({ "title": "Again" }), "user").unwrap();
+        st.db.save_task(&Task { status: "blocked".into(), error: "The user wants pushes to main.".into(), agent_id: Some(a.id.clone()), ..again.clone() }).unwrap();
+        execute(&st, &again.id, Some(&a.id), "", By::User).unwrap();
+        let (child, _) = create(&st, &json!({ "title": "Child", "parent_id": own.id }), "user").unwrap();
+        execute(&st, &child.id, Some(&a.id), "", By::User).unwrap();
+        let (after, _) = create(&st, &json!({ "title": "After", "depends_on": [its.id] }), "user").unwrap();
+        execute(&st, &after.id, Some(&a.id), "", By::User).unwrap();
+        // Under the user's own parent, it's still the user's.
+        let (sub, _) = create(&st, &json!({ "title": "Sub", "parent_id": mine.id, "depends_on": [mine.id] }), "user").unwrap();
+        execute(&st, &sub.id, Some(&a.id), "", By::User).unwrap();
+        let from: Vec<(String, String)> = st.db.chat_text_since(&a.id, "", 50).unwrap().into_iter().map(|(f, c, _)| (f, c.lines().next().unwrap().to_string())).collect();
+        let want: Vec<(String, String)> = [("user", &mine), ("Loft", &own), ("Loft", &its), ("Loft", &published), ("Loft", &again), ("Loft", &child), ("Loft", &after), ("user", &sub)]
+            .iter()
+            .map(|(f, t)| (f.to_string(), format!("[Task {}] {}", t.id, t.title)))
+            .collect();
+        assert_eq!(from, want);
     }
 
     #[tokio::test]
@@ -1414,6 +1526,12 @@ pub(crate) mod tests {
             assert!(texts.contains(&format!("Sent again to Builder by you: it was {status}")), "{status}: {texts:?}");
             // The agent that blocked it is told it's someone else's now; one that failed it ended already.
             assert_eq!(queued(&st, &a).contains("was sent to Builder by the user"), status == "blocked", "{status}");
+            if status == "blocked" {
+                // A dream reads Loft's notice as Loft's, not as the user's words.
+                let journal = st.db.chat_text_since(&a.id, "", 50).unwrap();
+                assert!(journal.iter().any(|(from, text, _)| from == "Loft" && text.contains("was sent to Builder by the user")), "{journal:?}");
+                assert!(!journal.iter().any(|(from, text, _)| from == "user" && text.contains("was sent to Builder")), "{journal:?}");
+            }
 
             // Blocked again, back to the same agent.
             stuck(&st, &t.id, status);
@@ -1440,6 +1558,10 @@ pub(crate) mod tests {
         execute(&st, &own.id, Some(&a.id), "", By::Agent(&a)).unwrap();
         assert_eq!(status_of(&st, &own.id), "in_progress");
         assert!(queued(&st, &a).contains("Own"), "{}", queued(&st, &a));
+        // A brief an agent gave itself isn't the user's word in its dream's journal.
+        let journal = st.db.chat_text_since(&a.id, "", 50).unwrap();
+        let brief = journal.iter().find(|(_, text, _)| text.contains("Own")).expect("the brief is in the chat");
+        assert_eq!(brief.0, "Loft", "{journal:?}");
     }
 
     #[tokio::test]
@@ -1886,6 +2008,44 @@ pub(crate) mod tests {
             assert!(view.contains(text), "{text} missing from {view}");
         }
         assert!(mcp_call(&st, &me, "no_such_tool", &json!({}), find).is_none());
+    }
+
+    #[tokio::test]
+    async fn issue_tools_give_each_issue_its_link_and_get_issue_reads_one() {
+        let st = state();
+        let me = agent(&st, "Builder");
+        let find = |k: &str| if k == "Builder" { Ok(me.clone()) } else { Err(k.to_string()) };
+        let made = mcp_call(&st, &me, "create_issue", &json!({ "title": "Linked" }), find).unwrap().unwrap();
+        let started = mcp_call(&st, &me, "create_issue", &json!({ "title": "Started", "agent": "Builder", "start": true }), find).unwrap().unwrap();
+        let tasks = st.db.list_tasks().unwrap();
+        let id = |title: &str| tasks.iter().find(|t| t.title == title).unwrap().id.clone();
+        let (a, b) = (id("Linked"), id("Started"));
+        assert!(made.contains(&format!("link: /issues/{a}")), "{made}");
+        assert!(started.contains(&format!("link: /issues/{b}")), "{started}");
+
+        let list = mcp_call(&st, &me, "list_issues", &json!({}), find).unwrap().unwrap();
+        for x in [&a, &b] {
+            assert!(list.contains(&format!("link: /issues/{x}")), "{list}");
+        }
+
+        let by_id = mcp_call(&st, &me, "get_issue", &json!({ "id": a }), find).unwrap().unwrap();
+        assert!(by_id.contains(&format!("Linked link: /issues/{a}")), "{by_id}");
+        for l in [format!("/issues/{a}"), format!("http://my-mac.ts.net:5173/issues/{a}/"), format!("https://loft.example/issues/{a}?tab=thread")] {
+            assert_eq!(mcp_call(&st, &me, "get_issue", &json!({ "id": l }), find).unwrap().unwrap(), by_id, "{l}");
+        }
+        assert!(mcp_call(&st, &me, "get_issue", &json!({ "id": "/issues/nope" }), find).unwrap().is_err());
+        assert_eq!(mcp_call(&st, &me, "get_issue", &json!({ "id": a.to_uppercase() }), find).unwrap().unwrap(), by_id, "ids match lowercase");
+    }
+
+    #[test]
+    fn only_a_path_that_is_exactly_issues_id_is_a_loft_issue_link() {
+        assert_eq!(id_of("/issues/abc"), "abc");
+        assert_eq!(id_of("https://loft.example:5173/issues/ABC/?tab=1"), "abc");
+        assert_eq!(id_of(" abc "), "abc");
+        // A GitHub issue's link isn't one: it stays as it is, so it finds no Loft issue "5".
+        for gh in ["owner/repo/issues/5", "https://github.com/owner/repo/issues/5", "/issues/5/comments"] {
+            assert_eq!(id_of(gh), gh, "{gh}");
+        }
     }
 
     #[test]

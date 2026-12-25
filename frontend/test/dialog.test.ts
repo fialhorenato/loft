@@ -147,3 +147,16 @@ test("a confirm that is running shows a spinner and its working label; one that 
   assert.equal(confirm().getAttribute("aria-busy"), "false");
   m.unmount();
 });
+
+test("a dialog renders on body, out of a card that would trap its overlay; one opened from it stays in its box", () => {
+  const card = document.body.appendChild(document.createElement("section"));
+  card.className = "panel";
+  const root = createRoot(card);
+  act(() => root.render(h(Dialog, { title: "Outer", onClose: () => {} }, h(Dialog, { title: "Inner", onClose: () => {} }))));
+  const [outer, inner] = [...document.querySelectorAll('[role="dialog"]')];
+  assert.equal(card.querySelector('[role="dialog"]'), null);
+  assert.equal(outer.parentElement?.parentElement, document.body);
+  assert.ok(outer.contains(inner));
+  act(() => root.unmount());
+  card.remove();
+});

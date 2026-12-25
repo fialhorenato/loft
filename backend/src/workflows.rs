@@ -110,13 +110,13 @@ async fn check(state: &AppState, d: &Delivery) -> anyhow::Result<Option<Check>> 
 }
 
 /// The text of a file GitHub's contents API gave.
-fn decode(v: &Value) -> Option<String> {
+pub(crate) fn decode(v: &Value) -> Option<String> {
     use base64::Engine;
     let raw: String = v["content"].as_str()?.chars().filter(|c| !c.is_whitespace()).collect();
     String::from_utf8(base64::engine::general_purpose::STANDARD.decode(raw).ok()?).ok()
 }
 
-fn encode(s: &str) -> String {
+pub(crate) fn encode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 

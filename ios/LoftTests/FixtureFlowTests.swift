@@ -41,6 +41,35 @@ final class FixtureFlowTests: XCTestCase {
         store.deactivate()
     }
 
+    /// An allowed probe or watch command joins the agent's Allowed commands at once, so its chat card reads Allowed;
+    /// removed, it reads Removed (#1042).
+    func testAnAllowedProbeCommandIsAllowedUntilRemoved() async throws {
+        let store = try await connected(FixtureAPI())
+        var p = try XCTUnwrap(store.permissions.first { $0.id == "p1" })
+        p.toolName = "Probe"
+        p.input = ["command": "gh pr checks 619"]
+        try await store.decide(p, decision: "allow_once")
+        var allowed = p
+        allowed.status = "allowed_once"
+        XCTAssertTrue(allowed.isStillAllowed(by: try XCTUnwrap(store.agents.first { $0.id == p.agentId })))
+        try await store.forgetCommand(p.agentId, command: "gh pr checks 619")
+        XCTAssertFalse(allowed.isStillAllowed(by: try XCTUnwrap(store.agents.first { $0.id == p.agentId })))
+        store.deactivate()
+    }
+
+    /// Remove on a command already gone on the server (404) drops the row without an error (#1042).
+    func testRemovingACommandAlreadyGoneDropsItQuietly() async throws {
+        let store = try await connected(FixtureAPI())
+        var p = try XCTUnwrap(store.permissions.first { $0.id == "p1" })
+        p.toolName = "Probe"
+        p.input = ["command": "gh pr checks 620"]
+        try await store.decide(p, decision: "allow_once") // the store lists it; the fixture's p1 isn't a probe, so the server never had it
+        XCTAssertEqual(store.agents.first { $0.id == p.agentId }?.heartbeat?.approvedCommands?.contains("gh pr checks 620"), true)
+        try await store.forgetCommand(p.agentId, command: "gh pr checks 620")
+        XCTAssertEqual(store.agents.first { $0.id == p.agentId }?.heartbeat?.approvedCommands?.contains("gh pr checks 620"), false)
+        store.deactivate()
+    }
+
     /// Resume after Pause opens the interview again (was testGrillRoundCardsAnswersAndSend).
     func testAPausedInterviewResumes() async throws {
         let api = FixtureAPI(grill: true)

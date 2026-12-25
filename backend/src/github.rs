@@ -210,6 +210,13 @@ pub fn is_gone(e: &anyhow::Error) -> bool {
     m.starts_with("GitHub 404") || m.starts_with("GitHub 410") || m.starts_with("GitHub 451")
 }
 
+/// Whether a GitHub error from [`exchange_text`] ("GitHub 404: Not Found", maybe wrapped by the caller) won't go
+/// away by trying again: a 4xx, but not a request timeout (408) or a rate limit (429, or a 403 saying so).
+pub fn is_lasting(e: &str) -> bool {
+    let status = e.match_indices("GitHub ").find_map(|(i, m)| e.get(i + m.len()..i + m.len() + 4)?.strip_suffix(':')?.parse::<u16>().ok());
+    status.is_some_and(|s| (400..500).contains(&s) && !matches!(s, 408 | 429)) && !e.contains("rate limit")
+}
+
 async fn exchange(state: &AppState, method: reqwest::Method, path: &str, body: Option<Value>, etag: Option<&str>) -> Result<Option<(Value, Option<String>)>> {
     let answer = exchange_text(state, method, path, body, etag).await?;
     Ok(answer.map(|(text, tag)| (serde_json::from_str(&text).unwrap_or(Value::Null), tag)))
@@ -456,6 +463,20 @@ pub(crate) mod tests {
         s.github_token = "test-token".into();
         st.settings.save(s).unwrap();
         st
+    }
+
+    #[tokio::test]
+    async fn a_4xx_is_lasting_and_a_timeout_a_rate_limit_or_a_5xx_isnt() {
+        let (fake, st) = (fake_github(), state_with_token());
+        for (status, lasting) in [(401, true), (403, true), (404, true), (422, true), (408, false), (500, false), (502, false)] {
+            let path = format!("/repos/octo/lasting-{status}/issues/1");
+            fake.route("GET", &path, status, json!({ "message": "No" }));
+            let e = get(&st, &path).await.unwrap_err();
+            assert_eq!(is_lasting(&format!("couldn't read #1 on GitHub: {e}")), lasting, "{status}: {e}");
+        }
+        assert!(!is_lasting("GitHub 429: slow down (rate limited, try again in 60 s)"));
+        assert!(!is_lasting("GitHub 403: API rate limit exceeded (rate limited, try again in 60 s)"));
+        assert!(!is_lasting("error sending request for url (https://api.github.com/repos/octo/x)"));
     }
 
     #[tokio::test]

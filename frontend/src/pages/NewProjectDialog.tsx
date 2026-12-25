@@ -3,14 +3,12 @@ import { useNavigate } from "react-router";
 import { AlertTriangle, Loader2, Sparkles, X } from "lucide-react";
 import { api, type Agent } from "../lib/api";
 import { cx } from "../lib/format";
-import { loadLastAgent } from "../lib/lastAgent";
-import { teamOf } from "../lib/team";
-import { Sticker } from "../components/Sticker";
 import {
-  TRY_IDEAS, createError, defaultLead, fixName, formView, leadsOf, loadProjectDraft, projectPath, saveProjectDraft, type NameCheck,
+  GUIDE_ID, TRY_IDEAS, createError, fixName, formView, loadProjectDraft, planners, projectPath, saveProjectDraft, shouldGrill, type NameCheck,
 } from "../lib/newProject";
 
-/** Repos' New project dialog (#448's design): a name and the idea, then Loft makes the folder and the Lead's grill starts. */
+/** Projects' New project dialog (#448's design): a name and the idea, then Loft makes the folder and hands it to the planner:
+ * Loft's own agent, which proposes a team for it, or a Lead, whose grill starts. */
 export function NewProjectDialog({ projectsDir, onClose }: { projectsDir?: string; onClose: () => void }) {
   const navigate = useNavigate();
   const ids = useId();
@@ -18,7 +16,7 @@ export function NewProjectDialog({ projectsDir, onClose }: { projectsDir?: strin
   const [name, setName] = useState(draft.name);
   const [idea, setIdea] = useState(draft.idea);
   const [agents, setAgents] = useState<Agent[] | null>(null);
-  const [lead, setLead] = useState<string | null>(null);
+  const [lead, setLead] = useState<string>(GUIDE_ID);
   const [check, setCheck] = useState<NameCheck | null>(null);
   const [touched, setTouched] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -26,16 +24,14 @@ export function NewProjectDialog({ projectsDir, onClose }: { projectsDir?: strin
   const [opening, setOpening] = useState<string | null>(null);
   const ideaRef = useRef<HTMLTextAreaElement>(null);
 
-  const leads = leadsOf(agents ?? []);
+  const choices = planners(agents ?? []);
+  const guide = lead === GUIDE_ID;
   const finalName = fixName(name, false);
   const path = check?.name === finalName && finalName ? check.path : projectPath(projectsDir, finalName || "<name>");
   const view = formView({ name, idea, lead, check, touched, creating });
 
   useEffect(() => {
-    api.agents().then((as) => {
-      setAgents(as);
-      setLead(defaultLead(leadsOf(as), loadLastAgent()));
-    }).catch(() => setAgents([]));
+    api.agents().then(setAgents).catch(() => setAgents([]));
   }, []);
 
   // The name is checked as you type, once typing pauses.
@@ -50,16 +46,17 @@ export function NewProjectDialog({ projectsDir, onClose }: { projectsDir?: strin
 
   const submit = async () => {
     setTouched(true);
-    if (!view.canCreate || !lead) return;
+    if (!view.canCreate) return;
     setCreating(true);
     setError(null);
     try {
       const r = await api.createProject({ name: finalName, idea: idea.trim(), lead_id: lead });
       saveProjectDraft({ name: "", idea: "" });
-      const who = leads.find((l) => l.id === r.agent_id)?.name ?? "the Lead";
+      const who = agents?.find((a) => a.id === r.agent_id)?.name ?? (guide ? "Loft" : "the Lead");
       // Say so only when opening the chat takes a moment.
       const slow = setTimeout(() => setOpening(`${r.project.name} created. Opening ${who}'s chat…`), 500);
-      await api.grill(r.agent_id);
+      // Loft's agent gets a set-up message, not a grill.
+      if (shouldGrill(lead)) await api.grill(r.agent_id);
       clearTimeout(slow);
       navigate(`/agents/${r.agent_id}`);
     } catch (e) {
@@ -83,8 +80,6 @@ export function NewProjectDialog({ projectsDir, onClose }: { projectsDir?: strin
   const nameHint = `${ids}-name-hint`;
   const nameErr = `${ids}-name-error`;
   const nameMessage = view.nameError ?? view.taken;
-  const noLead = agents !== null && leads.length === 0;
-  const one = leads.length === 1 ? leads[0] : null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 max-sm:items-start max-sm:p-[18px]">
@@ -95,7 +90,10 @@ export function NewProjectDialog({ projectsDir, onClose }: { projectsDir?: strin
         aria-labelledby={`${ids}-title`}
         className="relative max-h-full w-full max-w-[620px] animate-rise overflow-y-auto overflow-x-clip rounded-3xl border border-line-strong bg-ink-900 shadow-2xl max-sm:max-w-none"
       >
-        <div className="pointer-events-none absolute -right-20 -top-24 h-64 w-80 rounded-full bg-[radial-gradient(closest-side,rgb(200_242_109/0.14),transparent)] blur-2xl" />
+        {/* The glow sticks out past the box: its own clip layer keeps it from widening what scrolls (#940). */}
+        <div aria-hidden className="pointer-events-none absolute inset-0 overflow-hidden">
+          <div className="absolute -right-20 -top-24 h-64 w-80 rounded-full bg-[radial-gradient(closest-side,rgb(200_242_109/0.14),transparent)] blur-2xl" />
+        </div>
         <div className="relative flex items-start justify-between px-7 pt-7 max-sm:px-5 max-sm:pt-5">
           <div>
             <div className="eyebrow">New project</div>
@@ -153,34 +151,12 @@ export function NewProjectDialog({ projectsDir, onClose }: { projectsDir?: strin
           </div>
 
           <div className="space-y-1.5">
-            {leads.length > 1 ? (
-              <>
-                <label htmlFor={`${ids}-lead`} className="eyebrow">Who plans it</label>
-                <select id={`${ids}-lead`} className="input" value={lead ?? ""} onChange={(e) => setLead(e.target.value)}>
-                  {leads.map((l) => (
-                    <option key={l.id} value={l.id}>{l.name}{teamOf(l) ? ` · ${teamOf(l)}` : ""}</option>
-                  ))}
-                </select>
-              </>
-            ) : (
-              <>
-                <span className="eyebrow">Who plans it</span>
-                {one && (
-                  <div className="flex items-center gap-3 rounded-xl border border-line bg-ink-950/40 px-3 py-2">
-                    <Sticker avatar={one.avatar} lead size={32} />
-                    <span className="text-[13.5px] text-fg">{one.name}</span>
-                    {teamOf(one) && <span className="ml-auto rounded-full border border-line px-2 py-0.5 font-mono text-[10.5px] text-fg-3">{teamOf(one)}</span>}
-                  </div>
-                )}
-                {agents === null && <div className="skeleton h-12 rounded-xl" />}
-              </>
-            )}
-            {noLead && (
-              <div role="status" className="flex items-start gap-3 rounded-2xl border border-warn/20 bg-warn/[0.06] px-4 py-3 text-[13px] text-fg-2">
-                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
-                <span><span className="text-fg">No Lead yet.</span> A Lead plans new projects with you. Create one, then come back.</span>
-              </div>
-            )}
+            <label htmlFor={`${ids}-lead`} className="eyebrow">Who plans it</label>
+            <select id={`${ids}-lead`} className="input" value={lead} onChange={(e) => setLead(e.target.value)}>
+              {choices.map((c) => (
+                <option key={c.id} value={c.id}>{c.label}</option>
+              ))}
+            </select>
           </div>
 
           {error && (
@@ -193,10 +169,14 @@ export function NewProjectDialog({ projectsDir, onClose }: { projectsDir?: strin
         </fieldset>
 
         <div className="relative flex items-center justify-between gap-4 border-t border-line bg-ink-950/40 px-7 py-4 max-sm:flex-col max-sm:items-stretch max-sm:px-5">
-          <span className="text-[12px] text-fg-3">Loft creates the folder, then the Lead starts asking. GitHub comes up in the first round.</span>
+          <span className="text-[12px] text-fg-3">
+            {guide
+              ? "Loft creates the folder, then proposes a team for it. Nothing more is made until you say yes."
+              : "Loft creates the folder, then the Lead starts asking. GitHub comes up in the first round."}
+          </span>
           <div className="flex shrink-0 items-center justify-end gap-2">
             <button className="btn" onClick={onClose} disabled={creating}>Cancel</button>
-            <button className="btn-primary" onClick={submit} disabled={!view.canCreate || noLead}>
+            <button className="btn-primary" onClick={submit} disabled={!view.canCreate}>
               {creating ? <><Loader2 className="size-3.5 animate-spin" /> Creating…</> : error ? "Try again" : "Create and start"}
             </button>
           </div>

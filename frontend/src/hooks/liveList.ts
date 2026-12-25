@@ -37,10 +37,12 @@ export function createLiveList<T>(load: () => Promise<T[]>, apply: (items: T[], 
       wanted = true;
       if (!state.items && !loading) store.reload();
     },
-    /** Loads it again; `from` reads it some other way (the Repos page's Refresh). */
+    /** Loads it again; `from` reads it some other way (the Projects page's Refresh). Trying again after a failed
+     *  first load clears its error, so the page waits on its skeleton again. */
     reload(from: () => Promise<T[]> = load): Promise<void> {
       wanted = true;
       queued = [];
+      if (state.failed) put({ items: state.items, failed: null });
       const p = from().then(
         (items) => {
           if (loading !== p) return;

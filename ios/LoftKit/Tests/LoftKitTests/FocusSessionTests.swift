@@ -88,6 +88,9 @@ final class FocusLengthChoiceTests: XCTestCase {
         XCTAssertEqual(c.row, 1)
         XCTAssertFalse(c.isCustom)
         XCTAssertEqual(c.minutes(custom: ""), 50)
+        var down = c
+        down.move(1)
+        XCTAssertEqual(down.minutes(custom: ""), 90, "↓ moves the highlight to 90")
     }
 
     func testACustomLastLengthStartsInCustom() {

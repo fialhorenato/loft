@@ -1,7 +1,7 @@
 import { Plus, X } from "lucide-react";
 import type { QuietWindow } from "../../lib/api";
 import { DAYS, cx, fmtInterval, inWindow } from "../../lib/format";
-import { Toggle } from "../Settings";
+import { Toggle } from "../../components/Toggle";
 import { useMachine } from "../../hooks/useOffered";
 
 const WORK_HOURS: QuietWindow = { days: [0, 1, 2, 3, 4], start: "09:00", end: "17:00" };

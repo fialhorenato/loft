@@ -85,11 +85,22 @@ pub async fn info(State(state): State<AppState>) -> Json<Value> {
         // `macos`, `linux` or `windows`.
         "platform": std::env::consts::OS,
         "features": features(std::env::consts::OS),
+        // Set when start.sh's build failed and Loft runs the older build on disk: Settings says so.
+        "older_build": crate::updater::older_build(),
     }))
 }
 
 pub async fn update_status(State(state): State<AppState>) -> Json<Value> {
     Json(json!(*state.update.lock().unwrap()))
+}
+
+/// `POST /api/update/install` with `{ sha }`: the user's "Update to <sha>" click. An update from a branch other than the
+/// default one waits for it, and only the commit the status offers installs: 409 once the branch moved on. Like
+/// Restart, a user's endpoint (ADR 0004): no agent tool reaches it.
+pub async fn install_update(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult<Value> {
+    let sha = body["sha"].as_str().unwrap_or_default();
+    crate::updater::click(&state, sha).map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 pub async fn usage(State(state): State<AppState>) -> Json<Value> {
@@ -123,6 +134,10 @@ pub async fn get_settings(State(state): State<AppState>) -> Json<Value> {
 pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult<Value> {
     let Value::Object(mut body) = body else { return Err(bad("settings must be an object")) };
     let token = body.remove("github_token");
+    // Checked before the merge, so a fraction or a negative number gets the field's own message, not serde's.
+    if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused).or_else(|| body.get("idle_clone_days").and_then(crate::settings::idle_clone_days_refused)).or_else(|| body.get("notes_warn_mb").and_then(crate::settings::notes_warn_mb_refused)) {
+        return Err(bad(why));
+    }
     // Keys a client leaves out keep their saved value, so a client can send only what it changed.
     let mut merged = serde_json::to_value(state.settings.get()).map_err(|e| bad(e.to_string()))?;
     if let Some(o) = merged.as_object_mut() {
@@ -145,11 +160,28 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     if s.claude_bin != state.settings.get().claude_bin && !crate::settings::runnable(&s.claude_bin) {
         return Err(bad("Claude command must be a full path to a file, or a command on PATH, like claude"));
     }
+    // A new branch to update from is refused before it's saved when the checkout can't switch to it (the updater
+    // checks again before switching).
+    s.update_from = s.update_from.trim().to_string();
+    // Choosing the branch is the click for the commit it's at now: that one installs, a newer one asks. Approved
+    // only once the setting is saved.
+    let tip = if !s.update_from.is_empty() && s.update_from != state.settings.get().update_from {
+        Some(crate::updater::can_switch(&state.cfg.root, &s.update_from).await.map_err(bad)?)
+    } else {
+        None
+    };
+    let wake_updater = s.update_from != state.settings.get().update_from;
     s.github_token = match token {
         Some(Value::String(t)) => t.trim().to_string(),
         _ => state.settings.get().github_token,
     };
     state.settings.save(s).map_err(|e| bad(e.to_string()))?;
+    if let Some(tip) = tip {
+        crate::updater::approve(&state, &tip);
+    }
+    if wake_updater {
+        crate::updater::wake();
+    }
     Ok(Json(settings_view(&state)))
 }
 
@@ -208,6 +240,11 @@ pub async fn github(State(state): State<AppState>, Query(q): Query<Refresh>) -> 
 pub async fn repo_commits(State(state): State<AppState>, Path(name): Path<String>) -> ApiResult<Value> {
     let c = repos::recent_commits(&state, &name, 30).await.map_err(|e| bad(e.to_string()))?;
     Ok(Json(json!(c)))
+}
+
+pub async fn repo_activity(State(state): State<AppState>, Path(name): Path<String>) -> ApiResult<Value> {
+    let a = repos::activity(&state, &name).await.map_err(|e| bad(e.to_string()))?;
+    Ok(Json(json!(a)))
 }
 
 // ---- agents -----------------------------------------------------------
@@ -418,7 +455,12 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
         subagent_model: String::new(),
         max_subagents: None,
         grill_briefed: false,
+        grill_brief: String::new(),
         memory_index: None,
+        recalled: vec![],
+        memory_flushed: false,
+        last_dream_at: None,
+        next_dream_at: None,
         role: "custom".into(),
         fresh_context: crate::db::NEW_AGENT_FRESH_CONTEXT.into(),
         delivery_ticket: None,
@@ -433,6 +475,10 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
         next_run_at: None,
         repeat: None,
         schedules: Vec::new(),
+        heartbeat: Default::default(),
+        wakes: Vec::new(),
+        acks_in_row: 0,
+        last_acted_at: None,
         total_cost_usd: 0.0,
         session_cost_usd: 0.0,
         created_at: now(),
@@ -529,6 +575,7 @@ pub async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>,
     crate::processes::stop_all(&state.cfg.storage_dir, &id).await;
     crate::simulator::delete_agent_device(&state, &id).await;
     state.db.delete_agent(&id)?;
+    crate::grill::agent_deleted(&state, &id);
     crate::uploads::remove_all(&state, &id);
     agents::remove_agent_files(&state, &id);
     if q.purge_files {
@@ -536,7 +583,7 @@ pub async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>,
     } else {
         // Its files stay: its clones' build output goes once they're idle.
         let (state, id) = (state.clone(), id.clone());
-        tokio::spawn(async move { crate::sweep::run(&state, None, Some(&id), crate::sweep::IDLE).await });
+        tokio::spawn(async move { crate::sweep::run(&state, None, Some(&id), false).await });
     }
     state.emit(Event::AgentDeleted { agent_id: id });
     Ok(Json(json!({ "ok": true })))
@@ -604,6 +651,8 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
                 };
                 agents::wake(&state, &id, p, "grill");
             }
+            // A grill answer is the user's reply too: it answers the agent's open questions.
+            crate::ask::answered(&state, &id, message.as_ref().map(|m| m.id));
             return Ok(Json(json!({ "ok": true, "queued": queued, "message": message })));
         }
     };
@@ -641,6 +690,10 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
         agents::enqueue_chat(&state, &id, text.clone(), meta)
     };
     crate::mentions::deliver(&state, &agent, &mentioned, &text, msg.as_ref().map(|m| m.id));
+    // Any reply the agent gets, a tapped answer or typed, answers its open questions; one for others doesn't.
+    if !leading && let Some(m) = &msg {
+        crate::ask::answered(&state, &id, Some(m.id));
+    }
     Ok(Json(json!({ "ok": true, "queued": queued && !leading, "message": msg, "mentioned": crate::mentions::meta(&mentioned) })))
 }
 
@@ -812,6 +865,8 @@ pub(crate) async fn resume_from(state: &AppState, id: &str, dir: std::path::Path
         a.goal = None;
         a.grill_briefed = false;
         a.memory_index = None;
+        a.recalled.clear();
+        a.memory_flushed = false;
     })?.ok_or_else(not_found)?;
     let day = s.started_at.get(..10).unwrap_or(&s.started_at);
     let m = state.db.add_message(id, None, "system", "resume", &format!("Resumed the Session from {day}."), json!({
@@ -837,8 +892,41 @@ pub async fn redraw_avatar(State(state): State<AppState>, Path(id): Path<String>
 
 // ---- memories ---------------------------------------------------------
 
-pub async fn list_memories(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
-    Ok(Json(json!(crate::org::memories(&state, &id).list_memories(&id)?)))
+#[derive(Deserialize, Default)]
+pub struct MemoryQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+}
+
+/// A memory as the Memory tab shows it: whose it is, and the chat message of the run it came from.
+fn memory_json(state: &AppState, agent_id: &str, m: &crate::db::Memory) -> Value {
+    let mut v = json!(m);
+    v["own"] = json!(m.agent_id == agent_id);
+    if m.source == "agent_run" {
+        v["source_msg"] = json!(state.db.run_first_message(&m.agent_id, &m.source_ref).ok().flatten());
+    }
+    if m.agent_id != agent_id {
+        v["by"] = json!(state.db.get_agent(&m.agent_id).ok().flatten().map(|a| a.name));
+    }
+    v
+}
+
+/// The agent's current memories (its own and its team's), oldest saved first; with `q`, the best matches for it first.
+pub async fn list_memories(State(state): State<AppState>, Path(id): Path<String>, Query(q): Query<MemoryQuery>) -> ApiResult<Value> {
+    let (db, team) = crate::memory::ctx(&state, &id);
+    let kind = Some(q.kind.as_str()).filter(|k| !k.is_empty());
+    let ms: Vec<crate::db::Memory> = if q.q.trim().is_empty() {
+        db.list_visible(&id, &team)?.into_iter().filter(|m| kind.is_none_or(|k| m.kind == k)).collect()
+    } else {
+        crate::memory::search(&db, &id, &team, &crate::memory::Query { text: q.q.trim(), kind, limit: 50, ..Default::default() })
+            .await?
+            .into_iter()
+            .map(|h| h.m)
+            .collect()
+    };
+    Ok(Json(json!(ms.iter().map(|m| memory_json(&state, &id, m)).collect::<Vec<_>>())))
 }
 
 #[derive(Deserialize)]
@@ -848,25 +936,128 @@ pub struct NewMemory {
     content: String,
     #[serde(default)]
     tags: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    scope: String,
 }
 
+/// The user teaches the agent something: their own words, so its source is the user.
 pub async fn add_memory(State(state): State<AppState>, Path(id): Path<String>, Json(m): Json<NewMemory>) -> ApiResult<Value> {
     state.db.get_agent(&id)?.ok_or_else(not_found)?;
     let title = m.title.trim();
     if title.is_empty() || title.contains('\n') {
         return Err(bad("a memory needs a one-line title"));
     }
+    let kind = if m.kind.is_empty() { "user" } else { m.kind.as_str() };
+    if !crate::memory::TYPES.contains(&kind) {
+        return Err(bad("unknown memory type"));
+    }
+    let (db, team) = crate::memory::ctx(&state, &id);
+    if m.scope == "team" && team.is_empty() {
+        return Err(bad("this agent has no team"));
+    }
     // A memory added with only a title keeps the title as its body too.
     let content = if m.content.trim().is_empty() { title } else { m.content.trim() };
-    let mem = crate::org::memories(&state, &id).add_memory(&id, title, content, m.tags.trim())?;
-    state.emit(Event::Memory { agent_id: id });
-    Ok(Json(json!(mem)))
+    let mem = db.add_memory_with(&crate::db::Memory {
+        agent_id: id.clone(),
+        title: title.into(),
+        content: content.into(),
+        tags: m.tags.trim().into(),
+        kind: kind.into(),
+        pinned: m.pinned,
+        scope: if m.scope == "team" { "team".into() } else { "agent".into() },
+        team: if m.scope == "team" { team } else { String::new() },
+        source: "user".into(),
+        ..Default::default()
+    })?;
+    crate::memory::changed(&state, &db, &id);
+    Ok(Json(memory_json(&state, &id, &mem)))
 }
 
+/// The user edits a memory (title, body, type, pin, tags); a new text keeps the old one in its history.
+pub async fn edit_memory(State(state): State<AppState>, Path((id, mid)): Path<(String, i64)>, Json(e): Json<crate::db::MemoryEdit>) -> ApiResult<Value> {
+    if e.title.as_deref().is_some_and(|t| t.trim().is_empty() || t.contains('\n')) {
+        return Err(bad("a memory needs a one-line title"));
+    }
+    if e.content.as_deref().is_some_and(|c| c.trim().is_empty()) {
+        return Err(bad("a memory needs a body"));
+    }
+    if e.kind.as_deref().is_some_and(|k| !crate::memory::TYPES.contains(&k)) {
+        return Err(bad("unknown memory type"));
+    }
+    let e = crate::db::MemoryEdit { title: e.title.map(|t| t.trim().into()), content: e.content.map(|c| c.trim().into()), ..e };
+    let (db, team) = crate::memory::ctx(&state, &id);
+    match db.edit_memory(&id, &team, mid, &e, "edited by you")? {
+        Ok(m) => {
+            crate::memory::changed(&state, &db, &id);
+            Ok(Json(memory_json(&state, &id, &m)))
+        }
+        Err(_) => Err(not_found()),
+    }
+}
+
+/// Forgets a memory; it stays in the history, where `restore` brings it back.
 pub async fn delete_memory(State(state): State<AppState>, Path((id, mid)): Path<(String, i64)>) -> ApiResult<Value> {
-    crate::org::memories(&state, &id).delete_memory(&id, mid)?;
-    state.emit(Event::Memory { agent_id: id });
+    let (db, team) = crate::memory::ctx(&state, &id);
+    let _ = db.forget_memory(&id, &team, mid, "forgotten by you", None)?;
+    crate::memory::changed(&state, &db, &id);
     Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn restore_memory(State(state): State<AppState>, Path((id, mid)): Path<(String, i64)>) -> ApiResult<Value> {
+    let (db, team) = crate::memory::ctx(&state, &id);
+    let m = db.restore_memory(&id, &team, mid, "restored by you")?.ok_or_else(not_found)?;
+    crate::memory::changed(&state, &db, &id);
+    Ok(Json(memory_json(&state, &id, &m)))
+}
+
+pub async fn memory_history(State(state): State<AppState>, Path((id, mid)): Path<(String, i64)>) -> ApiResult<Value> {
+    let (db, team) = crate::memory::ctx(&state, &id);
+    let h = db.memory_history(&id, &team, mid)?;
+    Ok(Json(json!(h.iter().map(|m| memory_json(&state, &id, m)).collect::<Vec<_>>())))
+}
+
+/// Memories that ended as a whole: forgotten, merged into another, or contradicted.
+pub async fn ended_memories(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    let (db, team) = crate::memory::ctx(&state, &id);
+    let ms = db.ended_memories(&id, &team, 200)?;
+    Ok(Json(json!(ms.iter().map(|m| memory_json(&state, &id, m)).collect::<Vec<_>>())))
+}
+
+pub async fn export_memories(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    let a = state.db.get_agent(&id)?.ok_or_else(not_found)?;
+    let (db, team) = crate::memory::ctx(&state, &id);
+    Ok(Json(json!({ "markdown": crate::memory::export_markdown(&a.name, &db.list_visible(&id, &team)?) })))
+}
+
+#[derive(Deserialize)]
+pub struct ImportBody {
+    markdown: String,
+}
+
+pub async fn import_memories(State(state): State<AppState>, Path(id): Path<String>, Json(b): Json<ImportBody>) -> ApiResult<Value> {
+    state.db.get_agent(&id)?.ok_or_else(not_found)?;
+    let (db, team) = crate::memory::ctx(&state, &id);
+    let n = crate::memory::import_markdown(&db, &id, &team, &b.markdown)?;
+    crate::memory::changed(&state, &db, &id);
+    Ok(Json(json!({ "imported": n })))
+}
+
+/// Consolidates the agent's memory now, outside its schedule: for testing (the demo Loft); the web app has no button.
+pub async fn dream_now(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    state.db.get_agent(&id)?.ok_or_else(not_found)?;
+    match crate::dream::dream(&state, &id).await {
+        Ok(o) => Ok(Json(json!(o))),
+        Err(e) => Err(bad(e.to_string())),
+    }
+}
+
+/// Whether recall searches by meaning: the embedding model's state.
+pub async fn memory_status() -> Json<Value> {
+    Json(json!({ "embeddings": crate::memory::model_state() }))
 }
 
 // ---- permissions ------------------------------------------------------
@@ -877,7 +1068,7 @@ pub struct PermQuery {
 }
 
 pub async fn list_permissions(State(state): State<AppState>, Query(q): Query<PermQuery>) -> ApiResult<Value> {
-    Ok(Json(json!(state.db.list_permissions(q.agent_id.as_deref())?)))
+    Ok(Json(json!(state.db.list_permissions(q.agent_id.as_deref())?.iter().map(|p| crate::needs_you::permission_json(&state, p)).collect::<Vec<_>>())))
 }
 
 #[derive(Deserialize)]
@@ -894,7 +1085,7 @@ pub async fn decide_permission(State(state): State<AppState>, Path(id): Path<Str
         return Err(bad("decision must be allow_once | allow_always | deny"));
     }
     let r = agents::decide(&state, &id, &b.decision, b.rule, b.note, b.answers).map_err(|e| bad(e.to_string()))?;
-    Ok(Json(json!(r)))
+    Ok(Json(crate::needs_you::permission_json(&state, &r)))
 }
 
 // ---- workspace files --------------------------------------------------
@@ -986,7 +1177,7 @@ fn ls(base: &FsPath, roots: &[&FsPath], path: &str) -> Result<(std::path::PathBu
     }
     // Resolved for real (`..`, symlinks, absolute paths) before checking where it landed.
     let dir = base.join(path).canonical().map_err(|_| format!("No folder {path}"))?;
-    if !roots.iter().any(|root| root.canonical().is_ok_and(|r| dir.starts_with(r))) {
+    if !roots.iter().any(|root| root.canonical().is_ok_and(|r| crate::sys::within(&dir, &r))) {
         return Err("That's outside the projects folder".into());
     }
     let mut out: Vec<(bool, String)> = std::fs::read_dir(&dir)
@@ -1106,6 +1297,11 @@ pub async fn agents_summary(State(state): State<AppState>, Query(q): Query<Summa
     });
     let (runs, cost) = state.db.all_time_spend()?;
     Ok(Json(json!({ "agents": out, "period": period, "all_time": { "runs": runs, "cost_usd": cost } })))
+}
+
+/// `GET /api/stats/weeks`: the Home's Stats tab numbers for this calendar week and the 11 before (stats.rs).
+pub async fn stats_weeks(State(state): State<AppState>) -> ApiResult<Value> {
+    Ok(Json(json!(crate::stats::weeks(&state, chrono::Local::now()).await?)))
 }
 
 // ---- editor -----------------------------------------------------------
@@ -1281,6 +1477,48 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn build_output_days_take_only_a_whole_number_from_1_to_365() {
+        use axum::{Json, extract::State};
+        let st = crate::tasks::tests::state();
+        let put = |body: serde_json::Value| super::put_settings(State(st.clone()), Json(body));
+        for bad in [serde_json::json!(0), serde_json::json!(366), serde_json::json!(1.5), serde_json::json!(-1), serde_json::json!("7"), serde_json::Value::Null] {
+            let err = put(serde_json::json!({ "build_output_days": bad })).await.unwrap_err();
+            assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "Build output days must be a whole number from 1 to 365"), "{bad}");
+        }
+        assert_eq!(st.settings.get().build_output_days, 3);
+        let Json(v) = put(serde_json::json!({ "build_output_days": 10 })).await.ok().unwrap();
+        assert_eq!((v["settings"]["build_output_days"].as_u64(), st.settings.get().build_output_days), (Some(10), 10));
+    }
+
+    #[tokio::test]
+    async fn idle_clone_days_take_only_a_whole_number_from_1_to_365() {
+        use axum::{Json, extract::State};
+        let st = crate::tasks::tests::state();
+        let put = |body: serde_json::Value| super::put_settings(State(st.clone()), Json(body));
+        for bad in [serde_json::json!(0), serde_json::json!(366), serde_json::json!(2.5), serde_json::json!("7")] {
+            let err = put(serde_json::json!({ "idle_clone_days": bad })).await.unwrap_err();
+            assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "Idle clone days must be a whole number from 1 to 365"), "{bad}");
+        }
+        assert_eq!(st.settings.get().idle_clone_days, 7);
+        let Json(v) = put(serde_json::json!({ "idle_clone_days": 14 })).await.ok().unwrap();
+        assert_eq!((v["settings"]["idle_clone_days"].as_u64(), st.settings.get().idle_clone_days), (Some(14), 14));
+    }
+
+    #[tokio::test]
+    async fn the_notes_warning_takes_only_a_whole_number_of_mb() {
+        use axum::{Json, extract::State};
+        let st = crate::tasks::tests::state();
+        let put = |body: serde_json::Value| super::put_settings(State(st.clone()), Json(body));
+        for bad in [serde_json::json!(0), serde_json::json!(2.5), serde_json::json!("500")] {
+            let err = put(serde_json::json!({ "notes_warn_mb": bad })).await.unwrap_err();
+            assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "The notes/ + scratch/ warning must be a whole number of MB from 1 to 1000000"), "{bad}");
+        }
+        assert_eq!(st.settings.get().notes_warn_mb, 500);
+        let Json(v) = put(serde_json::json!({ "notes_warn_mb": 750 })).await.ok().unwrap();
+        assert_eq!((v["settings"]["notes_warn_mb"].as_u64(), st.settings.get().notes_warn_mb), (Some(750), 750));
+    }
+
+    #[tokio::test]
     async fn the_home_line_counts_the_usage_week() {
         use chrono::{Duration, Utc};
         let st = crate::tasks::tests::state();
@@ -1363,7 +1601,7 @@ pub(crate) mod tests {
         let week = |s: &serde_json::Value| (s["period"]["runs"].as_i64().unwrap(), s["period"]["cost_usd"].as_f64().unwrap());
         assert_eq!(week(&summary(&st).await), (3, 4.0));
         // A grill run's run end isn't saved in the chat, but it counts.
-        st.db.add_unsaved_run_end(&serde_json::json!({ "cost_usd": 0.5 })).unwrap();
+        st.db.add_unsaved_run_end(&a.id, &serde_json::json!({ "cost_usd": 0.5 })).unwrap();
         assert_eq!(week(&summary(&st).await), (4, 4.5));
         st.db.clear_messages(&a.id).unwrap();
         assert_eq!(week(&summary(&st).await), (4, 4.5), "clearing a chat changes nothing");
@@ -1468,6 +1706,32 @@ pub(crate) mod tests {
     async fn patch(st: &crate::state::AppState, id: &str, p: serde_json::Value) -> Result<serde_json::Value, super::ApiError> {
         use axum::extract::{Path, State};
         super::update_agent(State(st.clone()), Path(id.into()), axum::Json(p)).await.map(|j| j.0)
+    }
+
+    #[tokio::test]
+    async fn the_last_agent_leaving_its_group_takes_the_teams_memories_with_the_team() {
+        let st = crate::tasks::tests::state();
+        let (mut a, mut b) = (crate::tasks::tests::agent(&st, "A"), crate::tasks::tests::agent(&st, "B"));
+        for x in [&mut a, &mut b] {
+            x.group = "Loftroom".into();
+            st.db.save_agent(x).unwrap();
+        }
+        let note = |who: &str, title: &str| crate::db::Memory { agent_id: who.into(), title: title.into(), content: title.into(), scope: "team".into(), team: "Loftroom".into(), ..Default::default() };
+        st.db.add_memory_with(&note(&a.id, "A's note")).unwrap();
+        st.db.add_memory_with(&note(&b.id, "B's note")).unwrap();
+        // A leaves from its settings: its team memory stays the team's, B still sees both.
+        patch(&st, &a.id, serde_json::json!({ "group": "" })).await.unwrap();
+        let titles = |agent: &str, team: &str| {
+            let mut t: Vec<String> = st.db.list_visible(agent, team).unwrap().into_iter().map(|m| m.title).collect();
+            t.sort();
+            t
+        };
+        assert_eq!(titles(&b.id, "Loftroom"), ["A's note", "B's note"]);
+        assert_eq!(titles(&a.id, ""), Vec::<String>::new());
+        // B, the last, leaves too: nothing is left under Loftroom for a later group of that name.
+        patch(&st, &b.id, serde_json::json!({ "group": "" })).await.unwrap();
+        let c = crate::tasks::tests::agent(&st, "C");
+        assert_eq!(titles(&c.id, "Loftroom"), Vec::<String>::new());
     }
 
     #[tokio::test]

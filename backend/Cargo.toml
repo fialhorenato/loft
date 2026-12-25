@@ -29,6 +29,13 @@ uuid = { version = "1.26.1", features = ["v4"] }
 regex = "1"
 windows-sys = { version = "0.61", features = ["Wdk_System_Threading", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
 
+# Memory search by meaning (memory.rs): a small embedding model run on this machine, never an API. Only where `ort`
+# has a ready-made ONNX Runtime to download (keep in step with build.rs): elsewhere the `embeddings` feature adds
+# nothing and recall is keyword-only, so the build never fails for it.
+[target.'cfg(any(all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64")), all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")), all(target_os = "windows", target_env = "msvc", target_arch = "x86_64")))'.dependencies]
+fastembed = { version = "7.8", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls"], optional = true }
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"], optional = true }
+
 # by_name.rs uses it on Windows, and is tested on every OS.
 [dev-dependencies]
 regex = "1"
@@ -40,10 +47,15 @@ regex = "1"
 whisper-rs = { version = "0.16", optional = true }
 
 [features]
+default = ["embeddings"]
 whisper = ["dep:whisper-rs"]
+# Hybrid memory recall, on the platforms build.rs lists: without it, recall is keyword-only (FTS5).
+embeddings = ["dep:fastembed", "dep:tokenizers"]
 
 [profile.dev]
-debug = "line-tables-only"
+# No debug info: on macOS it lives in every build's object files, which pile up in debug/deps (#1015).
+# Panics still print file:line; only backtraces lose line numbers.
+debug = false
 
 # whisper.cpp unoptimized is far slower than real time.
 [profile.dev.package.whisper-rs-sys]

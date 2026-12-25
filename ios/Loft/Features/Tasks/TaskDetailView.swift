@@ -51,7 +51,8 @@ struct TaskDetailView: View {
                         StatusBadge(t.state)
                         if t.priorityLevel != .normal {
                             StatusBadge(text: t.priorityLevel.label, symbol: t.priorityLevel.symbol ?? "arrow.down",
-                                        color: t.priorityLevel.rank <= 1 ? Theme.failure : .secondary)
+                                        color: t.priorityLevel.rank <= 1 ? Theme.failure : .secondary,
+                                        ink: t.priorityLevel.rank <= 1 ? Theme.failureInk : nil)
                         }
                         if t.isPersonalTodo && t.agentId == nil {
                             StatusBadge(text: "Personal", symbol: "person", color: .secondary)
@@ -72,7 +73,7 @@ struct TaskDetailView: View {
                     CollapsibleText(text: t.description, lineLimit: 8).font(.subheadline)
                 }
                 if let notice {
-                    Label(notice, systemImage: "checkmark.circle").font(.footnote).foregroundStyle(Theme.working)
+                    Label(notice, systemImage: "checkmark.circle").font(.footnote).foregroundStyle(Theme.workingInk)
                 }
             }
 
@@ -133,7 +134,7 @@ struct TaskDetailView: View {
                 Section(t.state == .failed ? "Failed" : "Blocked") {
                     Label(t.error.isEmpty ? "No reason given." : t.error, systemImage: "exclamationmark.triangle.fill")
                         .font(.subheadline)
-                        .foregroundStyle(t.state == .failed ? Theme.failure : Theme.attention)
+                        .foregroundStyle(t.state == .failed ? Theme.failureInk : Theme.attentionInk)
                     if !SpecViews.isSpec(t) {
                         Button { pickAgent = true } label: { Label("Send to…", systemImage: "person.badge.plus") }
                             .disabled(!store.canWrite || busy)
@@ -144,7 +145,7 @@ struct TaskDetailView: View {
                 Section("Problem") {
                     Label(t.error, systemImage: "exclamationmark.triangle.fill")
                         .font(.subheadline)
-                        .foregroundStyle(Theme.attention)
+                        .foregroundStyle(Theme.attentionInk)
                 }
             }
 
@@ -283,7 +284,7 @@ struct TaskDetailView: View {
             }
         }
         if t.state.isActive {
-            Button(role: .destructive) { confirmCancel = true } label: { Label("Cancel issue", systemImage: "xmark.circle").foregroundStyle(Theme.failure) }
+            Button(role: .destructive) { confirmCancel = true } label: { Label("Cancel issue", systemImage: "xmark.circle").failureInkWhenEnabled() }
                 .disabled(!writable)
                 .confirmationDialog("Cancel this issue?", isPresented: $confirmCancel, titleVisibility: .visible) {
                     Button("Cancel issue", role: .destructive) { act { try await store.cancelTask(t.id, stopRun: false) } }

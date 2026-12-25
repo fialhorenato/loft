@@ -21,7 +21,7 @@ struct ResumeSheet: View {
             List {
                 Section {
                     if running {
-                        Text("Stop the agent first.").foregroundStyle(Theme.attention)
+                        Text("Stop the agent first.").foregroundStyle(Theme.attentionInk)
                     }
                     if let error {
                         Text(error.title).foregroundStyle(.red)

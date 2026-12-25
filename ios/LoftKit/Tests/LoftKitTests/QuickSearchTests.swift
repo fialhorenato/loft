@@ -72,6 +72,7 @@ final class QuickSearchTests: XCTestCase {
         XCTAssertEqual(r.first?.webPath, "/simulator")
         XCTAssertEqual(r.first?.webOnly, true)
         XCTAssertEqual(search("clean").first?.webOnly, true)
+        XCTAssertEqual(search("overview").first?.webPath, "/", "the web's Overview is its first page; /repos is gone")
         XCTAssertEqual(search("needs").first { $0.kind == .page }?.webOnly, false)
     }
 

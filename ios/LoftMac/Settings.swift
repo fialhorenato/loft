@@ -47,13 +47,17 @@ struct SettingsSection: View {
                 general
                 BackupsSettings(folder: binding("backup_dir", ""), folderError: folderError)
                 DiskSettings(idleHours: Binding(get: { Int(draft["idle_timeout_hours"]?.numberValue ?? 4) },
-                                                set: { draft["idle_timeout_hours"] = .number(Double(max(1, $0))) }))
+                                                set: { draft["idle_timeout_hours"] = .number(Double(max(1, $0))) }),
+                             buildDays: Int(draft["build_output_days"]?.numberValue ?? 3),
+                             cloneDays: draft["idle_clone_days"]?.numberValue.map { Int($0) })
                 GithubBudgetSettings()
                 SpendSettings()
-                Section("Updates") {
-                    Toggle("Update automatically", isOn: bool("auto_update"))
-                    note("Checks for new commits every minute. Installs once no agent is running, then restarts.")
-                }
+                UpdatesSettings(auto: Binding(get: { draft["auto_update"]?.boolValue ?? false }, set: { on in
+                                    draft["auto_update"] = .bool(on)
+                                    // Off hides Update from, so a branch typed there goes back to the saved one: none is saved unseen.
+                                    if !on { draft["update_from"] = saved?["update_from"] }
+                                }),
+                                from: binding("update_from", ""), saved: saved?["update_from"]?.stringValue ?? "")
                 Section("Agents") {
                     Toggle("Messaging rules", isOn: bool("messaging_rules")).accessibilityIdentifier("messagingRulesToggle")
                     note("Tells every agent to message other agents only with a finding, report, verdict or request, never thanks or waiting notes.")
@@ -80,6 +84,9 @@ struct SettingsSection: View {
         .safeAreaInset(edge: .bottom) { if dirty || (error != nil && saved != nil) { saveBar } }
         .navigationTitle("Settings")
         .task { await load(resetDraft: true) }
+        #if DEBUG
+        .onReceive(NotificationCenter.default.publisher(for: .renderRestart)) { _ in Task { await restart() } }
+        #endif
     }
 
     static let shortcuts = [("⌘1 … ⌘6", "Go to Overview, Agents, Issues, Needs you, Saved, Settings"), ("⌘N", "New message"),
@@ -176,17 +183,21 @@ struct SettingsSection: View {
 
     private func load(resetDraft: Bool) async {
         do {
-            let v = try await store.settingsView()
-            guard case .object(let s)? = v["settings"] else { throw APIError.unsupported("Server settings") }
-            saved = s
-            if resetDraft { draft = s }
-            tokenSet = v["github_token_set"]?.boolValue ?? false
-            if case .array(let a)? = v["pending_restart"] { pendingRestart = a.compactMap(\.stringValue) } else { pendingRestart = [] }
-            runningAgents = Int(v["running_agents"]?.numberValue ?? 0)
+            try await fetch(resetDraft: resetDraft)
             if resetDraft { error = nil }
         } catch {
             self.error = APIError.from(error).title
         }
+    }
+
+    private func fetch(resetDraft: Bool) async throws {
+        let v = try await store.settingsView()
+        guard case .object(let s)? = v["settings"] else { throw APIError.unsupported("Server settings") }
+        saved = s
+        if resetDraft { draft = s }
+        tokenSet = v["github_token_set"]?.boolValue ?? false
+        if case .array(let a)? = v["pending_restart"] { pendingRestart = a.compactMap(\.stringValue) } else { pendingRestart = [] }
+        runningAgents = Int(v["running_agents"]?.numberValue ?? 0)
     }
 
     /// Only what changed goes; the backups folder after the rest, so a folder Loft refuses fails only that field.
@@ -219,12 +230,150 @@ struct SettingsSection: View {
         do { try await store.restart() } catch { self.error = APIError.from(error).title; return }
         restarting = true
         defer { restarting = false }
-        // Wait for the new process to answer.
-        for _ in 0..<60 {
-            try? await Task.sleep(for: .seconds(1))
+        // Wait for the new process to answer: a poll while it's down isn't an error.
+        if await waitForRestart(poll: { try await fetch(resetDraft: false); return pendingRestart }) {
+            error = nil
+        } else {
             await load(resetDraft: false)
-            if pendingRestart.isEmpty, error == nil { break }
         }
+    }
+}
+
+/// Updates: Update automatically, Loft's update status (the branch and commit it runs, or why it can't update) with
+/// Restart or Update to, and Update from with the warning before a switch, as the web's Settings → Preferences.
+/// `from` is the draft, `saved` the setting in effect; "" follows the checkout's own branch, shown as the placeholder.
+struct UpdatesSettings: View {
+    @Environment(LoftStore.self) private var store
+    @Binding var auto: Bool
+    @Binding var from: String
+    let saved: String
+    @State private var status: LoftUpdate?
+    /// Restart or Update to was sent: busy until a poll says how it went (the request returns before the restart happens).
+    @State private var sent: String?
+    /// When the request behind `sent` returned: only a status read begun after that ends it.
+    @State private var sentAt = Date.distantPast
+    @State private var busy = false
+    @State private var error: String?
+    /// The last poll failed: the status shown may be out of date.
+    @State private var stale = false
+
+    var body: some View {
+        Section("Updates") {
+            Toggle("Update automatically", isOn: $auto)
+                .accessibilityLabel("Update automatically").accessibilityIdentifier("autoUpdateToggle")
+            Text("Checks for new commits every minute. Installs once no agent is running, then restarts.").font(.caption).foregroundStyle(.secondary)
+            if let status, let view = status.view { statusRow(status, view) }
+            if auto { updateFrom }
+        }
+        .task {
+            while !Task.isCancelled {
+                do {
+                    let readAt = Date()
+                    let s = try await store.update()
+                    if s.endsSent(after: status, sentAt: sentAt, readAt: readAt) { sent = nil }
+                    (status, stale) = (s, false)
+                } catch {
+                    stale = true
+                }
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
+    }
+
+    @ViewBuilder private func statusRow(_ s: LoftUpdate, _ view: (tone: LoftUpdate.Tone, label: String, title: String)) -> some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Circle().fill(color(view.tone)).frame(width: 7, height: 7)
+                Text(view.label)
+                Text("·").foregroundStyle(.secondary)
+                Text(s.runningOn).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            .help(view.title)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Update: \(view.label), \(s.runningOn)")
+            .accessibilityIdentifier("updateStatus")
+            Spacer()
+            if s.phase == "restart" {
+                let working = busy || sent == "restart"
+                Button(working ? "Restarting…" : "Restart") { Task { await act("restart") { try await store.restart() } } }
+                    .disabled(s.restartDisabled(busy: working) || !store.canWrite)
+                    .accessibilityIdentifier("updateRestart")
+            }
+        }
+        .font(.callout.monospaced())
+        if stale { Text("Can't reach Loft: this status may be out of date.").font(.caption).foregroundStyle(Theme.attentionInk).accessibilityIdentifier("updateStale") }
+        if let note = s.restartNote { Text(note).font(.caption).foregroundStyle(s.restartNoteFails ? Theme.failureInk : .secondary).textSelection(.enabled).accessibilityIdentifier("updateRestartWhy") }
+        if s.phase == "blocked" || s.phase == "error" {
+            Text(view.title).font(s.phase == "error" ? .caption.monospaced() : .caption).foregroundStyle(s.phase == "error" ? Theme.failureInk : .secondary)
+                .textSelection(.enabled).accessibilityIdentifier("updateWhy")
+        }
+        if let held = s.held { Text(held).font(.caption).foregroundStyle(.secondary) }
+        if s.phase == "available", let full = s.latestSha, !full.isEmpty {
+            HStack {
+                if let subject = s.subject { Text(subject).foregroundStyle(.secondary) }
+                Spacer()
+                Button(sent == full ? "Updating…" : "Update to \(s.latest ?? "")") { Task { await act(full) { try await store.installUpdate(sha: full) } } }
+                    .disabled(busy || sent == full || !store.canWrite)
+                    .help(s.subject.map { "\(full)\n\($0)" } ?? full)
+                    .accessibilityIdentifier("updateTo")
+            }
+        }
+        if let error { Text(error).font(.caption).foregroundStyle(Theme.failureInk).accessibilityIdentifier("updateError") }
+    }
+
+    private var updateFrom: some View {
+        let following = saved.isEmpty ? status?.branch ?? "" : saved
+        return Group {
+            LabeledContent {
+                HStack(spacing: 4) {
+                    TextField("Update from", text: $from, prompt: Text(following)).labelsHidden().font(.body.monospaced())
+                        .autocorrectionDisabled()
+                        .accessibilityIdentifier("updateFromField")
+                    Menu {
+                        ForEach(LoftUpdate.branches, id: \.self) { b in Button(b) { from = b } }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .accessibilityLabel("Branches")
+                }
+            } label: {
+                Text("Update from")
+                Text("The branch of origin Loft follows. Pick one or type its name.")
+            }
+            .help("Switching fetches the branch, checks it out, rebuilds Loft and restarts once no agent runs. Refused while Loft's checkout has changes or commits that aren't on origin.")
+            if let stays = status?.staysOn(from) { Text(stays).font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("updateStays") }
+            if LoftUpdate.switches(from, following: following) {
+                Label(LoftUpdate.switchWarning, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(Theme.attentionInk)
+                    .accessibilityIdentifier("updateSwitchWarning")
+            }
+        }
+    }
+
+    private func color(_ tone: LoftUpdate.Tone) -> Color {
+        switch tone {
+        case .good: Theme.working
+        case .waiting: Theme.attention
+        case .offer: Theme.accent
+        case .bad: Theme.failure
+        }
+    }
+
+    /// Restart or Update to; its refusal (a whole sentence from the server) shows under the row.
+    private func act(_ what: String, _ f: () async throws -> Void) async {
+        busy = true
+        defer { busy = false }
+        do {
+            try await f()
+            (sent, sentAt) = (what, Date())
+            error = nil
+        } catch {
+            self.error = APIError.from(error).title
+        }
+        status = (try? await store.update()) ?? status
     }
 }
 
@@ -300,10 +449,14 @@ private struct BackupsSettings: View {
 private struct DiskSettings: View {
     @Environment(LoftStore.self) private var store
     @Binding var idleHours: Int
+    /// Days until the sweep removes build output untouched (Settings › Disk on the web edits it).
+    let buildDays: Int
+    /// Days until the sweep deletes a clone untouched that git says is all pushed; nil from a Loft without it.
+    let cloneDays: Int?
     @State private var sizes: WorkspaceSizes?
     @State private var devices: [AgentDevice]?
     @State private var last: CleanLog?
-    @State private var sheet: CleanSheet.Start?
+    @State private var sheet: CleanModel.Start?
 
     var body: some View {
         Section("Disk") {
@@ -344,12 +497,13 @@ private struct DiskSettings: View {
                 }
             }
             .accessibilityIdentifier("idleTimeout")
-            Text("Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for 3 days, daily.")
+            Text("Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for \(daysText(buildDays)), daily and in the workspaces of a ticket's agents when it ends, and the same in Xcode's DerivedData from agents' builds (your projects' entries stay)\(cloneDays.map { ", and deletes a clone untouched for \(daysText($0)) once git says everything in it is pushed (its DerivedData goes with it)" } ?? "").")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .task { await load() }
-        .sheet(item: $sheet) { start in
-            CleanSheet(start: start, names: Dictionary(sizes?.agents.map { ($0.id, $0.name) } ?? [], uniquingKeysWith: { a, _ in a })) { await load() }
+        // Closing it reloads the Disk row: a sweep it showed may have ended.
+        .sheet(item: $sheet, onDismiss: { Task { await load() } }) { start in
+            CleanSheet(start: start, model: CleanModel(store: store, names: Dictionary(sizes?.agents.map { ($0.id, $0.name) } ?? [], uniquingKeysWith: { a, _ in a }))) { await load() }
         }
     }
 
@@ -365,7 +519,7 @@ private struct GithubBudgetSettings: View {
     @Environment(LoftStore.self) private var store
     @State private var budget: JSONValue?
 
-    private static let sources = ["prs": "Pull request cards", "mirror": "Issue mirror", "repos": "Repos page", "inbox": "GitHub inbox",
+    private static let sources = ["prs": "Pull request cards", "mirror": "Issue mirror", "repos": "Projects page", "inbox": "GitHub inbox",
                                   "user": "Your clicks", "agent": "Agents' Loft tools", "other": "Other"]
 
     var body: some View {
@@ -469,3 +623,10 @@ private struct MacAccessSettings: View {
         do { check = try await store.macAccess(); error = nil } catch { self.error = APIError.from(error).title }
     }
 }
+
+#if DEBUG
+extension Notification.Name {
+    /// `-render-restart`: presses Restart now.
+    static let renderRestart = Notification.Name("loft.renderRestart")
+}
+#endif

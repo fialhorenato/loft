@@ -1,6 +1,7 @@
-//! A new Project, started from Repos: Loft makes its empty folder under the projects folder and starts a
-//! grill on the chosen Lead for it with the user's idea. The grill is scoped to the new project
-//! (`grill::scope`); the Lead's main project stays. Loft writes nothing into the folder: `git init` and the
+//! A new Project, started from Projects: Loft makes its empty folder under the projects folder, then hands it to
+//! the planner the user chose. Loft's own agent (the default) gets a set-up message and proposes a team for it.
+//! A Lead gets a grill on it with the user's idea, scoped to the new project (`grill::scope`); the Lead's main
+//! project stays. Loft writes nothing into the folder: `git init` and the
 //! GitHub repo come with the greenfield flow in the grill's first round (`greenfield`). User-only (ADR 0004): agents get no tool for it.
 
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ use crate::state::AppState;
 const MAX_NAME: usize = 100;
 const MAX_IDEA: usize = 500;
 pub const NO_LEAD: &str = "No Lead yet. A Lead plans new projects with you. Create one, then come back.";
+pub const NO_GUIDE: &str = "The Loft agent isn't set up. Restart Loft, then try again.";
 
 /// The name as typed, fixed the way the form fixes it as you type: lower case, and anything GitHub's repo
 /// names don't allow (spaces included) becomes one `-`, trimmed at both ends. `On Call` → `on-call`.
@@ -61,7 +63,7 @@ fn shown(state: &AppState, name: &str) -> String {
 }
 
 fn taken_message(state: &AppState, name: &str) -> String {
-    format!("{} already exists. Pick another name, or open it from Repos.", shown(state, name))
+    format!("{} already exists. Pick another name, or open it from Projects.", shown(state, name))
 }
 
 /// Anything at all, even a dangling link or a file, takes the name.
@@ -96,7 +98,8 @@ pub struct CreateBody {
     name: String,
     #[serde(default)]
     idea: String,
-    /// The Lead who plans it; may be left out when there's only one.
+    /// Who plans it: Loft's own agent (`setup::LOFT_ID`) or a Lead. May be left out when there's one Lead,
+    /// or none (then Loft's agent plans it).
     #[serde(default)]
     lead_id: Option<String>,
 }
@@ -117,10 +120,10 @@ fn pick_lead(state: &AppState, id: Option<&str>) -> Result<Agent, ApiError> {
 /// Makes the empty folder for `name` (fixed and checked), refusing one outside the projects folder.
 fn make_dir(state: &AppState, name: &str) -> Result<PathBuf, ApiError> {
     let root = state.settings.boot().projects_dir.clone();
-    let root = root.canonicalize().map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("the projects folder {} can't be read ({e})", root.display())))?;
+    let root = crate::sys::canonical(&root).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("the projects folder {} can't be read ({e})", root.display())))?;
     let dir = root.join(name);
-    let workspaces = state.cfg.storage_dir.canonicalize().unwrap_or_else(|_| state.cfg.storage_dir.clone());
-    if dir.parent() != Some(root.as_path()) || dir.starts_with(&workspaces) {
+    let workspaces = crate::sys::canonical(&state.cfg.storage_dir).unwrap_or_else(|_| state.cfg.storage_dir.clone());
+    if dir.parent() != Some(root.as_path()) || crate::sys::within(&dir, &workspaces) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "That name points outside the projects folder.".into()));
     }
     match std::fs::create_dir(&dir) {
@@ -146,6 +149,10 @@ pub(crate) fn create_project(state: &AppState, b: &CreateBody) -> Result<(Value,
     }
     if idea.is_empty() {
         return Err(ApiError(StatusCode::BAD_REQUEST, "Say what it is, in a sentence.".into()));
+    }
+    let id = b.lead_id.as_deref().map(str::trim).filter(|i| !i.is_empty());
+    if id == Some(crate::setup::LOFT_ID) || (id.is_none() && !state.db.list_agents()?.iter().any(|a| a.role == "lead")) {
+        return for_guide(state, &name, &idea);
     }
     let lead = pick_lead(state, b.lead_id.as_deref())?;
     let dir = make_dir(state, &name)?;
@@ -185,7 +192,24 @@ pub(crate) fn create_project(state: &AppState, b: &CreateBody) -> Result<(Value,
     Ok((json!({ "ok": true, "project": project, "agent_id": lead.id, "session_id": session }), lead, wake))
 }
 
-/// `POST /api/projects`: creates the folder and starts the Lead's grill on it.
+/// The new project with Loft's own agent as its planner: the folder, and a set-up message that has it propose
+/// the team. No grill: the new Lead runs the first round once the team is made.
+fn for_guide(state: &AppState, name: &str, idea: &str) -> Result<(Value, Agent, Option<String>), ApiError> {
+    let guide = state.db.get_agent(crate::setup::LOFT_ID)?.ok_or_else(|| ApiError(StatusCode::CONFLICT, NO_GUIDE.into()))?;
+    let dir = make_dir(state, name)?;
+    let project = NewProject { name: name.into(), path: shown(state, name) };
+    let text = format!(
+        "Set up the team for the new project {name} ({}), which I just created from New project: {idea}\n\nPropose a private repo, a group named after it, a Lead, a Dev, and a Designer only if it has an interface. Create the ones I approve with {name} as their main project, then wake the new Lead to start the first round.",
+        project.path
+    );
+    if crate::agents::enqueue_with(state, &guide.id, Some(text), json!({}), "user").is_none() {
+        let _ = std::fs::remove_dir(&dir);
+        return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{} couldn't be told about it", guide.name)));
+    }
+    Ok((json!({ "ok": true, "project": project, "agent_id": guide.id, "session_id": null }), guide, None))
+}
+
+/// `POST /api/projects`: creates the folder and hands it to the planner: Loft's own agent, or a Lead's grill.
 pub async fn create(State(state): State<AppState>, Json(b): Json<CreateBody>) -> ApiResult<Value> {
     let (out, lead, wake) = create_project(&state, &b)?;
     if let Some(p) = wake {
@@ -324,7 +348,7 @@ mod tests {
         }
         let e = code(body("Taken", "idea", Some(&l.id)));
         assert_eq!(e.0, StatusCode::CONFLICT);
-        assert!(e.1.ends_with("/taken already exists. Pick another name, or open it from Repos."), "{}", e.1);
+        assert!(e.1.ends_with("/taken already exists. Pick another name, or open it from Projects."), "{}", e.1);
         assert_eq!(code(body("fine", "   ", Some(&l.id))).0, StatusCode::BAD_REQUEST, "no idea");
         assert_eq!(code(body("fine", "idea", Some("nope"))).0, StatusCode::BAD_REQUEST, "not a Lead");
         let dev = agent(&st, "Dev");
@@ -335,6 +359,7 @@ mod tests {
         assert!(crate::grill::active(&st, &l.id).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_out_of_the_projects_folder_is_taken_not_followed() {
         let st = state();
@@ -346,13 +371,110 @@ mod tests {
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
     }
 
+    #[cfg(windows)]
     #[test]
-    fn with_no_lead_it_says_so() {
+    fn a_junction_out_of_the_projects_folder_is_taken_not_followed() {
         let st = state();
+        lead(&st, "Lofty", "Acme", &[]);
+        let outside = st.cfg.storage_dir.parent().unwrap().join("elsewhere");
+        std::fs::create_dir_all(&outside).unwrap();
+        let made = crate::sys::command("cmd").args(["/C", "mklink", "/J"]).arg(root(&st).join("escape")).arg(&outside).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert_eq!(create_project(&st, &body("escape", "idea", None)).unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    /// A projects folder Windows keeps in its `\\?\` form (a part ends in a dot) inside a storage dir it reads plain.
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_projects_folder_inside_the_workspaces_makes_no_project() {
+        let st = state();
+        std::fs::create_dir_all(&st.cfg.storage_dir).unwrap();
+        let storage = crate::sys::canonical(&st.cfg.storage_dir).unwrap();
+        let projects = PathBuf::from(format!(r"\\?\{}\proj.", storage.display()));
+        std::fs::create_dir_all(&projects).unwrap();
+        assert!(crate::sys::canonical(&projects).unwrap().to_string_lossy().starts_with(r"\\?\"), "the folder stays verbatim");
+        std::fs::write(st.cfg.root.join("settings.json"), json!({ "projects_dir": projects }).to_string()).unwrap();
+        let st = AppState { settings: std::sync::Arc::new(crate::settings::Store::load(&st.cfg.root).unwrap()), ..st };
+        lead(&st, "Lofty", "Acme", &[]);
+        assert_eq!(create_project(&st, &body("fine", "idea", None)).unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert!(!projects.join("fine").exists());
+        std::fs::create_dir_all(projects.join("made")).unwrap();
+        assert!(crate::repos::project_dir(&st, "made").is_none(), "a folder in the workspaces is never a project");
+    }
+
+    /// Loft's own agent, kept from running in tests: what it is sent waits in its queue.
+    fn guide(st: &AppState) -> Agent {
+        st.rt.lock().unwrap().running.insert(crate::setup::LOFT_ID.into(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        crate::setup::ensure_loft(st);
+        st.db.get_agent(crate::setup::LOFT_ID).unwrap().unwrap()
+    }
+
+    fn sent_to(st: &AppState, a: &Agent) -> Vec<String> {
+        st.db.list_messages(&a.id, 50, None).unwrap().into_iter().filter(|m| m.role == "user").map(|m| m.content).collect()
+    }
+
+    #[test]
+    fn with_loft_it_makes_the_folder_and_sends_the_set_up_message_without_a_grill() {
+        let st = state();
+        let g = guide(&st);
+        let l = lead(&st, "Lofty", "Acme", &["api"]);
+        let (out, got, wake) = create_project(&st, &body("On Call", "A pager rota for the team", Some(crate::setup::LOFT_ID))).unwrap();
+        assert!(root(&st).join("on-call").is_dir());
+        assert_eq!((out["agent_id"].as_str(), out["project"]["name"].as_str(), out["session_id"].is_null()), (Some(crate::setup::LOFT_ID), Some("on-call"), true));
+        assert_eq!(got.id, g.id);
+        assert!(wake.is_none());
+
+        let sent = sent_to(&st, &g);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        for part in ["new project on-call (", "/on-call)", "A pager rota for the team", "private repo", "a Lead, a Dev, and a Designer only if it has an interface", "on-call as their main project", "wake the new Lead"] {
+            assert!(sent[0].contains(part), "{part}: {}", sent[0]);
+        }
+        // No grill anywhere, and the Lead isn't touched.
+        assert!(crate::grill::active(&st, &g.id).is_none() && crate::grill::active(&st, &l.id).is_none());
+        assert_eq!(st.db.get_agent(&l.id).unwrap().unwrap().projects, vec!["api".to_string()]);
+        assert!(sent_to(&st, &l).is_empty());
+    }
+
+    #[test]
+    fn with_no_lead_loft_plans_it() {
+        let st = state();
+        let g = guide(&st);
         agent(&st, "Custom");
-        let e = create_project(&st, &body("fine", "idea", None)).unwrap_err();
-        assert_eq!((e.0, e.1.as_str()), (StatusCode::CONFLICT, NO_LEAD));
-        assert!(!root(&st).join("fine").exists());
+        for (name, id) in [("fine", None), ("named", Some(crate::setup::LOFT_ID))] {
+            let (out, ..) = create_project(&st, &body(name, "idea", id)).unwrap();
+            assert_eq!(out["agent_id"], g.id);
+            assert!(root(&st).join(name).is_dir());
+        }
+        assert_eq!(sent_to(&st, &g).len(), 2);
+    }
+
+    #[test]
+    fn picking_a_lead_keeps_the_grill_path_while_loft_exists() {
+        let st = state();
+        let g = guide(&st);
+        let l = lead(&st, "Lofty", "Acme", &["api"]);
+        let (out, got, wake) = create_project(&st, &body("pager", "A pager rota", Some(&l.id))).unwrap();
+        assert_eq!((out["agent_id"].as_str(), got.id.as_str()), (Some(l.id.as_str()), l.id.as_str()));
+        assert!(wake.is_some());
+        let s = crate::grill::active(&st, &l.id).unwrap();
+        assert_eq!(out["session_id"], s.id);
+        assert_eq!(s.project.as_ref().unwrap().name, "pager");
+        assert!(sent_to(&st, &g).is_empty(), "nothing goes to Loft's agent");
+        assert!(crate::grill::active(&st, &g.id).is_none());
+    }
+
+    #[test]
+    fn without_loft_it_says_so_not_create_a_lead() {
+        let st = state();
+        let before = listing(&st);
+        for id in [None, Some(crate::setup::LOFT_ID)] {
+            let e = create_project(&st, &body("fine", "idea", id)).unwrap_err();
+            assert_eq!((e.0, e.1.as_str()), (StatusCode::CONFLICT, NO_GUIDE));
+        }
+        assert_eq!(listing(&st), before, "no folder is made");
+        // A stale Lead id with no Lead left is still "no Lead".
+        assert_eq!(create_project(&st, &body("fine", "idea", Some("gone"))).unwrap_err().1, NO_LEAD);
     }
 
     #[test]

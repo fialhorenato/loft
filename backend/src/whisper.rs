@@ -639,44 +639,26 @@ pub async fn choose(State(state): State<AppState>, Json(p): Json<Pick>) -> Resul
 
 // ---- the engine's build: the user's choice ----------------------------------------------------------------------
 
-/// The command that installs what voice needs (CMake, a C++ compiler, libclang) here. Loft never runs it: it is shown to
-/// the user to copy (and `setup.sh` runs it, asking first). `has` says whether a program is on this machine.
-pub fn install_command(windows: bool, has: impl Fn(&str) -> bool) -> String {
-    if windows {
-        return "winget install -e --id Kitware.CMake; winget install -e --id LLVM.LLVM".into();
-    }
-    if has("apt-get") {
-        "sudo apt-get install -y cmake build-essential libclang-dev".into()
-    } else if has("dnf") {
-        "sudo dnf install -y cmake gcc-c++ clang-devel".into()
-    } else if has("pacman") {
-        "sudo pacman -S cmake base-devel clang".into()
-    } else {
-        "install CMake, a C++ compiler and libclang with your package manager".into()
-    }
-}
-
-/// What the tools weigh on this OS (measured, the numbers setup.sh shows): the size the dialog quotes.
-pub fn install_size(windows: bool, has: impl Fn(&str) -> bool) -> &'static str {
-    if windows {
-        "about 900 MB to download"
-    } else if has("apt-get") {
-        "about 850 MB"
-    } else if has("dnf") {
-        "about 290 MB to download"
-    } else {
-        "a few hundred MB"
-    }
-}
-
 fn on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file() || d.join(format!("{program}.exe")).is_file()))
 }
 
-/// What scripts/voice-feature.sh says about the tools (`cmake=1`, `libclang=0`): the one place that knows how to look.
+/// What `scripts/voice-feature.sh <arg>` prints: the one place that knows how to look for the tools (`tools`) and which
+/// packages install them here (`install`, `size`). Nothing when it fails: a failed bash's stdout is an error (on
+/// Windows, WSL's bash without a distro says so there), not an answer.
+async fn voice_feature(root: &Path, arg: &str) -> String {
+    let out = crate::sys::async_command(crate::sys::program("bash")).args(["scripts/voice-feature.sh", arg]).current_dir(root).output().await;
+    out.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+}
+
+/// What the tools weigh here, for the dialog's "needs CMake and LLVM (…)"; a rough guess when the script can't say.
+async fn install_size(root: &Path) -> String {
+    Some(voice_feature(root, "size").await).filter(|s| !s.is_empty()).unwrap_or_else(|| "a few hundred MB".into())
+}
+
+/// Whether CMake and libclang are here (`cmake=1`, `libclang=0`).
 async fn tools(root: &Path) -> (bool, bool) {
-    let out = crate::sys::async_command("bash").args(["scripts/voice-feature.sh", "tools"]).current_dir(root).output().await;
-    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let text = voice_feature(root, "tools").await;
     (text.contains("cmake=1"), text.contains("libclang=1"))
 }
 
@@ -686,12 +668,13 @@ pub async fn engine_status(State(state): State<AppState>) -> Result<Json<Value>,
     if cfg!(target_os = "macos") {
         return Err(unsupported().unwrap());
     }
-    let (cmake, libclang) = tools(&state.cfg.root).await;
+    let root = &state.cfg.root;
+    let (cmake, libclang) = tools(root).await;
     // Windows has the C++ compiler already (Rust's MSVC tools).
     let compiler = cfg!(windows) || ["c++", "g++", "clang++"].into_iter().any(on_path);
     Ok(Json(json!({
         "on": state.settings.get().voice, "built": !ENGINE_OFF, "cmake": cmake, "libclang": libclang, "compiler": compiler,
-        "command": install_command(cfg!(windows), on_path), "size": install_size(cfg!(windows), on_path),
+        "command": voice_feature(root, "install").await, "size": install_size(root).await,
     })))
 }
 
@@ -1216,16 +1199,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_install_command_is_the_one_for_this_machine() {
-        assert!(install_command(true, |_| false).contains("winget install -e --id Kitware.CMake") && install_command(true, |_| false).contains("LLVM.LLVM"));
-        assert_eq!(install_command(false, |p| p == "apt-get"), "sudo apt-get install -y cmake build-essential libclang-dev");
-        assert!(install_command(false, |p| p == "dnf").starts_with("sudo dnf install"));
-        assert!(install_command(false, |p| p == "pacman").starts_with("sudo pacman"));
-        assert!(install_command(false, |_| false).starts_with("install CMake"));
-        assert_eq!(install_size(true, |_| false), "about 900 MB to download");
-        assert_eq!(install_size(false, |p| p == "apt-get"), "about 850 MB");
-        assert_eq!(install_size(false, |p| p == "dnf"), "about 290 MB to download");
-        assert_eq!(install_size(false, |_| false), "a few hundred MB");
+    #[tokio::test]
+    async fn the_size_has_a_fallback_when_the_script_cant_say() {
+        let root = tmp("size-fallback");
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(install_size(&root).await, "a few hundred MB");
+        // A script (or a bash) that fails says why on stdout: that is not the size.
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/voice-feature.sh"), "echo 'no distribution installed'; exit 1\n").unwrap();
+        assert_eq!(install_size(&root).await, "a few hundred MB");
     }
 }

@@ -23,9 +23,34 @@ test("bare numbers mean the agent's project; a PR tracked twice counts once, its
   assert.deepEqual(namedPrs("#7", "loft", prs), [], "untracked");
 });
 
-test("merge order: open as named, a stacked PR waits for its base, merged and closed go last", () => {
+test("a bare #N continuing an owner/repo#M list is in that repo", () => {
+  const up = (n: number) => ({ slug: "get-loft/loft", number: n });
+  assert.deepEqual(parseRefs("filed upstream as get-loft/loft#566, #567"), [up(566), up(567)]);
+  assert.deepEqual(parseRefs("get-loft/loft#566 and #567, #568 & #569"), [up(566), up(567), up(568), up(569)]);
+  assert.deepEqual(parseRefs("get-loft/loft#566 is filed. #407 (the release)"), [up(566), { slug: null, number: 407 }], "a sentence ends the list");
+  assert.deepEqual(parseRefs("#1, #2"), [{ slug: null, number: 1 }, { slug: null, number: 2 }]);
+});
+
+test("upstream refs in a list show no fork card; a bare #N elsewhere is still the project's", () => {
+  const prs = [pr(407), pr(567), pr(566, { slug: "get-loft/loft", id: "u566" }), pr(567, { slug: "get-loft/loft", id: "u567" })];
+  assert.deepEqual(namedPrs("filed upstream as get-loft/loft#566, #567", "loft", prs).map((p) => p.id), ["u566", "u567"]);
+  assert.deepEqual(namedPrs("get-loft/loft#566 and #567", "loft", prs).map((p) => p.id), ["u566", "u567"]);
+  assert.deepEqual(namedPrs("get-loft/loft#566 is filed; see #407 (the release) and #567", "loft", prs).map((p) => p.id), ["u566", "p407", "p567"]);
+});
+
+test("merge order: open as named, a stacked PR right after its base, merged and closed go last", () => {
   const rows = mergeOrder([pr(1, { state: "merged" }), pr(3, { base_ref: "b2" }), pr(2), pr(4, { state: "closed" }), pr(5, { base_ref: "b1" })]);
-  assert.deepEqual(rows.map((r) => [r.pr.number, r.after]), [[3, 2], [2, null], [5, null], [1, null], [4, null]]);
+  assert.deepEqual(rows.map((r) => [r.pr.number, r.after]), [[2, null], [3, 2], [5, null], [1, null], [4, null]]);
+});
+
+test("a stack of three follows its base in order, even named backwards", () => {
+  const rows = mergeOrder([pr(9, { base_ref: "b8" }), pr(6), pr(8, { base_ref: "b7" }), pr(7)]);
+  assert.deepEqual(rows.map((r) => [r.pr.number, r.after]), [[6, null], [7, null], [8, 7], [9, 8]]);
+});
+
+test("PRs stacked on each other in a loop are still all listed, once", () => {
+  const rows = mergeOrder([pr(1, { base_ref: "b2" }), pr(2, { base_ref: "b1" })]);
+  assert.deepEqual(rows.map((r) => r.pr.number), [1, 2]);
 });
 
 test("once its base merges, a stacked PR no longer waits", () => {
@@ -34,7 +59,7 @@ test("once its base merges, a stacked PR no longer waits", () => {
 });
 
 test("a stacked PR can't be merged before its base, even when GitHub says it's clean", () => {
-  const [stacked] = mergeOrder([pr(3, { base_ref: "b2" }), pr(2)]);
+  const stacked = mergeOrder([pr(3, { base_ref: "b2" }), pr(2)]).find((r) => r.pr.number === 3)!;
   assert.equal(stacked.after, 2);
   const m = mergeability(stacked.pr, stacked.after);
   assert.equal(m.canMerge, false);

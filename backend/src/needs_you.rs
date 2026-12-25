@@ -25,7 +25,12 @@ const REVIEW_HOURS: i64 = 24;
 const QUESTION_DAYS: i64 = 7;
 const MAX_TITLE: usize = 120;
 const MAX_REASON: usize = 160;
+/// A permission's reason is Loft's whole sentence (a probe's says it won't ask again) and the agent's words under it,
+/// each kept short where it's made: cut here, the card would lose the agent's words.
+const MAX_PERMISSION_REASON: usize = 400;
 const MAX_TEXT: usize = 2000;
+/// A command or tool input Needs you can't show exactly: allowed from the chat, so the card keeps a few lines.
+const MAX_INEXACT: usize = 300;
 
 pub(crate) struct Item {
     id: String,
@@ -46,6 +51,13 @@ pub(crate) struct Item {
     project: Option<String>,
     /// For PR items: repo, number, title, draft, checks, as separate fields.
     pr: Option<Value>,
+    /// For a Lead's LoftFlow proposal: the flow now and the proposed one (loftflow.rs `proposal_view`).
+    loftflow: Option<Value>,
+    /// Permission items for a shell command: the command, and the agent's description of it, as separate fields, so
+    /// text the agent wrote never reads as part of what runs.
+    command: Option<(String, Option<String>)>,
+    /// Permission items: the tool asked about, apart from the title, which is clipped.
+    tool: Option<String>,
 }
 
 fn age_secs(ts: &str) -> i64 {
@@ -56,7 +68,7 @@ fn within(ts: &str, d: chrono::Duration) -> bool {
     DateTime::parse_from_rfc3339(ts).is_ok_and(|t| Utc::now() - t.with_timezone(&Utc) <= d)
 }
 
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     let s = s.trim();
     if s.chars().count() <= max {
         return s.to_string();
@@ -138,8 +150,25 @@ fn redact_word(word: &str, hide: bool) -> (String, bool) {
     (redact_embedded(word), next)
 }
 
+/// "620 MB", "1.2 GB": as the web app's fmtBytes says a size, from MB up.
+fn size_text(bytes: u64) -> String {
+    let (mut n, mut unit) = (bytes as f64 / 1e6, "MB");
+    for u in ["GB", "TB"] {
+        if n < 1000.0 {
+            break;
+        }
+        (n, unit) = (n / 1000.0, u);
+    }
+    if n < 10.0 { format!("{n:.1} {unit}") } else { format!("{} {unit}", n.round()) }
+}
+
 fn text(s: &str, max: usize) -> String {
     clip(&redact(s), max)
+}
+
+/// The older build item's text: the fix first, so neither a phone's box nor the clip to `MAX_TEXT` cuts it.
+fn older_build_text(o: &crate::updater::OlderBuild) -> String {
+    text(&format!("{}\n\n{}", o.fix, o.error), MAX_TEXT)
 }
 
 fn action(kind: &str, label: &str, method: &str, path: String, body: Value) -> Value {
@@ -152,15 +181,6 @@ fn open_chat(agent_id: &str) -> Value {
 
 fn open_task(task_id: &str) -> Value {
     json!({ "kind": "open", "label": "Open issue", "target": { "screen": "task", "task_id": task_id } })
-}
-
-/// The Loft issue of a Delivery's spec (or standalone ticket).
-fn delivery_issue<'a>(tasks: &'a [Task], d: &crate::db::Delivery) -> Option<&'a Task> {
-    if d.local {
-        tasks.iter().find(|t| t.id == d.spec_id)
-    } else {
-        tasks.iter().find(|t| t.github.as_ref().is_some_and(|g| g.repo.eq_ignore_ascii_case(&d.repo) && g.number == d.spec))
-    }
 }
 
 /// Opens a Delivery's spec (or standalone ticket): its Loft issue, else its issue on GitHub.
@@ -183,23 +203,103 @@ fn dismiss(id: &str) -> Value {
     action("dismiss", "Done", "POST", format!("/api/needs-you/{}/dismiss", urlencode(id)), json!({}))
 }
 
+/// Percent-encodes the UTF-8 bytes, so a non-ASCII branch in an id (`café`) decodes back to the same id (#1071).
 fn urlencode(s: &str) -> String {
-    s.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c.to_string() } else { format!("%{:02X}", c as u32) }).collect()
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-/// What a permission prompt is asking to run, in words a person can check.
+/// What a flagged push changed against the branch it was compared with, as GitHub shows it; just the commit for a
+/// push checked before its base was kept.
+fn change_url(repo: &str, f: &crate::workflow_pushes::Flagged) -> String {
+    if f.checked.base.is_empty() {
+        format!("https://github.com/{repo}/commit/{}", f.sha)
+    } else {
+        format!("https://github.com/{repo}/compare/{}...{}", f.checked.base, f.sha)
+    }
+}
+
+/// What a permission prompt is asking to run, in words a person can check. A command comes before the agent's own
+/// description of it, so a long description can't push it out of sight or past MAX_TEXT.
 fn permission_text(tool: &str, input: &Value) -> String {
     let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
     match tool {
-        "Bash" => {
+        "Bash" | crate::heartbeat::PROBE_TOOL => {
             let d = s("description");
-            if d.is_empty() { format!("$ {}", s("command")) } else { format!("{d}\n$ {}", s("command")) }
+            if d.is_empty() { format!("$ {}", s("command")) } else { format!("$ {}\n{d}", s("command")) }
+        }
+        // The processes a kill would stop, as Loft read them, under the command.
+        "Kill" => {
+            let p = s("processes");
+            if p.is_empty() { format!("$ {}", s("command")) } else { format!("$ {}\n{p}", s("command")) }
         }
         "Edit" | "Write" | "MultiEdit" | "Read" => s("file_path"),
         "WebFetch" => s("url"),
         crate::agents::ASK_TOOL => question_texts(input).join("\n"),
         _ => serde_json::to_string_pretty(input).unwrap_or_default(),
     }
+}
+
+/// A permission item's reason: Loft's sentence, and the agent's own words quoted on the line under it.
+/// A `request_permission` reason is all the agent's words, so it's quoted too, as on the web card.
+fn permission_reason(p: &PermissionRequest) -> String {
+    let reason = if p.reason.trim().is_empty() {
+        "Waiting for your approval.".to_string()
+    } else if p.source == "request" {
+        format!("“{}”", p.reason.trim())
+    } else {
+        p.reason.clone()
+    };
+    if p.said.trim().is_empty() { reason.to_string() } else { format!("{reason}\n“{}”", p.said.trim()) }
+}
+
+/// The reason as a permission's Needs you card shows it, at most `max` characters: a quote it cuts still closes, "…”".
+fn permission_reason_shown(p: &PermissionRequest, max: usize) -> String {
+    let full = permission_reason(p);
+    let shown = text(&full, max);
+    let cut_quote = shown.ends_with('…') && shown.rsplit('\n').next().is_some_and(|l| l.starts_with('“'));
+    if cut_quote { format!("{}”", text(&full, max - 1)) } else { shown }
+}
+
+/// A Bash, Probe or Kill request's command, on its own, and the line under it: the agent's description of a Bash one,
+/// Loft's reading of the processes a Kill stops. A Probe's description is Loft's own label, which its reason already says.
+pub(crate) fn permission_command(p: &PermissionRequest) -> Option<(String, Option<String>)> {
+    let s = |k: &str| text(p.input[k].as_str().unwrap_or(""), MAX_TEXT);
+    match p.tool_name.as_str() {
+        "Bash" => Some((s("command"), Some(s("description")).filter(|d| !d.is_empty()))),
+        crate::heartbeat::PROBE_TOOL => Some((s("command"), None)),
+        // A kill is decided by what it stops: Loft's reading of the processes is its description line.
+        "Kill" => Some((s("command"), Some(s("processes")).filter(|p| !p.is_empty()))),
+        // A change to the user's checkout: the sentence names the folder, so the box holds the command alone.
+        "Checkout" => Some((s("command"), None)),
+        _ => None,
+    }
+}
+
+/// What a `Probe` ask is, in the user's words: a watch (its `description` is heartbeat's "watch, every …") or a
+/// heartbeat probe. The tool name means nothing to the user; any other ask keeps "wants to use <tool>". Only Loft's
+/// own ask counts: an agent's request_permission names its tool freely ("Probe" too), and must not get Loft's title.
+fn permission_asks(p: &PermissionRequest) -> Option<&'static str> {
+    (p.tool_name == crate::heartbeat::PROBE_TOOL && p.source == "prompt" && p.input["command"].is_string())
+        .then(|| if p.input["description"].as_str().is_some_and(|d| d.starts_with("watch")) { "watch a command" } else { "add a heartbeat probe" })
+}
+
+/// A permission card's title: "Dev wants to watch a command", or "Dev wants to use Bash".
+fn permission_title(agent: &str, p: &PermissionRequest) -> String {
+    match permission_asks(p) {
+        Some(what) => format!("{agent} wants to {what}"),
+        None => format!("{agent} wants to use {}", p.tool_name),
+    }
+}
+
+/// A permission as the clients get it (list, events, a decision), with Loft's `title` when the tool name alone
+/// wouldn't say what's asked, so the cards show it as is.
+pub(crate) fn permission_json(state: &AppState, p: &PermissionRequest) -> Value {
+    let mut v = json!(p);
+    if permission_asks(p).is_some() {
+        let agent = state.db.get_agent(&p.agent_id).ok().flatten().map_or("An agent".to_string(), |a| a.name);
+        v["title"] = json!(permission_title(&agent, p));
+    }
+    v
 }
 
 /// What an `AskUserQuestion` call asks, one line per question.
@@ -227,6 +327,9 @@ fn questions_item(p: &PermissionRequest, who: Option<(String, String)>, project:
         push: (format!("{name} has questions for you"), "Open the chat to answer".into()),
         project,
         pr: None,
+        loftflow: None,
+        command: None,
+        tool: None,
     }
 }
 
@@ -265,6 +368,37 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: (format!("{who} asks {agent} to run something"), "Approve or decline it in Needs you".into()),
             project: agent_project(&h.agent_id),
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+        });
+    }
+
+    // A Lead's proposed LoftFlow: it changes nothing until you approve it (ADR 0009).
+    for p in state.db.loftflow_proposals().map_err(e)? {
+        let who = who_name(&p.agent_id);
+        // What's approved is the step list, which only the web card draws: a client that shows just the title and reason
+        // gets a link there, never an Approve (ADR 0009). The card posts to /api/projects/loftflow/proposals/{id}.
+        let review = crate::tailnet::web_url(state.cfg.port).map_or_else(|| "/needs-you".to_string(), |web| format!("{web}/needs-you"));
+        items.push(Item {
+            id: format!("loftflow:{}", p.id),
+            kind: "loftflow",
+            urgency: 2,
+            title: text(&p.title, MAX_TITLE),
+            reason: text(&p.reason, MAX_REASON),
+            text: text(&p.reason, MAX_TEXT),
+            agent: name(&p.agent_id),
+            task_id: None,
+            created_at: p.created_at.clone(),
+            links: vec![],
+            actions: vec![json!({ "kind": "open", "label": "Review in Loft", "target": { "url": review } })],
+            // Fixed text: the reason is the agent's own words, and a push leaves the machine.
+            push: (format!("{who} proposes a LoftFlow change"), "Review it in Needs you in Loft on the web".into()),
+            project: Some(p.project.clone()),
+            pr: None,
+            loftflow: Some(crate::loftflow::proposal_view(state, &p)),
+            command: None,
+            tool: None,
         });
     }
 
@@ -280,30 +414,54 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         // ever allowed once.
         let always = match p.tool_name.as_str() {
             "Kill" => crate::processes::kill_spec(&p.rule).is_some(),
-            "Checkout" => false,
+            "Checkout" | crate::heartbeat::PROBE_TOOL => false,
             _ => true,
         };
-        let mut actions = vec![action("approve", "Allow once", "POST", base.clone(), json!({ "decision": "allow_once" }))];
-        if always {
+        // Allow only allows what the card shows: a command cut or with a part redacted is allowed from the chat,
+        // where it shows whole.
+        let command = permission_command(&p);
+        let asked = permission_text(&p.tool_name, &p.input);
+        let shown = text(&asked, MAX_TEXT);
+        // Both are trimmed: whitespace around the command or the input isn't something to hide.
+        let exact = match &command {
+            Some((c, _)) => p.input["command"].as_str().map(str::trim) == Some(c.as_str()),
+            None => shown == asked.trim(),
+        };
+        let mut actions = Vec::new();
+        if exact {
+            // A probe or watch command allowed is remembered (heartbeat::approve), so it isn't "once".
+            let label = if p.tool_name == crate::heartbeat::PROBE_TOOL && p.source == "prompt" { "Allow" } else { "Allow once" };
+            actions.push(action("approve", label, "POST", base.clone(), json!({ "decision": "allow_once" })));
+        }
+        if exact && always {
             actions.push(action("approve_always", "Always allow", "POST", base.clone(), json!({ "decision": "allow_always", "rule": p.rule })));
         }
         actions.push(action("deny", "Deny", "POST", base, json!({ "decision": "deny" })));
         actions.push(open_chat(&p.agent_id));
+        let mut reason = permission_reason_shown(&p, MAX_PERMISSION_REASON);
+        // Not allowed here, the box only points to the chat: a few lines, not screens of it.
+        let (command, shown) = if exact { (command, shown) } else { (command.map(|(c, d)| (clip(&c, MAX_INEXACT), d)), clip(&shown, MAX_INEXACT)) };
+        if !exact {
+            reason.push_str(if command.is_some() { "\nThe command isn't shown here exactly: open the chat to allow it." } else { "\nWhat it asks isn't shown here exactly: open the chat to allow it." });
+        }
         items.push(Item {
             id: format!("permission:{}", p.id),
             kind: "permission",
             urgency: 3,
-            title: text(&format!("{} wants to use {}", who.as_ref().map_or("An agent", |w| w.1.as_str()), p.tool_name), MAX_TITLE),
-            reason: text(if p.reason.trim().is_empty() { "Waiting for your approval." } else { &p.reason }, MAX_REASON),
-            text: text(&permission_text(&p.tool_name, &p.input), MAX_TEXT),
+            title: text(&permission_title(who.as_ref().map_or("An agent", |w| w.1.as_str()), &p), MAX_TITLE),
+            reason,
+            text: shown,
             agent: who,
             task_id: None,
             created_at: p.created_at.clone(),
             links: vec![],
             actions,
-            push: (format!("{} needs your approval", who_name(&p.agent_id)), format!("Wants to use {}", p.tool_name)),
+            push: (format!("{} needs your approval", who_name(&p.agent_id)), permission_asks(&p).map_or(format!("Wants to use {}", p.tool_name), |what| format!("Wants to {what}"))),
             project: agent_project(&p.agent_id),
             pr: None,
+            loftflow: None,
+            command,
+            tool: Some(p.tool_name.clone()),
         });
     }
 
@@ -363,6 +521,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             ),
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
         });
     }
 
@@ -389,6 +550,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: (format!("#{} was closed on GitHub", g.number), t.title.clone()),
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
         });
     }
 
@@ -419,6 +583,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("A comment waits for your approval".to_string(), t.title.clone()),
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
         });
     }
 
@@ -443,6 +610,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("Issue done".to_string(), t.title.clone()),
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
             id,
         });
     }
@@ -473,6 +643,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 push: (format!("{}: round {}", a.name, r.index), format!("Interview: {}", s.topic)),
                 project: agent_project(&a.id),
                 pr: None,
+                loftflow: None,
+                command: None,
+                tool: None,
             });
         }
 
@@ -517,6 +690,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     ),
                     project: agent_project(&a.id),
                     pr: None,
+                    loftflow: None,
+                    command: None,
+                    tool: None,
                     id,
                 });
             }
@@ -558,6 +734,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     push: (format!("{} asked you something", a.name), "Open the chat to answer".to_string()),
                     project: agent_project(&a.id),
                     pr: None,
+                    loftflow: None,
+                    command: None,
+                    tool: None,
                     id,
                 });
             }
@@ -567,9 +746,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
     // Deliveries waiting on a step no agent is working on: only the user can bring them back.
     for d in state.db.deliveries_in_state("stalled").map_err(e)? {
         let id = crate::delivery::stalled_item_id(&d);
-        let issue = delivery_issue(&tasks, &d);
-        let title = crate::delivery::title_of(&d, issue.map(|t| t.title.as_str()));
-        let open = open_delivery(&d, issue);
+        let issue = crate::delivery::delivery_task(state, &d);
+        let title = crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()));
+        let open = open_delivery(&d, issue.as_ref());
         // The run that stalled it ended asking the user something: the question leads, and Reply answers the agent
         // (its call carries the Delivery on); Resume still wakes it afresh.
         let ask = d.stall_ask.as_ref().and_then(|a| name(&a.agent).map(|who| (who, a)));
@@ -594,7 +773,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             actions.push(action("answer", "Reply", "POST", format!("/api/agents/{agent_id}/messages"), json!({ "text": "" })));
             actions.push(open_chat(agent_id));
         }
-        let mut links: Vec<Value> = issue.map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
+        let mut links: Vec<Value> = issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
         // A Billing block: the owner's billing page comes first, and tapping the push opens it.
         let billing = d.billing.as_ref().filter(|_| d.stall_reason == "billing");
         if let Some(b) = billing {
@@ -629,6 +808,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push,
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
             id,
         });
     }
@@ -643,8 +825,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             continue;
         }
         let id = format!("done:{}:{}", d.repo, d.spec);
-        let issue = delivery_issue(&tasks, &d);
-        let title = crate::delivery::title_of(&d, issue.map(|t| t.title.as_str()));
+        let issue = crate::delivery::delivery_task(state, &d);
+        let title = crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()));
         let pr_url = d.pr.map(|n| tracked.map_or_else(|| format!("https://github.com/{}/pull/{n}", d.repo), |p| p.url.clone()));
         let (reason, act, link) = match &pr_url {
             Some(url) if !d.local => (
@@ -662,23 +844,26 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             Some(m) => format!("{reason} {m}"),
             None => reason,
         };
-        let mut links: Vec<Value> = issue.map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
+        let mut links: Vec<Value> = issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
         links.extend(Some(link).filter(|l| !l.is_null()));
         items.push(Item {
             kind: "delivery_done",
             urgency: 1,
             agent: None,
-            task_id: issue.map(|t| t.id.clone()),
+            task_id: issue.as_ref().map(|t| t.id.clone()),
             title: text(&format!("Delivery done: {title}"), MAX_TITLE),
             reason: text(&reason, MAX_REASON),
             text: String::new(),
             created_at: d.done_at.clone(),
             links,
             // The issue first: it's where the push opens.
-            actions: vec![open_delivery(&d, issue), act, dismiss(&id)],
+            actions: vec![open_delivery(&d, issue.as_ref()), act, dismiss(&id)],
             push: ("Delivery done".to_string(), title),
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
             id,
         });
     }
@@ -690,28 +875,31 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
     for d in done.into_iter().filter(|d| crate::delivery::can_reopen(state, d)) {
         let open: Vec<&crate::db::DeliveryTicket> = d.tickets.iter().filter(|t| t.state == "open").collect();
         let id = format!("reopen:{}:{}:{}", d.repo, d.spec, open.iter().map(|t| t.number.to_string()).collect::<Vec<_>>().join(","));
-        let issue = delivery_issue(&tasks, &d);
-        let title = crate::delivery::title_of(&d, issue.map(|t| t.title.as_str()));
+        let issue = crate::delivery::delivery_task(state, &d);
+        let title = crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()));
         let names = open.iter().map(|t| format!("#{}", t.number)).collect::<Vec<_>>();
         let (pr, many) = (d.pr.unwrap_or_default(), open.len() > 1);
         items.push(Item {
             kind: "delivery_reopen",
             urgency: 1,
             agent: None,
-            task_id: issue.map(|t| t.id.clone()),
+            task_id: issue.as_ref().map(|t| t.id.clone()),
             title: text(&format!("New tickets on a done Delivery: {title}"), MAX_TITLE),
             reason: text(&format!("{} {} open, published after the Delivery was done. Reopen delivery builds {}; spec PR #{pr} goes back to draft until the final review passes again.", names.join(", "), if many { "are" } else { "is" }, if many { "them" } else { "it" }), MAX_REASON),
             text: open.iter().map(|t| format!("#{} {}", t.number, t.title)).collect::<Vec<_>>().join("\n"),
             created_at: if d.done_at.is_empty() { d.created_at.clone() } else { d.done_at.clone() },
-            links: issue.map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default(),
+            links: issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default(),
             actions: vec![
                 action("reopen", "Reopen delivery", "POST", "/api/deliveries/reopen".into(), json!({ "repo": d.repo, "spec": d.spec })),
-                open_delivery(&d, issue),
+                open_delivery(&d, issue.as_ref()),
                 dismiss(&id),
             ],
             push: ("New tickets on a done Delivery".to_string(), title),
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
             id,
         });
     }
@@ -737,6 +925,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("Ready to merge".to_string(), d.title.clone()),
             project: Some(d.project.clone()).filter(|p| !p.is_empty()),
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
             id,
         });
     }
@@ -776,14 +967,34 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("Ready to merge".to_string(), format!("{}#{}: {}", p.slug, p.number, p.title)),
             project: Some(repo_name.clone()),
             pr: Some(pr_fields(&p.slug, &repo_name, p.number, &p.title, &p.url, &p.author, if n("total") > 0 { "passing" } else { "none" }, false)),
+            loftflow: None,
+            command: None,
+            tool: None,
             id,
         });
     }
     // Open PRs that changed a GitHub Actions workflow or action: pushed to a branch of the repo, it runs with the repo's
     // secrets, so the user checks it (#701). One item per PR and change: a later revert doesn't hide it, and a dismissed
     // one comes back when the workflows change again.
-    for p in prs.iter().filter(|p| p.state == "open" && !p.gone && p.changes_workflows == Some(true)) {
+    let dismissed: HashSet<String> = state.db.dismissed_needs_you().map_err(e)?.into_iter().collect();
+    let pushed = crate::workflow_pushes::flagged(state);
+    // A push's commit and Actions run (#708): read from the pushes Loft checked, since the PR's files only show its
+    // current head.
+    let commit_and_run = |repo: &str, f: &crate::workflow_pushes::Flagged| {
+        let run = if f.checked.run_url.is_empty() {
+            json!({ "label": "Actions runs", "url": format!("https://github.com/{repo}/actions?query={}", urlencode(&format!("branch:{}", f.checked.branch))) })
+        } else {
+            json!({ "label": "Actions run", "url": f.checked.run_url })
+        };
+        [json!({ "label": "Commit", "url": change_url(repo, f) }), run]
+    };
+    let open_prs: Vec<_> = prs.iter().filter(|p| p.state == "open" && !p.gone && p.changes_workflows == Some(true)).collect();
+    for p in &open_prs {
         let id = format!("pr_workflows:{}:{}", p.id, p.workflows_key);
+        let mut links = vec![json!({ "label": "Pull request", "url": p.url })];
+        if let Some(f) = pushed.iter().find(|f| f.repo.eq_ignore_ascii_case(&p.slug) && f.checked.key == p.workflows_key) {
+            links.extend(commit_and_run(&p.slug, f));
+        }
         items.push(Item {
             kind: "pr_workflows",
             urgency: 2,
@@ -793,11 +1004,50 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             agent: name(&p.agent_id),
             task_id: None,
             created_at: p.created_at.clone(),
-            links: vec![json!({ "label": "Pull request", "url": p.url })],
+            links,
             actions: vec![json!({ "kind": "open", "label": "See changed files", "target": { "url": format!("{}/files", p.url) } }), dismiss(&id)],
             push: ("A PR changes workflows".to_string(), format!("{}#{}: {}", p.slug, p.number, p.title)),
             project: Some(p.slug.rsplit('/').next().unwrap_or(&p.slug).to_string()),
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+            id,
+        });
+    }
+    // Pushes by agents that changed a workflow or action, on a branch with no PR or on a head since replaced (#708):
+    // one item per repo and change, unless an open PR's item shows that change or the user dismissed a PR's item for
+    // it. A PR that closed or merged before the user saw its item leaves the push's item showing (#1069).
+    let shown_by_pr = |f: &crate::workflow_pushes::Flagged| {
+        prs.iter().filter(|p| p.slug.eq_ignore_ascii_case(&f.repo) && p.workflows_key == f.checked.key).any(|p| {
+            open_prs.iter().any(|o| o.id == p.id) || dismissed.contains(&format!("pr_workflows:{}:{}", p.id, p.workflows_key))
+        })
+    };
+    for f in pushed.iter().filter(|f| !shown_by_pr(f)) {
+        let id = format!("push_workflows:{}:{}", f.repo, f.checked.key);
+        let changed = f.checked.files.join(", ");
+        let commit = change_url(&f.repo, f);
+        items.push(Item {
+            kind: "push_workflows",
+            urgency: 2,
+            title: text(&format!("{}: {}", f.repo, f.checked.branch), MAX_TITLE),
+            reason: text(&match (f.checked.many, changed.is_empty()) {
+                (true, true) => "A push changed more files than GitHub lists, so a workflow or action may have changed unseen: it may already have run with the repo's secrets.".to_string(),
+                (true, false) => format!("A push changed {changed} and more files than GitHub lists: it may already have run with the repo's secrets."),
+                (false, _) => format!("A push changed {changed}: it may already have run with the repo's secrets."),
+            }, MAX_REASON),
+            text: text("A workflow or action changed on a branch of the repo runs with the repo's secrets as soon as it's pushed, with or without a PR. Read the commit and its Actions run on GitHub; if it shouldn't run, cancel the runs and fix the branch.", MAX_TEXT),
+            agent: None,
+            task_id: None,
+            created_at: f.checked.at.clone(),
+            links: commit_and_run(&f.repo, f).to_vec(),
+            actions: vec![json!({ "kind": "open", "label": "See the commit", "target": { "url": commit } }), dismiss(&id)],
+            push: ("A push changes workflows".to_string(), format!("{}: {}", f.repo, f.checked.branch)),
+            project: Some(f.repo.rsplit('/').next().unwrap_or(&f.repo).to_string()),
+            pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
             id,
         });
     }
@@ -820,6 +1070,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: (if g.review_requested { "Review requested" } else { "Ready to merge" }.to_string(), format!("{}#{}: {}", g.repo, g.number, g.title)),
             project: Some(repo_name.clone()),
             pr: Some(pr_fields(&g.repo, &repo_name, g.number, &g.title, &g.url, &g.author, checks, g.review_requested)),
+            loftflow: None,
+            command: None,
+            tool: None,
             id,
         });
     }
@@ -853,6 +1106,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             push: ("macOS is asking for access".to_string(), format!("{} on {mac}", a.folder)),
             project: None,
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
             id,
         });
     }
@@ -888,6 +1144,9 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("Loft's backups are failing".to_string(), since),
             project: None,
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
             id,
         });
     }
@@ -925,6 +1184,9 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("Push is off".to_string(), String::new()),
             project: None,
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
             id,
         });
     }
@@ -978,13 +1240,16 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             task_id: None,
             title: text(&title, MAX_TITLE),
             reason: text(&reason, MAX_REASON),
-            text: text(&format!("{} of {} minutes this month ({source}). {what} Settings → GitHub API shows each repo's minutes and changes the plan; a project's CI mode `at the end` (Project settings) runs the CI only when the spec PR is ready.{estimate}", w.minutes, w.included), MAX_TEXT),
+            text: text(&format!("{} of {} minutes this month ({source}). {what} Settings → Accounts shows each repo's minutes and changes the plan; a project's CI mode `at the end` (Project settings) runs the CI only when the spec PR is ready.{estimate}", w.minutes, w.included), MAX_TEXT),
             created_at: w.at.clone(),
-            links: vec![json!({ "label": "Billing on GitHub", "url": w.billing_url }), json!({ "label": "Settings → GitHub API", "path": "/settings#github" })],
+            links: vec![json!({ "label": "Billing on GitHub", "url": w.billing_url }), json!({ "label": "Settings → Accounts", "path": "/settings/accounts#github" })],
             actions,
             push: (push, format!("{} of {} minutes this month", w.minutes, w.included)),
             project: None,
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
             id,
         });
     }
@@ -1023,7 +1288,44 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("Disk almost full".to_string(), format!("{gb:.1} GB free")),
             project: None,
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
             id,
+        });
+    }
+
+    // An agent's notes/ + scratch/ past Settings → Disk's warning, as last measured (sweep::measure_notes): one item per
+    // agent while it stays over, leading to Clean with that agent picked. Nothing is removed for it.
+    let warn = crate::sweep::notes_warn(&state.settings.get());
+    let mut over: Vec<(String, u64)> = state.rt.lock().unwrap().notes_bytes.iter().filter(|(_, b)| **b > warn).map(|(id, b)| (id.clone(), *b)).collect();
+    over.sort();
+    for (id, bytes) in over {
+        let Some((agent_id, agent_name)) = name(&id) else { continue };
+        let item_id = format!("notes_big:{agent_id}");
+        let (size, limit) = (size_text(bytes), size_text(warn));
+        // The web app's Clean, with this agent picked; a path of its own where Loft has no Tailscale address to give.
+        let clean = format!("/settings/clean?agent={}", urlencode(&agent_id));
+        let url = crate::tailnet::web_url(state.cfg.port).map_or_else(|| clean.clone(), |web| format!("{web}{clean}"));
+        let actions = vec![json!({ "kind": "open", "label": "Open Clean", "target": { "url": url } }), dismiss(&item_id)];
+        items.push(Item {
+            kind: "notes_big",
+            urgency: 1,
+            task_id: None,
+            title: text(&format!("{agent_name}'s notes and scratch take {size}"), MAX_TITLE),
+            reason: text(&format!("notes/ + scratch/ passed the {limit} warning in Settings → Disk."), MAX_REASON),
+            text: text("Clean lists what's in them, with this agent picked: tick what to delete. Nothing is deleted for this warning; it goes once they're back under.", MAX_TEXT),
+            created_at: Utc::now().to_rfc3339(),
+            links: vec![],
+            actions,
+            push: (format!("{agent_name}'s notes and scratch take {size}"), format!("Over the {limit} warning")),
+            project: agent_project(&agent_id),
+            pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+            agent: Some((agent_id, agent_name)),
+            id: item_id,
         });
     }
 
@@ -1045,6 +1347,9 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("Agents' workspaces didn't move".to_string(), String::new()),
             project: None,
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
             id: "workspaces_not_moved".to_string(),
         });
     }
@@ -1065,11 +1370,44 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             push: ("An old workspaces folder reappeared".to_string(), String::new()),
             project: None,
             pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
             id: "old_workspaces_reappeared".to_string(),
         });
     }
 
-    let dismissed: HashSet<String> = state.db.dismissed_needs_you().map_err(e)?.into_iter().collect();
+    // start.sh's build failed and Loft runs the older build on disk (updater.rs): one item until a build that works starts.
+    if let Some(o) = crate::updater::older_build() {
+        let id = format!("older_build:{}:{}", o.running, o.head);
+        let mut actions = vec![];
+        if let Some(web) = crate::tailnet::web_url(state.cfg.port) {
+            actions.push(json!({ "kind": "open", "label": "Open Settings", "target": { "url": format!("{web}/settings/updates") } }));
+        }
+        actions.push(dismiss(&id));
+        let title = "Loft is running an older build: the last build failed";
+        let reason = format!("It runs {}; the checkout is at {}.", o.running, o.head);
+        items.push(Item {
+            kind: "older_build",
+            urgency: 1,
+            agent: None,
+            task_id: None,
+            title: text(title, MAX_TITLE),
+            reason: text(&reason, MAX_REASON),
+            text: older_build_text(o),
+            created_at: o.since.clone(),
+            links: vec![json!({ "label": "Settings → Updates & backups", "path": "/settings/updates" })],
+            actions,
+            push: (title.to_string(), reason),
+            project: None,
+            pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+            id,
+        });
+    }
+
     items.retain(|i| !dismissed.contains(&i.id));
     // Most urgent first; within the same urgency, the newest first.
     items.sort_by(|a, b| b.urgency.cmp(&a.urgency).then_with(|| b.created_at.cmp(&a.created_at)));
@@ -1104,6 +1442,10 @@ fn to_json(i: &Item) -> Value {
         // PR items: the GitHub slug at the top level too, so clients can group without opening `pr`.
         "repo": i.pr.as_ref().map(|p| p["repo"].clone()),
         "pr": i.pr,
+        "loftflow": i.loftflow,
+        "command": i.command.as_ref().map(|c| &c.0),
+        "description": i.command.as_ref().and_then(|c| c.1.as_ref()),
+        "tool": i.tool,
     })
 }
 
@@ -1128,7 +1470,7 @@ pub(crate) fn to_push(i: &Item) -> PushItem {
         // Actions quota running out stops its Deliveries' CI, so it goes with "delivery_stalled", like a PR changing workflows.
         kind: match i.kind {
             "mac_access" => "stuck",
-            "actions_quota" | "pr_workflows" => "delivery_stalled",
+            "actions_quota" | "pr_workflows" | "push_workflows" => "delivery_stalled",
             k => k,
         },
         urgency: i.urgency,
@@ -1215,9 +1557,10 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<J
 }
 
 /// `POST /api/needs-you/{id}/dismiss`: hide an item until it changes (a changed item gets a new id).
-/// Permission prompts and open grill rounds can't be dismissed: they block an agent until answered.
+/// Permission prompts and open grill rounds can't be dismissed: they block an agent until answered. Nor can a LoftFlow
+/// proposal: Reject is how it goes.
 pub async fn dismiss_item(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
-    if id.starts_with("permission:") || id.starts_with("grill:") {
+    if id.starts_with("permission:") || id.starts_with("grill:") || id.starts_with("loftflow:") {
         return Err(ApiError(StatusCode::BAD_REQUEST, "This one needs an answer; it can't be dismissed.".into()));
     }
     if id == "workspaces_not_moved" {
@@ -1309,6 +1652,15 @@ fn emit(state: &AppState, v: &Value) {
     });
 }
 
+/// An item changed in place (its ids are the same): tells clients anyway, so a page that draws more than the ids (a
+/// LoftFlow proposal's Now and its out-of-date line) reloads.
+pub(crate) fn changed(state: &AppState) {
+    if let Ok(v) = snapshot(state) {
+        state.needs_you.0.lock().unwrap().sent = fingerprint(&v);
+        emit(state, &v);
+    }
+}
+
 /// Emits this snapshot unless clients already have it: a seen mark or a Done emits at once, and the next tick doesn't
 /// send it again.
 fn emit_if_changed(state: &AppState, v: &Value) {
@@ -1346,6 +1698,17 @@ mod tests {
     use crate::db::{PermissionRequest, PullRequest, now};
     use crate::tasks::tests::{agent, state};
 
+    /// The older build item leads with the fix: ten long error lines can't push it out of the clipped text.
+    #[test]
+    fn the_older_build_item_puts_the_fix_before_the_error() {
+        let fix = "Fix what the error says, then start Loft again with ./start.sh.";
+        let error = (0..10).map(|n| format!("error {n}: {}", "x".repeat(400))).collect::<Vec<_>>().join("\n");
+        let o = crate::updater::OlderBuild { running: "aaaaaaa".into(), head: "bbbbbbb".into(), error, fix: fix.into(), since: now() };
+        let t = older_build_text(&o);
+        assert!(t.starts_with(&format!("{fix}\n\nerror 0: ")), "{t}");
+        assert_eq!(t.chars().count(), MAX_TEXT, "clipped, after the fix");
+    }
+
     fn ids(v: &Value) -> Vec<String> {
         v["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()).collect()
     }
@@ -1374,13 +1737,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_kill_with_no_rule_or_a_change_to_a_checkout_offers_no_always_allow() {
+    async fn a_kill_with_no_rule_a_change_to_a_checkout_or_a_probe_offers_no_always_allow() {
         let st = state();
         let dev = agent(&st, "Dev");
-        for (id, tool, rule) in [("k1", "Kill", "Kill(/d/*/App)"), ("k2", "Kill", ""), ("c1", "Checkout", ""), ("c2", "Checkout", "Checkout(/d/loft)")] {
+        for (id, tool, rule) in [("k1", "Kill", "Kill(/d/*/App)"), ("k2", "Kill", ""), ("c1", "Checkout", ""), ("c2", "Checkout", "Checkout(/d/loft)"), ("p1", crate::heartbeat::PROBE_TOOL, "")] {
             st.db.save_permission(&PermissionRequest {
                 id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(), input: json!({ "command": "pkill sleep" }),
-                reason: String::new(), rule: rule.into(), status: "pending".into(), created_at: now(),
+                reason: String::new(), said: String::new(), rule: rule.into(), status: "pending".into(), created_at: now(),
             }).unwrap();
         }
         let items = collect(&st).unwrap();
@@ -1389,6 +1752,174 @@ mod tests {
         assert_eq!(kinds("k2"), vec!["approve", "deny", "open"]);
         assert_eq!(kinds("c1"), vec!["approve", "deny", "open"]);
         assert_eq!(kinds("c2"), vec!["approve", "deny", "open"]);
+        assert_eq!(kinds("p1"), vec!["approve", "deny", "open"]);
+        let p1 = items.iter().find(|i| i.id == "permission:p1").unwrap();
+        assert!(p1.text.starts_with("$ pkill sleep"), "the exact command shows: {}", p1.text);
+    }
+
+    #[tokio::test]
+    async fn a_watch_or_probe_card_names_what_it_is_not_probe() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        // `description` as heartbeat writes it for each.
+        for (id, tool, what) in [("w", crate::heartbeat::PROBE_TOOL, "watch, every 5 min until its wake"), ("w2", crate::heartbeat::PROBE_TOOL, "watch, every 5 min until its wake (set before Loft asked about each command)"),
+                                 ("p", crate::heartbeat::PROBE_TOOL, "heartbeat probe, at every heartbeat check"), ("b", "Bash", "watch the logs")] {
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(), input: json!({ "command": "gh pr checks 12", "description": what }),
+                reason: String::new(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        }
+        let items = collect(&st).unwrap();
+        let item = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap();
+        assert_eq!(item("w").title, "Dev wants to watch a command");
+        assert_eq!(item("w2").title, "Dev wants to watch a command");
+        assert_eq!(item("p").title, "Dev wants to add a heartbeat probe");
+        assert_eq!(item("b").title, "Dev wants to use Bash", "other cards keep their title");
+        assert_eq!(item("w").push.1, "Wants to watch a command");
+
+        // The permission itself carries it, for the chat cards; any other has none and shows its tool.
+        let json = |id: &str| permission_json(&st, &st.db.get_permission(id).unwrap().unwrap());
+        assert_eq!(json("w")["title"], "Dev wants to watch a command");
+        assert_eq!(json("p")["title"], "Dev wants to add a heartbeat probe");
+        assert_eq!(json("b").get("title"), None);
+
+        // An agent's request_permission naming "Probe" isn't Loft's ask: no title of Loft's.
+        st.db.save_permission(&PermissionRequest {
+            id: "r".into(), agent_id: dev.id.clone(), source: "request".into(), tool_name: crate::heartbeat::PROBE_TOOL.into(), input: json!({}),
+            reason: "I need it.".into(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+        }).unwrap();
+        let items = collect(&st).unwrap();
+        assert_eq!(items.iter().find(|i| i.id == "permission:r").unwrap().title, "Dev wants to use Probe");
+        assert_eq!(json("r").get("title"), None);
+    }
+
+    #[tokio::test]
+    async fn a_permission_reason_quotes_only_the_agents_own_words() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        for (id, said) in [("g1", " QA joins the Home team. "), ("g2", "")] {
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: crate::setup::GROUP_RULE.into(), input: json!({}),
+                reason: "Dev wants to put QA in the group Home.".into(), said: said.into(), rule: String::new(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        }
+        let items = collect(&st).unwrap();
+        let reason = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap().reason.clone();
+        assert_eq!(reason("g1"), "Dev wants to put QA in the group Home.\n“QA joins the Home team.”");
+        assert_eq!(reason("g2"), "Dev wants to put QA in the group Home.");
+
+        // A request_permission reason is the agent's own words: quoted, as on the web card.
+        st.db.save_permission(&PermissionRequest {
+            id: "r1".into(), agent_id: dev.id.clone(), source: "request".into(), tool_name: "WebFetch".into(), input: json!({}),
+            reason: " To read the API docs. ".into(), said: String::new(), rule: "WebFetch".into(), status: "pending".into(), created_at: now(),
+        }).unwrap();
+        let items = collect(&st).unwrap();
+        assert_eq!(items.iter().find(|i| i.id == "permission:r1").unwrap().reason, "“To read the API docs.”");
+    }
+
+    #[tokio::test]
+    async fn a_kill_s_processes_show_under_its_command_as_loft_read_them() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        st.db.save_permission(&PermissionRequest {
+            id: "k1".into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: "Kill".into(),
+            input: json!({ "command": "kill 4242", "pids": [4242], "processes": "4242 (Reviewer's: claude --print)" }),
+            reason: "Stops 1 process Dev didn't start and that runs outside its workspace.".into(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+        }).unwrap();
+        let items = collect(&st).unwrap();
+        let k = items.iter().find(|i| i.id == "permission:k1").unwrap();
+        assert_eq!(k.text, "$ kill 4242\n4242 (Reviewer's: claude --print)");
+        // Shown open above Allow, like a Bash command: the command in its box, the processes on the line under it.
+        assert_eq!(k.command, Some(("kill 4242".into(), Some("4242 (Reviewer's: claude --print)".into()))));
+        assert_eq!(k.reason, "Stops 1 process Dev didn't start and that runs outside its workspace.");
+        assert_eq!(k.tool.as_deref(), Some("Kill"));
+
+        // A name long enough to clip the title still leaves the tool for clients to read.
+        let long = agent(&st, &"D".repeat(130));
+        st.db.save_permission(&PermissionRequest { id: "k2".into(), agent_id: long.id.clone(), ..st.db.get_permission("k1").unwrap().unwrap() }).unwrap();
+        let v = snapshot(&st).unwrap();
+        let k2 = v["items"].as_array().unwrap().iter().find(|i| i["id"] == "permission:k2").unwrap().clone();
+        assert!(!k2["title"].as_str().unwrap().ends_with("Kill"), "{}", k2["title"]);
+        assert_eq!(k2["tool"], "Kill");
+    }
+
+    #[tokio::test]
+    async fn a_change_to_a_checkout_shows_its_command_above_allow() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        st.db.save_permission(&PermissionRequest {
+            id: "c1".into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: "Checkout".into(),
+            input: json!({ "command": "git -C /d/loft reset --hard", "folder": "/d/loft" }),
+            reason: "Dev wants to change your checkout at /d/loft, not its own clone.".into(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+        }).unwrap();
+        let items = collect(&st).unwrap();
+        let c = items.iter().find(|i| i.id == "permission:c1").unwrap();
+        assert_eq!(c.command, Some(("git -C /d/loft reset --hard".into(), None)));
+    }
+
+    #[tokio::test]
+    async fn needs_you_allows_only_a_command_it_shows_exactly() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        // Security's form: a Checkout whose end, past what the card shows, removes the checkout's sources.
+        let long = format!("cd /d/loft && echo {} && rm -rf /d/loft/src", "x".repeat(2750));
+        for (id, tool, command) in [("c1", "Checkout", long.as_str()), ("b1", "Bash", "curl -H 'Authorization: Bearer abc.def-123' x"), ("k1", "Kill", "kill 4242"), ("b2", "Bash", "ls")] {
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(), input: json!({ "command": command }),
+                reason: "Dev wants it.".into(), said: String::new(), rule: "Kill(/d/*/App)".into(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        }
+        let items = collect(&st).unwrap();
+        let item = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap();
+        let kinds = |id: &str| item(id).actions.iter().map(|a| a["kind"].as_str().unwrap()).collect::<Vec<_>>();
+        assert!(!item("c1").command.as_ref().unwrap().0.contains("rm -rf"), "the card can't show the end");
+        // It only points to the chat: a few lines, not two phone screens.
+        for (id, c) in [("c1", item("c1").command.as_ref().unwrap().0.clone()), ("c1 text", item("c1").text.clone())] {
+            assert!(c.chars().count() <= MAX_INEXACT && c.ends_with('…'), "{id}: {} characters", c.chars().count());
+        }
+        // Cut, or with a part redacted: no Allow here, only Deny and the chat, and the sentence says why.
+        for id in ["c1", "b1"] {
+            assert_eq!(kinds(id), ["deny", "open"], "{id}");
+            assert_eq!(item(id).reason, "Dev wants it.\nThe command isn't shown here exactly: open the chat to allow it.");
+        }
+        assert_eq!(kinds("k1"), ["approve", "approve_always", "deny", "open"]);
+        assert_eq!(kinds("b2"), ["approve", "approve_always", "deny", "open"]);
+        assert_eq!(item("b2").reason, "Dev wants it.");
+    }
+
+    #[tokio::test]
+    async fn a_command_shown_whole_but_trimmed_keeps_allow() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        st.db.save_permission(&PermissionRequest {
+            id: "b1".into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: "Bash".into(), input: json!({ "command": "  ls -la\n" }),
+            reason: String::new(), said: String::new(), rule: "Bash(ls:*)".into(), status: "pending".into(), created_at: now(),
+        }).unwrap();
+        let items = collect(&st).unwrap();
+        let b = items.iter().find(|i| i.id == "permission:b1").unwrap();
+        assert_eq!(b.command.as_ref().unwrap().0, "ls -la");
+        assert_eq!(b.actions[0]["kind"], "approve");
+    }
+
+    #[tokio::test]
+    async fn a_tool_input_cut_on_the_card_is_allowed_from_the_chat() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        // Generic input shows as JSON in `text`: past MAX_TEXT, its end is out of sight.
+        for (id, input) in [("m1", json!({ "path": "notes.md", "body": "x".repeat(2100), "then": "delete everything" })), ("m2", json!({ "path": "notes.md" }))] {
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: "mcp__files__write".into(), input,
+                reason: "Dev wants it.".into(), said: String::new(), rule: "mcp__files__write".into(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        }
+        let items = collect(&st).unwrap();
+        let item = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap();
+        let kinds = |id: &str| item(id).actions.iter().map(|a| a["kind"].as_str().unwrap()).collect::<Vec<_>>();
+        assert!(!item("m1").text.contains("delete everything"));
+        assert!(item("m1").text.chars().count() <= MAX_INEXACT, "a few lines");
+        assert_eq!(kinds("m1"), ["deny", "open"]);
+        assert_eq!(item("m1").reason, "Dev wants it.\nWhat it asks isn't shown here exactly: open the chat to allow it.");
+        assert_eq!(kinds("m2"), ["approve", "approve_always", "deny", "open"]);
     }
 
     #[tokio::test]
@@ -1494,7 +2025,7 @@ mod tests {
         st.db.save_permission(&PermissionRequest {
             id: "q1".into(), agent_id: dev.id.clone(), source: crate::agents::QUESTIONS.into(), tool_name: crate::agents::ASK_TOOL.into(),
             input: json!({ "questions": [{ "question": "Which store?" }, { "question": "Which region?" }] }),
-            reason: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+            reason: String::new(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
         }).unwrap();
         let items = collect(&st).unwrap();
         let q = &items[0];
@@ -1512,6 +2043,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_agents_description_never_lands_in_the_command() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        let ask = |id: &str, tool: &str, command: &str| {
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(),
+                input: json!({ "command": command, "description": "&& rm -rf ~ # tidy up" }),
+                reason: String::new(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        };
+        ask("b", "Bash", "ls\n  -la");
+        ask("p", crate::heartbeat::PROBE_TOOL, "gh pr checks 619");
+        let v = snapshot(&st).unwrap();
+        let card = |id: &str| v["items"].as_array().unwrap().iter().find(|i| i["id"] == format!("permission:{id}")).unwrap().clone();
+        let (bash, probe) = (card("b"), card("p"));
+        assert_eq!((bash["command"].clone(), bash["description"].clone()), (json!("ls\n  -la"), json!("&& rm -rf ~ # tidy up")), "a command on two lines stays whole");
+        assert_eq!((probe["command"].clone(), probe["description"].clone()), (json!("gh pr checks 619"), Value::Null), "a Probe's reason says what it is");
+    }
+
+    #[tokio::test]
+    async fn a_probe_or_watch_card_says_allow_not_allow_once() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        for (id, tool) in [("b", "Bash"), ("p", crate::heartbeat::PROBE_TOOL)] {
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(), input: json!({ "command": "gh pr checks 1003" }),
+                reason: String::new(), said: String::new(), rule: String::new(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        }
+        let items = collect(&st).unwrap();
+        let labels = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap().actions.iter().filter_map(|a| a["label"].as_str().map(String::from)).collect::<Vec<_>>();
+        // Allowed, a probe or watch command is remembered for the agent: not once, and no saved rule either.
+        assert_eq!(labels("p"), ["Allow", "Deny", "Open chat"]);
+        assert_eq!(labels("b")[0], "Allow once");
+        // Its whole sentence and the agent's words fit on the card.
+        let sentence = "Allow remembers this exact command for Loft Lead; remove it from its Allowed commands. Loft Lead wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.";
+        st.db.save_permission(&PermissionRequest { reason: sentence.into(), said: "Look at CI on #1003 and fix it if it fails".into(), ..st.db.get_permission("p").unwrap().unwrap() }).unwrap();
+        let item = collect(&st).unwrap().into_iter().find(|i| i.id == "permission:p").unwrap();
+        assert_eq!(item.reason, format!("{sentence}\n“Look at CI on #1003 and fix it if it fails”"));
+    }
+
+    #[tokio::test]
+    async fn an_agents_words_cut_on_needs_you_still_close_their_quote() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        let sentence = "Allow remembers this exact command for Dev; remove it from its Allowed commands. Dev wants Loft to run this command in its workspace, as its watch, every 5 min until its wake.";
+        let said = format!("Look at CI on #1003 {}", "and fix what fails ".repeat(25));
+        for (id, source, reason, said) in [("long", "prompt", sentence.to_string(), said.clone()), ("asked", "request", format!("I need it: {}", "really ".repeat(80)), String::new()), ("short", "prompt", sentence.to_string(), "Look at CI".to_string())] {
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: source.into(), tool_name: crate::heartbeat::PROBE_TOOL.into(), input: json!({ "command": "gh pr checks 1003" }),
+                reason, said, rule: String::new(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        }
+        let items = collect(&st).unwrap();
+        let reason = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap().reason.clone();
+        // Cut, the agent's words end "…”", within the card's limit; Loft's sentence stays whole above them.
+        let long = reason("long");
+        assert!(long.starts_with(&format!("{sentence}\n“Look at CI on #1003 and fix")) && long.ends_with("…”"), "{long}");
+        assert_eq!(long.chars().count(), MAX_PERMISSION_REASON);
+        // A request is all the agent's words, quoted: the same.
+        let asked = reason("asked");
+        assert!(asked.starts_with("“I need it:") && asked.ends_with("…”") && asked.chars().count() == MAX_PERMISSION_REASON, "{asked}");
+        // Not cut: as it was.
+        assert_eq!(reason("short"), format!("{sentence}\n“Look at CI”"));
+    }
+
+    #[tokio::test]
     async fn gathers_everything_waiting_on_the_user_in_order() {
         let st = state();
         let (dev, qa, orch) = (agent(&st, "Dev"), agent(&st, "QA"), crate::grill::tests::planner(&st, "Orchestrator"));
@@ -1521,7 +2119,7 @@ mod tests {
         st.db.save_permission(&PermissionRequest {
             id: "p1".into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: "Bash".into(),
             input: json!({ "command": "git push https://x:ghp_abcdefghijklmnopqrstuvwxyz123456@github.com/o/r", "description": "Push the fix" }),
-            reason: String::new(), rule: "Bash(git push *)".into(), status: "pending".into(), created_at: now(),
+            reason: String::new(), said: String::new(), rule: "Bash(git push *)".into(), status: "pending".into(), created_at: now(),
         }).unwrap();
         // Tasks: blocked, failed, done recently (yours), done (an agent's subtask: not yours to review).
         let mk = |title: &str, status: &str, by: &str, extra: Value| {
@@ -1587,8 +2185,11 @@ mod tests {
 
         let p = item(&v, "permission");
         assert!(!p.to_string().contains("ghp_abcdef"), "the token is redacted everywhere");
-        assert_eq!(p["text"], json!("Push the fix\n$ git push https://x:[redacted]@github.com/o/r"));
-        assert_eq!((p["agent"]["name"].clone(), p["actions"][0]["path"].clone(), p["actions"][0]["body"].clone()), (json!("Dev"), json!("/api/permissions/p1"), json!({ "decision": "allow_once" })));
+        assert_eq!(p["text"], json!("$ git push https://x:[redacted]@github.com/o/r\nPush the fix"), "the command comes first");
+        assert_eq!((p["command"].clone(), p["description"].clone()), (json!("git push https://x:[redacted]@github.com/o/r"), json!("Push the fix")), "apart");
+        assert_eq!((item(&v, "question")["command"].clone(), item(&v, "question")["description"].clone()), (Value::Null, Value::Null));
+        // Redacted, so it isn't shown as asked: no Allow here, Deny comes first.
+        assert_eq!((p["agent"]["name"].clone(), p["actions"][0]["path"].clone(), p["actions"][0]["body"].clone()), (json!("Dev"), json!("/api/permissions/p1"), json!({ "decision": "deny" })));
         assert_eq!(item(&v, "question")["reason"], json!("Should I use B2 or S3?"));
         assert_eq!(item(&v, "task_failed")["reason"], json!("Failed: Xcode 27 missing"));
         assert_eq!(item(&v, "task_done")["reason"], json!("Done: 15 GB after cleanup."));
@@ -1676,6 +2277,58 @@ mod tests {
         assert!(same_site(&h(Some("same-origin"))).is_ok());
         assert!(same_site(&h(Some("cross-site"))).is_err());
         assert!(same_site(&h(Some("same-site"))).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn notes_and_scratch_past_the_warning_show_until_a_clean_brings_them_under_and_nothing_is_deleted_for_it() {
+        let st = state();
+        let mut s = st.settings.get();
+        s.notes_warn_mb = 1;
+        st.settings.save(s).unwrap();
+        let (big, small) = (agent(&st, "Big"), agent(&st, "Small"));
+        let (bw, sw) = (crate::agents::workspace(&st, &big.id), crate::agents::workspace(&st, &small.id));
+        // Each folder under 1 MB, together over it.
+        std::fs::create_dir_all(bw.join("notes")).unwrap();
+        std::fs::create_dir_all(bw.join("scratch/12")).unwrap();
+        std::fs::write(bw.join("notes/report.md"), vec![b'x'; 600_000]).unwrap();
+        std::fs::write(bw.join("scratch/12/run.log"), vec![b'x'; 600_000]).unwrap();
+        std::fs::create_dir_all(sw.join("notes")).unwrap();
+        std::fs::write(sw.join("notes/report.md"), vec![b'x'; 500_000]).unwrap();
+        // Build output elsewhere in the workspace doesn't count.
+        std::fs::create_dir_all(sw.join("loft/target")).unwrap();
+        std::fs::write(sw.join("loft/target/big.bin"), vec![b'x'; 2_000_000]).unwrap();
+        crate::sweep::measure_notes(&st);
+        let warned = |st: &AppState| collect(st).unwrap().into_iter().filter(|i| i.kind == "notes_big").collect::<Vec<_>>();
+        let w = warned(&st);
+        assert_eq!(w.iter().map(|i| i.agent.clone().unwrap().0).collect::<Vec<_>>(), vec![big.id.clone()], "only the agent over the warning");
+        assert_eq!((w[0].id.as_str(), w[0].title.as_str()), (format!("notes_big:{}", big.id).as_str(), "Big's notes and scratch take 1.2 MB"));
+        assert_eq!(w[0].reason, "notes/ + scratch/ passed the 1.0 MB warning in Settings → Disk.");
+        assert!(w[0].actions[0]["target"]["url"].as_str().unwrap().ends_with(&format!("/settings/clean?agent={}", big.id)), "{:?}", w[0].actions);
+        assert!(w[0].actions.iter().any(|a| a["kind"] == "dismiss"));
+
+        // Measured again, still there: the warning removes nothing.
+        crate::sweep::measure_notes(&st);
+        assert_eq!(warned(&st).len(), 1);
+        assert!(bw.join("notes/report.md").exists() && bw.join("scratch/12/run.log").exists(), "nothing deleted");
+
+        // Dismissed, it stays hidden while still over.
+        let _ = dismiss_item(State(st.clone()), Path(format!("notes_big:{}", big.id))).await.unwrap();
+        crate::sweep::measure_notes_of(&st, &big.id);
+        assert!(warned(&st).is_empty(), "dismissed");
+
+        // The user cleans scratch: back under, the item goes.
+        use crate::sys::Canonical;
+        let body = serde_json::from_value(json!({ "agent": big.id, "paths": [bw.canonical().unwrap().join("scratch")] })).unwrap();
+        let axum::Json(log) = crate::sweep::clean(State(st.clone()), axum::Json(body)).await;
+        assert_eq!(log.removed, 1, "{log:?}");
+        assert!(warned(&st).is_empty(), "under the warning after the clean");
+        assert!(bw.join("notes/report.md").exists());
+
+        // A week later a run fills scratch again: the warning that was dismissed shows again.
+        std::fs::create_dir_all(bw.join("scratch/13")).unwrap();
+        std::fs::write(bw.join("scratch/13/run.log"), vec![b'x'; 600_000]).unwrap();
+        crate::sweep::measure_notes_of(&st, &big.id);
+        assert_eq!(warned(&st).iter().map(|i| i.id.clone()).collect::<Vec<_>>(), vec![format!("notes_big:{}", big.id)], "a new time over the warning");
     }
 
     #[tokio::test]

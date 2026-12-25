@@ -27,10 +27,10 @@ const msg = (id: number, role: string, meta: object | null = null) =>
   ({ id, agent_id: "dev", role, kind: "text", content: `message ${id}`, meta, created_at: "2026-11-23T14:05:00Z" });
 const noop = () => {};
 
-function row(m: object) {
+function row(m: object, agent: object = dev) {
   const div = document.body.appendChild(document.createElement("div"));
   const root = createRoot(div);
-  act(() => root.render(h(MemoryRouter, null, h(MessageRow, { m, agent: dev, agents: [dev, lead], grill: null, onClearWith: async () => {}, onReply: noop, onCopy: noop, onJump: noop }))));
+  act(() => root.render(h(MemoryRouter, null, h(MessageRow, { m, agent, agents: [agent, lead], grill: null, onClearWith: async () => {}, onReply: noop, onCopy: noop, onJump: noop }))));
   const buttons = [...div.querySelectorAll("button")];
   const footer = div.querySelector("time")!.parentElement!;
   return { div, footer, labels: buttons.map((b) => b.getAttribute("aria-label") ?? b.textContent!.trim()), inFooter: buttons.every((b) => footer.contains(b)) };
@@ -69,6 +69,12 @@ test("your own queued message shows the mark, Cancel and Send now in its footer"
   assert.deepEqual(r.labels, ["Cancel this queued message", "Send now", "Save this message", "Reply to your message"]);
   assert.equal(r.inFooter, true);
   assert.match(r.footer.textContent!, /^\s*Queued until this run ends Cancel Send now.*Reply$/);
+});
+
+test("a message held for Loft's restart says so, with Cancel and no Send now (#1131)", () => {
+  const r = row(msg(6, "user"), { ...dev, held_messages: [6] });
+  assert.deepEqual(r.labels, ["Cancel this queued message", "Save this message", "Reply to your message"]);
+  assert.match(r.footer.textContent!, /^\s*Waits for Loft to restart into its update Cancel.*Reply$/);
 });
 
 test("your own cancelled message is struck through, offers Copy to box and no Reply", () => {

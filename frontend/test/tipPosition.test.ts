@@ -30,3 +30,16 @@ test("it never leaves the bottom edge", () => {
 test("a tooltip wider than the screen starts at the left margin", () => {
   assert.equal(tipPosition(mark(495, 400), { width: 1200, height: 30 }, VIEW).left, 8);
 });
+
+test("below: a help popover sits centered under its button", () => {
+  assert.deepEqual(tipPosition(mark(495, 400), TIP, VIEW, 8, 8, true), { left: 400, top: 418 });
+});
+
+test("below: with no room under the button it flips above it", () => {
+  assert.deepEqual(tipPosition(mark(495, 770), TIP, VIEW, 8, 8, true), { left: 400, top: 732 });
+});
+
+test("below: at phone width it stays on screen", () => {
+  const phone = { width: 375, height: 700 };
+  assert.deepEqual(tipPosition(mark(360, 100), { width: 359, height: 120 }, phone, 8, 8, true), { left: 8, top: 118 });
+});

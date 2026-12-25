@@ -34,6 +34,13 @@ public enum AgentHeader {
         return q.allSatisfy { $0.days.isEmpty }
     }
 
+    /// When it next wakes on its own: the earliest of the heartbeat and the wakes it set and left on (the web's
+    /// Upcoming). Nil with the heartbeat off, which holds its own wakes too.
+    public static func nextWakeAt(_ a: Agent) -> Date? {
+        guard (a.intervalMinutes ?? 0) > 0 else { return nil }
+        return ([a.nextRunAt] + (a.wakes ?? []).filter { $0.enabled != false }.map(\.at)).compactMap { $0 }.min()
+    }
+
     /// "09:00" today, "Tomorrow 09:00", "Mon 09:00" within the week, "4 Dec 22:00" later or past: a wake-up time that names its day.
     public static func nextWake(_ date: Date, now: Date = Date(), calendar: Calendar = .current, locale: Locale = .current) -> String {
         // 24-hour "09:00", like the working hours beside it.

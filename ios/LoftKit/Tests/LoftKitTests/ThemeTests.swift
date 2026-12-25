@@ -36,8 +36,8 @@ final class ThemeTests: XCTestCase {
         XCTAssertEqual(AgentState.waitingApproval.color, Theme.attention)
         XCTAssertEqual(AgentState.failed.color, Theme.failure)
         XCTAssertEqual(AgentState.idle.color, Theme.neutral)
-        // The Mac takes the web's good, warn and bad (the iPhone keeps 4CD185, FFB840, FF6B66).
-        XCTAssertEqual(hex(Theme.working, .aqua), "7FD99A")
+        // The Mac takes the web's good, warn and bad (the iPhone shares the mint good, keeps FFB840 and FF6B66).
+        XCTAssertEqual(hex(Theme.working, .aqua), "5FD4B8")
         XCTAssertEqual(hex(Theme.attention, .aqua), "F2C46D")
         XCTAssertEqual(hex(Theme.failure, .aqua), "F27D6D")
     }
@@ -49,7 +49,7 @@ final class ThemeTests: XCTestCase {
         XCTAssertEqual(hex(WebTheme.raised, .darkAqua), "17191C")
         XCTAssertEqual(hex(WebTheme.fg, .darkAqua), "ECEAE4")
         XCTAssertEqual(hex(WebTheme.fg2, .darkAqua), "A9A8A3")
-        XCTAssertEqual(hex(WebTheme.fg3, .darkAqua), "6E6E6B")
+        XCTAssertEqual(hex(WebTheme.fg3, .darkAqua), "85857F")
     }
 
     func testLightModeInvertsTheSurfacesAndText() {
@@ -100,5 +100,41 @@ final class ThemeTests: XCTestCase {
             XCTAssertEqual(hex(red, .darkAqua), hex(Theme.failure, .darkAqua))
         }
         XCTAssertLessThan(contrastOnWhite(Theme.failure), 4.5, "the bright red is why")
+    }
+
+    func testWorkingTextIsReadableOnWhiteAndUnchangedInDark() {
+        XCTAssertGreaterThanOrEqual(contrastOnWhite(Theme.workingInk), 4.5)
+        XCTAssertEqual(hex(Theme.workingInk, .darkAqua), hex(Theme.working, .darkAqua))
+        XCTAssertLessThan(contrastOnWhite(Theme.working), 4.5, "the bright mint is why")
+    }
+
+    func testAmberAndRedTextIsReadableOnWhiteAndUnchangedInDark() {
+        XCTAssertGreaterThanOrEqual(contrastOnWhite(Theme.attentionInk), 4.5)
+        XCTAssertGreaterThanOrEqual(contrastOnWhite(Theme.failureInk), 4.5)
+        XCTAssertEqual(hex(Theme.attentionInk, .darkAqua), hex(Theme.attention, .darkAqua))
+        XCTAssertEqual(hex(Theme.failureInk, .darkAqua), hex(Theme.failure, .darkAqua))
+    }
+
+    /// By resolved value, not Color equality, which a dynamic colour may not keep.
+    func testEachStateTakesItsInkForText() {
+        let inks = [(AgentState.working.ink, "1A7563"), (AgentState.waitingApproval.ink, "995C00"), (AgentState.failed.ink, "C22E29"),
+                    (TaskState.inProgress.ink, "1A7563"), (TaskState.blocked.ink, "995C00"), (TaskState.waitingApproval.ink, "995C00"),
+                    (TaskState.failed.ink, "C22E29"), (TaskState.done.ink, "1A7563")]
+        for (ink, light) in inks {
+            XCTAssertEqual(hex(ink, .aqua), light)
+            XCTAssertGreaterThanOrEqual(contrastOnWhite(ink), 4.5)
+        }
+        XCTAssertEqual(hex(AgentState.working.ink, .darkAqua), hex(AgentState.working.color, .darkAqua))
+        XCTAssertEqual(hex(AgentState.failed.ink, .darkAqua), hex(AgentState.failed.color, .darkAqua))
+    }
+
+    /// Done is the web's `good` mint, never the accent, which DESIGN.md keeps off status (#945).
+    func testDoneIsTheWebsGoodNotTheAccent() {
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            XCTAssertEqual(hex(TaskState.done.color, appearance), hex(Theme.working, appearance))
+            XCTAssertNotEqual(hex(TaskState.done.color, appearance), hex(Theme.accent, appearance))
+            XCTAssertNotEqual(hex(TaskState.done.ink, appearance), hex(Theme.accent, appearance))
+        }
+        XCTAssertEqual(hex(TaskState.done.ink, .darkAqua), "5FD4B8")
     }
 }

@@ -184,6 +184,7 @@ pub(super) fn taskkill(args: &[String], procs: &[Named], caller_side: &HashSet<i
                 None => return error(1, "Invalid syntax. Value expected for '/PID'.".into()),
             },
             "IM" => match it.next() {
+                Some(v) if v.chars().count() > MAX_IMAGE => return error(1, format!("Invalid argument - '/IM': an image name is at most {MAX_IMAGE} characters.")),
                 Some(v) => images.push(v.clone()),
                 None => return error(1, "Invalid syntax. Value expected for '/IM'.".into()),
             },
@@ -242,14 +243,29 @@ fn same_name(name: &str, wanted: &str) -> bool {
     program_name(name) == program_name(wanted)
 }
 
+/// The longest image name `taskkill /IM` takes: Windows' longest path.
+const MAX_IMAGE: usize = 260;
+
 /// taskkill's `/IM`: `*` matches any run of characters, whatever their case; without `.exe` the name matches too.
 fn wildcard(pattern: &str, name: &str) -> bool {
+    /// In one pass with one way back, to just after the last `*`: never more than pattern × name steps, however many
+    /// `*` the pattern has.
     fn glob(p: &[char], s: &[char]) -> bool {
-        match p.split_first() {
-            None => s.is_empty(),
-            Some(('*', rest)) => (0..=s.len()).any(|i| glob(rest, &s[i..])),
-            Some((c, rest)) => s.first() == Some(c) && glob(rest, &s[1..]),
+        let (mut pi, mut si, mut back) = (0, 0, None);
+        while si < s.len() {
+            match p.get(pi) {
+                Some('*') => {
+                    back = Some((pi + 1, si));
+                    pi += 1;
+                }
+                Some(c) if *c == s[si] => (pi, si) = (pi + 1, si + 1),
+                _ => match back {
+                    Some((bp, bs)) => (pi, si, back) = (bp, bs + 1, Some((bp, bs + 1))),
+                    None => return false,
+                },
+            }
         }
+        p[pi..].iter().all(|c| *c == '*')
     }
     let (p, n): (Vec<char>, Vec<char>) = (pattern.to_lowercase().chars().collect(), name.to_lowercase().chars().collect());
     let bare: Vec<char> = program_name(name).chars().collect();
@@ -437,5 +453,24 @@ mod tests {
         assert!(wildcard("node.exe", "Node.EXE") && wildcard("node", "node.exe") && wildcard("*.exe", "a.exe") && wildcard("no*", "node.exe"));
         assert!(!wildcard("node", "nodemon.exe") && !wildcard("*.dll", "a.exe"));
         assert!(same_name("node.exe", "NODE") && !same_name("node.exe", "nod"));
+        assert!(wildcard("*", "") && wildcard("n*d*.exe", "node.exe") && wildcard("*od*", "node.exe") && !wildcard("n*x", "node.exe"));
+    }
+
+    #[test]
+    fn a_wildcard_with_many_stars_matches_in_time() {
+        // `*a*a…*a*b` against a name of `a`s tries every split of the name, one call per split, without a bound.
+        let pattern = format!("{}b", "*a".repeat(25));
+        let name = format!("{}.exe", "a".repeat(60));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(wildcard(&pattern, &name)).unwrap());
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)), Ok(false));
+    }
+
+    #[test]
+    fn taskkill_refuses_an_image_name_longer_than_a_path() {
+        let long = "*".repeat(MAX_IMAGE + 1);
+        let out = done(taskkill(&args(&["/IM", &long]), &procs(), &caller()));
+        assert!(out.stderr.contains("at most 260 characters"), "{}", out.stderr);
+        assert!(!matches!(taskkill(&args(&["/IM", &"*".repeat(MAX_IMAGE)]), &procs(), &caller()), Plan::Done(_)));
     }
 }

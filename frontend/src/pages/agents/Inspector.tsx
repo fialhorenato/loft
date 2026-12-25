@@ -1,26 +1,27 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link } from "react-router";
 import { canEditShared, memberLabel, refreshOrg, useOrg } from "../../lib/org";
 import {
-  Brain, ChevronRight, Code2, Copy, File, Folder, FolderGit2, Paintbrush, Plus, Save, Server, Shield, SlidersHorizontal, Terminal, Trash2, X,
+  Bot, Brain, Code2, Copy, Download, File, Folder, FolderGit2, Paintbrush, Plus, Save, Server, Shield, SlidersHorizontal, Terminal, Trash2, X,
 } from "lucide-react";
-import { api, ROLES, type Agent, type FileEntry, type Memory, type PermissionRequest } from "../../lib/api";
-import { useServerEvents, type ServerEvent } from "../../lib/events";
+import { api, ROLES, type Agent, type FileEntry, type PermissionRequest } from "../../lib/api";
 import { pendingClick, redrawBusy, redrawClick, type RedrawClick } from "../../lib/redraw";
 import { cx, fmtBytes } from "../../lib/format";
-import { relTime } from "../../lib/time";
 import { Sticker } from "../../components/Sticker";
 import { PermissionCard } from "./PermissionCard";
 import { GroupInput, ProjectsField } from "./ProjectsField";
 import { projectsOf, withTyped } from "../../lib/team";
 import { FRESH_CONTEXT } from "../../lib/newAgent";
-import { QuietHours } from "./QuietHours";
+import { agentFile, agentFileName } from "../../lib/agentFile";
+import { AutonomyTab } from "./AutonomyTab";
+import { MemoryTab } from "./MemoryTab";
 import { CommandsPanel } from "./CommandsPanel";
 import { ActionButton, DANGER } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
 import { Tip } from "../../components/HoverTip";
 import { errorText, useAction } from "../../lib/useAction";
 
-type Tab = "config" | "permissions" | "memory" | "commands" | "workspace";
+type Tab = "config" | "autonomy" | "permissions" | "memory" | "commands" | "workspace";
 
 export const MODELS = [
   { value: "sonnet", label: "Sonnet · balanced" },
@@ -55,11 +56,12 @@ const MCP_TEMPLATES: Record<string, unknown> = {
   filesystem: { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "~/projects"] },
 };
 
-export function Inspector({ agent, groups, projects, perms, onCleared }: { agent: Agent; groups: string[]; projects: string[]; perms: PermissionRequest[]; onCleared: () => void }) {
+export function Inspector({ agent, groups, projects, perms, lastOfTeam, onCleared }: { agent: Agent; groups: string[]; projects: string[]; perms: PermissionRequest[]; lastOfTeam: boolean; onCleared: () => void }) {
   const [tab, setTab] = useState<Tab>("config");
   const pending = perms.filter((p) => p.status === "pending").length;
   const tabs: { id: Tab; label: string; icon: React.ReactNode; badge?: number }[] = [
     { id: "config", label: "Config", icon: <SlidersHorizontal className="size-3.5" /> },
+    { id: "autonomy", label: "Autonomy", icon: <Bot className="size-3.5" /> },
     { id: "permissions", label: "Access", icon: <Shield className="size-3.5" />, badge: pending },
     { id: "memory", label: "Memory", icon: <Brain className="size-3.5" /> },
     { id: "commands", label: "Commands", icon: <Terminal className="size-3.5" /> },
@@ -67,30 +69,37 @@ export function Inspector({ agent, groups, projects, perms, onCleared }: { agent
   ];
   return (
     <div className="flex h-full flex-col">
-      <div className="flex gap-1 border-b border-line px-3 py-2.5">
+      {/* On a phone the tabs are icons spread with no gap, the badge on its icon, so all six fit at 320px in every state.
+          They spread below md, where hit-44 turns on, so up to 767px their 44px boxes don't reach into each other. */}
+      <div role="tablist" className="flex gap-1 border-b border-line px-3 py-2.5 max-md:justify-between max-md:gap-0 max-md:px-1.5">
         {tabs.map((t, i) => (
           // The last tabs' tooltips open leftwards, so they stay inside the panel.
-          <Tip key={t.id} name={t.label} left={i < 3}>
+          <Tip key={t.id} name={t.label} left={i < 4}>
             <button
               onClick={() => setTab(t.id)}
-              aria-label={t.label}
+              role="tab"
+              aria-selected={tab === t.id}
+              // The badge is only colour and a number, so its count is in the name too.
+              aria-label={t.badge ? `${t.label}, ${t.badge} pending` : t.label}
+              // hit-44: the tabs are 22px tall, and below md they sit over 44px apart, so the boxes don't touch.
               className={cx(
-                "relative flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12.5px] transition",
+                "hit-44 flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12.5px] transition",
                 tab === t.id ? "bg-white/[0.08] text-fg" : "text-fg-3 hover:text-fg",
               )}
             >
               {t.icon}
-              {/* Only the open tab keeps its name: five names don't fit the panel. */}
-              {tab === t.id && t.label}
-              {!!t.badge && <span className="ml-0.5 rounded-full bg-warn px-1.5 font-mono text-[10px] text-ink-950">{t.badge}</span>}
+              {/* Only the open tab keeps its name: five names don't fit the panel, and on a phone none does. */}
+              {tab === t.id && <span className="max-sm:hidden">{t.label}</span>}
+              {!!t.badge && <span className="ml-0.5 rounded-full bg-warn px-1.5 font-mono text-[10px] text-ink-950 max-sm:absolute max-sm:-right-0.5 max-sm:-top-1 max-sm:ml-0 max-sm:px-1 max-sm:text-[9px]">{t.badge}</span>}
             </button>
           </Tip>
         ))}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {tab === "config" && <ConfigTab key={agent.id} agent={agent} groups={groups} projects={projects} onCleared={onCleared} />}
+        {tab === "config" && <ConfigTab key={agent.id} agent={agent} groups={groups} projects={projects} lastOfTeam={lastOfTeam} onCleared={onCleared} />}
+        {tab === "autonomy" && <AutonomyTab key={agent.id} agent={agent} />}
         {tab === "permissions" && <AccessTab agent={agent} perms={perms} />}
-        {tab === "memory" && <MemoryTab agent={agent} />}
+        {tab === "memory" && <MemoryTab key={agent.id} agent={agent} />}
         {tab === "commands" && <CommandsPanel agent={agent} />}
         {tab === "workspace" && <FilesTab agent={agent} />}
       </div>
@@ -122,13 +131,13 @@ export const FRESH_CONTEXT_HINT =
   "Before Delivery starts it on a new ticket, Loft clears its context like Clear context does: always, or with Above 80k (the smart zone) or a higher threshold only once its context reaches it. Long-term memory carries over, /resume brings the old session back, and review rounds of the same ticket keep their context.";
 
 
-type Draft = { group: string; projects: string[] } & Pick<Agent, "name" | "personality" | "prompt" | "model" | "effort" | "subagent_model" | "max_subagents" | "role" | "fresh_context" | "interval_minutes" | "quiet_hours" | "permission_mode">;
+type Draft = { group: string; projects: string[] } & Pick<Agent, "name" | "personality" | "prompt" | "model" | "effort" | "subagent_model" | "max_subagents" | "role" | "fresh_context" | "permission_mode">;
 
-function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; groups: string[]; projects: string[]; onCleared: () => void }) {
+function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: Agent; groups: string[]; projects: string[]; lastOfTeam: boolean; onCleared: () => void }) {
   const initial = useMemo<Draft>(
     () => ({
       name: agent.name, group: agent.group ?? "", projects: projectsOf(agent), personality: agent.personality, prompt: agent.prompt,
-      model: agent.model, effort: agent.effort, subagent_model: agent.subagent_model ?? "", max_subagents: agent.max_subagents ?? null, role: agent.role || "custom", fresh_context: agent.fresh_context ?? "above_80k", interval_minutes: agent.interval_minutes, quiet_hours: agent.quiet_hours ?? [], permission_mode: agent.permission_mode,
+      model: agent.model, effort: agent.effort, subagent_model: agent.subagent_model ?? "", max_subagents: agent.max_subagents ?? null, role: agent.role || "custom", fresh_context: agent.fresh_context ?? "above_80k", permission_mode: agent.permission_mode,
     }),
     [agent],
   );
@@ -154,7 +163,6 @@ function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; group
   const dirty = (Object.keys(initial) as (keyof Draft)[]).some((k) => JSON.stringify(initial[k]) !== JSON.stringify(draft[k]));
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setDraft((d) => ({ ...d, [k]: v }));
   const discard = () => (setDraft(initial), setTyped(""));
-  const customInterval = !INTERVALS.some((i) => i.value === draft.interval_minutes);
   const team = draft.group.trim();
 
   const save = () => {
@@ -271,28 +279,6 @@ function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; group
         </Field>
       )}
 
-      <Field label="Autonomy" hint="How often it wakes up on its own to work on its standing instructions.">
-        <div className="flex gap-2">
-          <select
-            className="input"
-            value={customInterval ? "custom" : draft.interval_minutes}
-            onChange={(e) => set("interval_minutes", e.target.value === "custom" ? 30 : Number(e.target.value))}
-          >
-            {INTERVALS.map((i) => <option key={i.value} value={i.value}>{i.label}</option>)}
-            <option value="custom">Custom…</option>
-          </select>
-          {customInterval && (
-            <div className="relative w-32 shrink-0">
-              <input type="number" min={1} className="input pr-10" value={draft.interval_minutes} onChange={(e) => set("interval_minutes", Math.max(1, Number(e.target.value)))} />
-              <span className="absolute right-3 top-1/2 -translate-y-1/2 font-mono text-[11px] text-fg-3">min</span>
-            </div>
-          )}
-        </div>
-      </Field>
-      {draft.interval_minutes > 0 && (
-        <QuietHours value={draft.quiet_hours} onChange={(v) => set("quiet_hours", v)} interval={draft.interval_minutes} />
-      )}
-
       <Field label="Permission mode">
         <div className="grid grid-cols-2 gap-2">
           {PERMISSION_MODES.map((m) => (
@@ -313,7 +299,20 @@ function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; group
         </div>
       </Field>
 
-      <div className="sticky bottom-0 -mx-5 flex flex-wrap items-center gap-2 border-t border-line bg-ink-900/95 px-5 py-3 backdrop-blur">
+      <WorkspaceSize id={agent.id} />
+
+      <div className="space-y-1.5">
+        <div className="eyebrow">Export</div>
+        <button className="btn" onClick={() => exportAgent(agent)}>
+          <Download className="size-3.5" /> Export agent
+        </button>
+        <p className="text-[11.5px] text-fg-3">Its definition only: no memories, chat, files, projects or permissions.</p>
+      </div>
+
+      <DangerZone agent={agent} lastOfTeam={lastOfTeam} onCleared={onCleared} />
+
+      {/* Last, so it is the panel's footer: sticky on the panel's bottom edge at any scroll position. */}
+      <div className="sticky bottom-0 -mx-5 -mb-5 flex flex-wrap items-center gap-2 border-t border-line bg-ink-900/95 px-5 py-3 backdrop-blur">
         <ActionButton icon={<Save className="size-3.5" />} pending={saving.busy} pendingLabel="Saving…" disabled={!dirty} onClick={save}>
           Save changes
         </ActionButton>
@@ -321,25 +320,41 @@ function ConfigTab({ agent, groups, projects, onCleared }: { agent: Agent; group
         <ErrorLine error={saving.error} className="min-w-0 basis-full break-words" />
         {notice && !saving.error && <span className="text-[12px] text-fg-2">{notice}</span>}
       </div>
-
-      <WorkspaceSize id={agent.id} />
-
-      <DangerZone agent={agent} onCleared={onCleared} />
     </div>
   );
 }
 
-/** How much disk the agent's workspace takes. */
-function WorkspaceSize({ id }: { id: string }) {
-  const [bytes, setBytes] = useState<number | null>(null);
-  useEffect(() => {
-    setBytes(null);
-    api.workspaceSize(id).then((r) => setBytes(r.bytes)).catch(() => {});
-  }, [id]);
-  return <div className="text-[12.5px] text-fg-3">Workspace {bytes === null ? "…" : fmtBytes(bytes)}</div>;
+/** Downloads the agent's definition as `<name>.loft-agent.json`, to import into another Loft (agentFile.ts). */
+function exportAgent(a: Agent) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(agentFile(a), null, 2)], { type: "application/json" }));
+  Object.assign(document.createElement("a"), { href: url, download: agentFileName(a.name) }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function DangerZone({ agent, onCleared }: { agent: Agent; onCleared: () => void }) {
+/** How much disk the agent's workspace takes, and a link to Clean showing only its items. */
+export function WorkspaceSize({ id }: { id: string }) {
+  const [bytes, setBytes] = useState<number | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const load = useCallback(() => {
+    setBytes(null);
+    setFailed(null);
+    api.workspaceSize(id).then((r) => setBytes(r.bytes)).catch((e) => setFailed(`Couldn't load the workspace size: ${errorText(e)}`));
+  }, [id]);
+  useEffect(load, [load]);
+  return (
+    <div className="space-y-1.5">
+      <div className="eyebrow">Workspace</div>
+      <Link to={`/settings/mac/clean?agent=${encodeURIComponent(id)}`} className="btn">Clean workspace</Link>
+      {failed ? (
+        <ErrorLine error={failed} onRetry={load} className="min-w-0" />
+      ) : (
+        <p className="text-[11.5px] text-fg-3">Takes {bytes === null ? "…" : fmtBytes(bytes)} on this Mac.</p>
+      )}
+    </div>
+  );
+}
+
+export function DangerZone({ agent, lastOfTeam = false, onCleared }: { agent: Agent; lastOfTeam?: boolean; onCleared: () => void }) {
   const [confirm, setConfirm] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [purge, setPurge] = useState(true);
@@ -373,6 +388,7 @@ export function DangerZone({ agent, onCleared }: { agent: Agent; onCleared: () =
               <input type="checkbox" checked={purge} onChange={(e) => setPurge(e.target.checked)} />
               Also delete its workspace{size !== null && ` (frees ${fmtBytes(size)})`}
             </label>
+            {lastOfTeam && <p className="text-[12.5px] text-fg-2">It's the last agent of {agent.group?.trim()}: the team's memories are deleted with it, for good.</p>}
             <div className="flex gap-2">
               <ActionButton variant="danger" pending={remove.busy} pendingLabel="Deleting…" onClick={() => remove.run(() => api.deleteAgent(agent.id, purge))}>Delete {agent.name}</ActionButton>
               <button className="btn-ghost" disabled={remove.busy} onClick={() => { remove.setError(null); setConfirm(false); }}>Cancel</button>
@@ -575,74 +591,14 @@ function ShareCard({ agent }: { agent: Agent }) {
   );
 }
 
-export function MemoryTab({ agent }: { agent: Agent }) {
-  const [mems, setMems] = useState<Memory[] | null>(null);
-  const [title, setTitle] = useState("");
-  const [body, setBody] = useState("");
-  const add = useAction();
-  const forget = useAction();
-  // The memory being forgotten, so its row shows the spinner and the error.
-  const [forgetting, setForgetting] = useState<number | null>(null);
-  const [open, setOpen] = useState<Set<number>>(new Set());
-  const [q, setQ] = useState("");
-  const load = useCallback(() => { api.memories(agent.id).then(setMems); }, [agent.id]);
-  useEffect(load, [load]);
-  useServerEvents(useCallback((e: ServerEvent) => { if (e.type === "memory" && e.agent_id === agent.id) load(); }, [agent.id, load]));
-  const visible = (mems ?? []).filter((m) => !q || (m.title + m.content + m.tags).toLowerCase().includes(q.toLowerCase())).reverse();
-  return (
-    <div className="space-y-4 p-5">
-      <p className="text-[12.5px] leading-relaxed text-fg-2">
-        {agent.shared_by ? <>Long-term memory is shared: everyone in your org who uses {agent.name} reads and writes these. Never save a key or password here. </> : <>Long-term memory is private to {agent.name}. </>}It survives new sessions and is loaded when a session starts, so what you add or delete here reaches the agent's prompt from its next session. The agent writes here with its <code className="font-mono text-[11.5px]">remember</code> tool.
-      </p>
-      <form className="space-y-2" onSubmit={(e) => { e.preventDefault(); if (title.trim()) add.run(async () => { await api.addMemory(agent.id, title, body); setTitle(""); setBody(""); }); }}>
-        <div className="flex gap-2">
-          <input className="input" placeholder="Teach it something: a one-line title" value={title} onChange={(e) => setTitle(e.target.value)} />
-          <ActionButton variant="secondary" className="shrink-0" type="submit" icon={<Plus className="size-3.5" />} pending={add.busy} disabled={!title.trim()} aria-label={add.busy ? "Adding memory…" : "Add memory"} />
-        </div>
-        <ErrorLine error={add.error} />
-        {title.trim() && <textarea className="input min-h-[64px] resize-y" placeholder="Details (optional): the agent reads them with recall" value={body} onChange={(e) => setBody(e.target.value)} />}
-      </form>
-      {(mems?.length ?? 0) > 6 && <input className="input py-1.5" placeholder="Search memories" value={q} onChange={(e) => setQ(e.target.value)} />}
-      {!mems && <div className="skeleton h-24 rounded-xl" />}
-      {mems?.length === 0 && <div className="py-6 text-center text-[12.5px] text-fg-3">Nothing remembered yet.</div>}
-      <ul className="space-y-2">
-        {visible.map((m) => (
-          <li key={m.id} className="group rounded-xl border border-line bg-ink-850/60 px-3 py-2.5">
-            <button
-              className="flex w-full items-start gap-1.5 text-left text-[13px] leading-snug"
-              aria-expanded={open.has(m.id)}
-              onClick={() => setOpen((o) => { const n = new Set(o); if (!n.delete(m.id)) n.add(m.id); return n; })}
-            >
-              <ChevronRight className={cx("mt-0.5 size-3.5 shrink-0 text-fg-3 transition", open.has(m.id) && "rotate-90")} />
-              <span className="min-w-0 break-words">{m.title}</span>
-            </button>
-            {open.has(m.id) && <div className="mt-1.5 whitespace-pre-wrap break-words pl-5 text-[12.5px] leading-relaxed text-fg-2">{m.content}</div>}
-            <div className="mt-1.5 flex flex-wrap items-center gap-2 pl-5 font-mono text-[10.5px] text-fg-3">
-              <span>#{m.id}</span>
-              <span>{relTime(m.created_at)}</span>
-              {m.tags && m.tags.split(",").map((t) => <span key={t} className="chip py-0 text-[10px]">{t.trim()}</span>)}
-              <ActionButton
-                variant="bare"
-                className={cx("ml-auto transition hover:text-bad group-hover:opacity-100", forgetting === m.id && (forget.busy || forget.error) ? "opacity-100" : "opacity-0")}
-                icon={<Trash2 className="size-3.5" />}
-                pending={forget.busy && forgetting === m.id}
-                disabled={forget.busy}
-                onClick={() => { setForgetting(m.id); forget.run(() => api.deleteMemory(agent.id, m.id)); }}
-                aria-label={forget.busy && forgetting === m.id ? "Forgetting…" : "Forget"}
-              />
-            </div>
-            {forgetting === m.id && <ErrorLine error={forget.error} className="mt-1.5 pl-5" />}
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
-function FilesTab({ agent }: { agent: Agent }) {
+export function FilesTab({ agent }: { agent: Agent }) {
   const [files, setFiles] = useState<FileEntry[] | null>(null);
   const opening = useAction();
-  const load = useCallback(() => { api.files(agent.id).then(setFiles); }, [agent.id]);
+  const [failed, setFailed] = useState<string | null>(null);
+  const load = useCallback(() => {
+    setFailed(null);
+    api.files(agent.id).then(setFiles).catch((e) => setFailed(`Couldn't list the workspace: ${errorText(e)}`));
+  }, [agent.id]);
   useEffect(load, [load]);
   // refresh when a run finishes
   useEffect(() => { if (!agent.running) load(); }, [agent.running, load]);
@@ -671,7 +627,7 @@ function FilesTab({ agent }: { agent: Agent }) {
         </ActionButton>
         <ErrorLine error={opening.error} className="mt-1.5" />
       </div>
-      {!files && <div className="skeleton h-40 rounded-xl" />}
+      {!files && (failed ? <ErrorLine error={failed} onRetry={load} /> : <div className="skeleton h-40 rounded-xl" />)}
       <ul className="font-mono text-[12px]">
         {files?.map((f) => (
           <li key={f.path} className="flex items-center gap-2 rounded-md py-1 hover:bg-white/[0.03]" style={{ paddingLeft: f.depth * 16 + 4 }}>

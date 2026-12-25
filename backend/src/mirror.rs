@@ -2,7 +2,8 @@
 //! so is every closed one that already has a Loft issue. The shared fields (title, description,
 //! labels, owner, open or closed) are kept in step both ways: GitHub's changes arrive on the poll, and
 //! Loft's edits are written to GitHub right away. When both sides changed, GitHub wins. Done closes
-//! the GitHub issue as completed, cancelled as not planned, and the reverse.
+//! the GitHub issue as completed, cancelled as not planned, and the reverse. A spec's or a ticket's
+//! priority is mirrored as a `priority:high` or `priority:low` label (`tasks::sync_priority`).
 //!
 //! Each repo is polled every 2 minutes for what changed since the last read, with `If-None-Match`, so
 //! a quiet repo costs a 304 that doesn't count against the rate limit. A full read of the open issues
@@ -226,6 +227,8 @@ pub async fn sync_project(state: &AppState, project: &str, full: bool) -> Option
             }
         }
         crate::planning::retry_ready(state, &repo, full).await;
+        // A spec that has another Owner now: its Delivery here pauses and frees its tickets (ADR 0008).
+        crate::delivery::pause_if_owner_lost(state, &repo).await;
     }
     // Takes the lock itself.
     crate::delivery::retry(state, &repo).await;
@@ -476,10 +479,13 @@ fn same_repo(i: &Value, repo: &str) -> bool {
     i["html_url"].as_str().is_some_and(|u| u.to_lowercase().starts_with(&format!("https://github.com/{}/issues/", repo.to_lowercase())))
 }
 
+/// The longest body a Loft issue keeps of a GitHub issue's, in characters: the rest is cut off.
+pub const MAX_BODY: usize = 20_000;
+
 /// The shared fields of a GitHub issue, as a Loft issue holds them.
 fn fields(i: &Value) -> (String, String, Vec<String>, String) {
     let title: String = i["title"].as_str().unwrap_or("").trim().chars().take(200).collect();
-    let body: String = i["body"].as_str().unwrap_or("").chars().take(20_000).collect();
+    let body: String = i["body"].as_str().unwrap_or("").chars().take(MAX_BODY).collect();
     let labels = i["labels"].as_array().into_iter().flatten().filter_map(|l| l["name"].as_str().or(l.as_str()).map(String::from)).collect();
     // GitHub allows several assignees; a Loft issue has one owner, the first.
     let owner = i["assignees"].as_array().and_then(|a| a.first()).and_then(|a| a["login"].as_str()).unwrap_or("").to_string();
@@ -538,9 +544,11 @@ fn apply(state: &AppState, project: &str, repo: &str, i: &Value, report: &mut Re
             if t.github.as_ref().is_some_and(|g| g.state == "open") && l.state == "closed" && labels.iter().any(|l| l == "ready-for-agent") {
                 report.closed_tickets.push((i["number"].as_i64().unwrap_or_default(), description.clone()));
             }
+            let before = t.clone();
             t.title = if title.is_empty() { t.title } else { title };
             t.description = description;
             t.labels = labels;
+            crate::tasks::sync_priority(&before, &mut t);
             t.owner = owner;
             t.github = Some(l);
             if let Some(s) = status {
@@ -567,12 +575,12 @@ fn apply(state: &AppState, project: &str, repo: &str, i: &Value, report: &mut Re
                 id: uuid::Uuid::new_v4().to_string(),
                 title: if title.is_empty() { format!("#{number}") } else { title },
                 description,
+                priority: if crate::tasks::has_priority_label(&labels) { crate::tasks::labelled_priority(&labels) } else { "normal" }.into(),
                 labels,
                 owner,
                 github: Some(link(repo, i)),
                 kind: "todo".into(),
                 status: "inbox".into(),
-                priority: "normal".into(),
                 project: project.into(),
                 created_by: FROM_GITHUB.into(),
                 created_at: ts.clone(),
@@ -598,6 +606,30 @@ pub(crate) fn bring_in(state: &AppState, project: &str, repo: &str, i: &Value) -
     let n = i["number"].as_i64()?;
     let t = linked(state, repo).into_iter().find(|t| t.github.as_ref().is_some_and(|g| g.number == n))?;
     Some((t, report.created > 0))
+}
+
+/// Replaces the body of GitHub issue #n of `repo` with `body`, and the body of the Loft issue that mirrors it, if
+/// one does (`attach_design`). Held like a write-through, so the poll doesn't take Loft's own write for a change.
+pub(crate) async fn write_body(state: &AppState, repo: &str, n: i64, body: &str) -> anyhow::Result<()> {
+    let cursor = state.mirror.cursor(repo);
+    let _held = cursor.lock().await;
+    let v = crate::github::request(state, reqwest::Method::PATCH, &format!("/repos/{repo}/issues/{n}"), Some(json!({ "body": body }))).await?;
+    if let Some(t) = linked(state, repo).into_iter().find(|t| t.github.as_ref().is_some_and(|g| g.number == n)) {
+        apply(state, &t.project, repo, &v, &mut Report::default());
+    }
+    Ok(())
+}
+
+/// Makes `login` the Owner (only assignee) of GitHub issue #n of `repo`, and of the Loft issue that mirrors it, if
+/// one does (a spec's Start claiming it, ADR 0008). Held like a write-through, as [`write_body`] is.
+pub(crate) async fn write_owner(state: &AppState, repo: &str, n: i64, login: &str) -> anyhow::Result<()> {
+    let cursor = state.mirror.cursor(repo);
+    let _held = cursor.lock().await;
+    let v = crate::github::request(state, reqwest::Method::PATCH, &format!("/repos/{repo}/issues/{n}"), Some(json!({ "assignees": [login] }))).await?;
+    if let Some(t) = linked(state, repo).into_iter().find(|t| t.github.as_ref().is_some_and(|g| g.number == n)) {
+        apply(state, &t.project, repo, &v, &mut Report::default());
+    }
+    Ok(())
 }
 
 /// Publish to GitHub: creates the GitHub issue for a Loft-only issue in a project with a repo, and
@@ -809,6 +841,8 @@ async fn reconcile(state: &AppState, mut t: Task, what: &str, report: &mut Repor
         return;
     }
     t.github = None;
+    // Its text and created_by are GitHub's last: never read as the user's own words again.
+    t.was_on_github = true;
     t.updated_at = now();
     if state.db.save_task(&t).is_ok() {
         crate::tasks::emit(state, &t);
@@ -818,7 +852,8 @@ async fn reconcile(state: &AppState, mut t: Task, what: &str, report: &mut Repor
 }
 
 /// What changed in the shared fields between `before` and `after`, as a GitHub issue PATCH body.
-/// Loft-only fields (agent, status beyond open/closed, priority, due date, notes) are never in it.
+/// Loft-only fields (agent, status beyond open/closed, priority, due date, notes) are never in it; a spec's or a
+/// ticket's priority goes as its label.
 fn patch(before: &Task, after: &Task) -> Value {
     let mut p = json!({});
     if before.title != after.title {
@@ -1061,6 +1096,25 @@ pub(crate) mod tests {
     use super::*;
     use crate::github::tests::own_fake;
     use crate::github::tests::state_with_token;
+
+    #[tokio::test]
+    async fn an_issue_that_left_github_never_reads_as_the_users_own_words() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        // Busy, so the brief is queued instead of starting a real claude run.
+        st.rt.lock().unwrap().running.insert(a.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        // The user's issue, published, then edited on GitHub: the mirror copies GitHub's text and keeps created_by.
+        let (t, _) = crate::tasks::create(&st, &json!({ "title": "Mine" }), "user").unwrap();
+        let linked = Task { github: Some(GithubLink { repo: "o/r".into(), number: 1, ..Default::default() }), title: "Edited on GitHub".into(), ..t };
+        st.db.save_task(&linked).unwrap();
+        // Deleted on GitHub: it stays in Loft, unlinked.
+        reconcile(&st, linked.clone(), "was deleted", &mut Report::default()).await;
+        let left = st.db.get_task(&linked.id).unwrap().unwrap();
+        assert!(left.github.is_none() && left.created_by == "user");
+        crate::tasks::execute(&st, &left.id, Some(&a.id), "", crate::tasks::By::User).unwrap();
+        let from: Vec<String> = st.db.chat_text_since(&a.id, "", 50).unwrap().into_iter().map(|(f, _, _)| f).collect();
+        assert_eq!(from, ["Loft"]);
+    }
 
     /// The full reads `spawn_sync` started, by project, until a test waits for them.
     pub(crate) static SPAWNED: std::sync::Mutex<std::collections::BTreeMap<String, Vec<tokio::task::JoinHandle<()>>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
@@ -1501,6 +1555,68 @@ pub(crate) mod tests {
         let (own, _) = crate::tasks::create(&st, &json!({ "title": "Local", "project": "wt-edit" }), "user").unwrap();
         let _ = crate::tasks::update(State(st.clone()), axum::extract::Path(own.id), Json(json!({ "title": "Local 2", "status": "done" }))).await.unwrap();
         assert_eq!(fake.seen("/repos/").iter().filter(|r| r.method != "GET").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_priority_is_a_github_label_both_ways() {
+        let st = state();
+        let fake = own_fake(&st);
+        let repo = "octo/wt-prio";
+        let at = "2026-10-02T00:00:00Z";
+        let id = one_mirrored(&st, &fake, "wt-prio", repo, at).await;
+        // A ticket: labelled `ready-for-agent`.
+        let mut t = st.db.get_task(&id).unwrap().unwrap();
+        t.labels = vec!["bug".into(), "ready-for-agent".into()];
+        st.db.save_task(&t).unwrap();
+        fake.route("GET", "/repos/octo/wt-prio/issues/1", 200, gh(repo, 1, "Retry cap", "open", at));
+        fake.route("PATCH", "/repos/octo/wt-prio/issues/1", 200, gh(repo, 1, "Retry cap", "open", at));
+        let set = |p: &str| crate::tasks::update(State(st.clone()), axum::extract::Path(id.clone()), Json(json!({ "priority": p })));
+
+        // Set in Loft: the label follows on GitHub, and normal has none.
+        let Json(v) = set("high").await.unwrap();
+        assert_eq!((&v["priority"], &v["labels"]), (&json!("high"), &json!(["bug", "ready-for-agent", "priority:high"])));
+        let _ = set("low").await.unwrap();
+        let _ = set("normal").await.unwrap();
+        assert_eq!(patches(&fake, repo), [json!({ "labels": ["bug", "ready-for-agent", "priority:high"] }), json!({ "labels": ["bug", "ready-for-agent", "priority:low"] }), json!({ "labels": ["bug", "ready-for-agent"] })]);
+
+        // Labelled on GitHub: the priority follows on the next poll.
+        let poll = |updated: &str, labels: &[&str], title: &str| {
+            let mut v = gh(repo, 1, title, "open", updated);
+            v["labels"] = json!(labels.iter().map(|l| json!({ "name": l })).collect::<Vec<_>>());
+            fake.route("GET", "/repos/octo/wt-prio/issues/1", 200, v.clone());
+            fake.route("GET", "/repos/octo/wt-prio/issues", 200, json!([v]));
+            sync_project(&st, "wt-prio", true)
+        };
+        let priority = || st.db.get_task(&id).unwrap().unwrap().priority;
+        poll("2026-10-05T00:00:00Z", &["bug", "ready-for-agent", "Priority:Low"], "Retry cap").await.unwrap();
+        assert_eq!(priority(), "low");
+        // Urgent in Loft is `priority:high` on GitHub, and stays urgent while GitHub changes something else.
+        let _ = set("urgent").await.unwrap();
+        poll("2026-10-06T00:00:00Z", &["bug", "ready-for-agent", "priority:high"], "Retry cap at 5").await.unwrap();
+        assert_eq!(priority(), "urgent");
+        // The label taken off on GitHub: normal again.
+        poll("2026-10-07T00:00:00Z", &["bug", "ready-for-agent"], "Retry cap at 5").await.unwrap();
+        assert_eq!(priority(), "normal");
+        // No longer a ticket: a priority label on GitHub leaves its priority alone.
+        poll("2026-10-08T00:00:00Z", &["bug", "priority:low"], "Retry cap at 5").await.unwrap();
+        assert_eq!(priority(), "normal");
+    }
+
+    #[tokio::test]
+    async fn a_spec_or_ticket_first_read_from_github_takes_its_priority_from_its_label() {
+        let st = state();
+        let fake = own_fake(&st);
+        let repo = "octo/mir-prio";
+        project(&st, "mir-prio", Some("https://github.com/octo/mir-prio"));
+        let at = "2026-10-02T00:00:00Z";
+        let (mut high, mut low, mut plain) = (gh(repo, 1, "First", "open", at), gh(repo, 2, "Last", "open", at), gh(repo, 4, "Not a ticket", "open", at));
+        high["labels"] = json!([{ "name": "spec" }, { "name": "priority:high" }]);
+        low["labels"] = json!([{ "name": "ready-for-agent" }, { "name": "priority:low" }]);
+        plain["labels"] = json!([{ "name": "priority:high" }]);
+        fake.route("GET", "/repos/octo/mir-prio/issues", 200, json!([high, low, gh(repo, 3, "Plain", "open", at), plain]));
+        sync_project(&st, "mir-prio", true).await.unwrap();
+        let p: Vec<Value> = mirrored(&st, repo).iter().map(|t| t["priority"].clone()).collect();
+        assert_eq!(p, [json!("high"), json!("low"), json!("normal"), json!("normal")], "only a spec or a ticket takes its label's priority");
     }
 
     #[tokio::test]

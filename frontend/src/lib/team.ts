@@ -5,6 +5,13 @@ type Teamed = Pick<Agent, "project"> & Partial<Pick<Agent, "group" | "projects">
 /** The team an agent is in: its group ("" for none). A project alone makes no team. Mirrors `Agent::team` in the backend. */
 export const teamOf = (a: Teamed) => a.group?.trim() || "";
 
+/** Whether `a` is the last agent of its own team (a shared agent isn't one of it): deleting it deletes the team's
+ *  memories. Mirrors `forget_empty_team` in the backend. */
+export function lastOfTeam(a: Teamed & Pick<Agent, "id"> & Partial<Pick<Agent, "shared_by">>, all: (Teamed & Pick<Agent, "id"> & Partial<Pick<Agent, "shared_by">>)[]): boolean {
+  const team = teamOf(a);
+  return !!team && !a.shared_by && !all.some((o) => o.id !== a.id && !o.shared_by && teamOf(o) === team);
+}
+
 /** The projects an agent works in, main first. A server without groups only sends `project`. */
 export const projectsOf = (a: Teamed) => (a.projects?.length ? a.projects : [a.project?.trim() ?? ""].filter(Boolean));
 

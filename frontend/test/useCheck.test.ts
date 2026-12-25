@@ -16,11 +16,6 @@ test("a manual card (Mac access) never shows a first-check skeleton, since nothi
   assert.equal(isLoading({ data: 1, err: null }, false), false);
 });
 
-test("the Mac access card checks only on its button", async () => {
-  const { readFileSync } = await import("node:fs");
-  assert.match(readFileSync(new URL("../src/pages/MacAccess.tsx", import.meta.url), "utf8"), /useCheck\(api\.macAccess, \{ manual: true \}\)/);
-});
-
 test("a slow earlier check doesn't overwrite a newer one", async () => {
   const { JSDOM } = await import("jsdom");
   const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/" });

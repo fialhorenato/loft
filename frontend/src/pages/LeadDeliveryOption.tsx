@@ -1,10 +1,9 @@
 import { useEffect, useState } from "react";
 import { api, type LeadDeliveryOptions, type LeadDeliveryView } from "../lib/api";
-import { SettingsCard } from "../components/SettingsCard";
 import { ErrorLine } from "../components/Callout";
 import { errorText } from "../lib/useAction";
 import { fmtDateTime } from "../lib/time";
-import { Toggle } from "./Settings";
+import { Toggle } from "../components/Toggle";
 
 const LIMITS: { key: "resumes_per_hour" | "resumes_per_day" | "running_deliveries"; label: string }[] = [
   { key: "resumes_per_hour", label: "Resumes per hour" },
@@ -20,7 +19,8 @@ export function changeText(before: LeadDeliveryOptions, after: LeadDeliveryOptio
   return parts.join(", ");
 }
 
-/** Per project: may the Lead start and resume Deliveries, and how often. Saves each change at once. */
+/** Settings → Preferences' row, per project: may the Lead start and resume Deliveries, and how often (the limits and
+ * their log show under it when on). Saves each change at once. */
 export function LeadDeliveryOption() {
   const [projects, setProjects] = useState<string[]>([]);
   const [project, setProject] = useState("");
@@ -50,21 +50,24 @@ export function LeadDeliveryOption() {
   };
 
   return (
-    <SettingsCard title="Lead and Deliveries">
-      <label className="block space-y-1.5">
-        <span className="eyebrow">Project</span>
-        <select className="input" value={project} onChange={(e) => setProject(e.target.value)}>
+    <div className="space-y-3 py-3">
+      <Toggle
+        on={!!view?.options.enabled}
+        onChange={(v) => save({ enabled: v })}
+        disabled={!view}
+        label="Lead starts and resumes Deliveries"
+        hint="Per project, off by default."
+        help="On: the team's Lead can start a published spec's Delivery and resume one stalled for a transient reason (usage limit, API error), within the limits below. You still decide what is in Needs you, and merge."
+        end
+      />
+      <label className="flex min-w-0 items-center gap-2">
+        <span className="text-[12px] text-fg-3">Project</span>
+        <select className="input w-auto min-w-0 max-w-full py-1 text-[12.5px]" value={project} onChange={(e) => setProject(e.target.value)}>
           {projects.map((p) => <option key={p} value={p}>{p}</option>)}
         </select>
       </label>
-      {view && (
+      {view?.options.enabled && (
         <>
-          <Toggle
-            on={view.options.enabled}
-            onChange={(v) => save({ enabled: v })}
-            label="The Lead can start and resume Deliveries"
-            hint="Off by default. On: the team's Lead can start a published spec's Delivery and resume one stalled for a transient reason (usage limit, API error), within the limits below. You still decide what is in Needs you, and merge."
-          />
           <div className="grid gap-3 sm:grid-cols-3">
             {LIMITS.map((l) => (
               <label key={l.key} className="block space-y-1.5">
@@ -98,6 +101,6 @@ export function LeadDeliveryOption() {
         </>
       )}
       <ErrorLine error={err} />
-    </SettingsCard>
+    </div>
   );
 }

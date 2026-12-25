@@ -39,6 +39,12 @@ function write(key: string, value: string | null, storage?: Store) {
 
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((f): f is string => typeof f === "string") : []);
 
+/** The composer's Draft once a grill started from it with the `sent` images: its text and those images gone, any added
+ * while it started kept, with its task and quote. */
+export function afterGrillStart(d: Draft, sent: string[]): Draft {
+  return { ...d, text: "", images: d.images.filter((f) => !sent.includes(f)) };
+}
+
 export function loadDraft(agent: string, storage?: Store): Draft {
   try {
     const d = JSON.parse(read(agentKey(agent), storage) ?? "null");

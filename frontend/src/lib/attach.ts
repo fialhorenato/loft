@@ -3,6 +3,7 @@ import { api } from "./api";
 import type { Attachment } from "./useDraft";
 import { attachable } from "./video";
 import { errorText } from "./useAction.ts";
+import { newId } from "./id.ts";
 
 /** The API's limits: 3.75 MB raw (5 MB base64), and it scales anything bigger than 1568 px down anyway. */
 const MAX_IMAGE_BYTES = 3_750_000;
@@ -34,7 +35,7 @@ export function attachImages(agent: string, all: File[], have: number, setAttach
   const { ok, why } = attachable(all, videos);
   const files = ok.slice(0, MAX_IMAGES - have);
   for (const f of files) {
-    const key = crypto.randomUUID();
+    const key = newId();
     const video = f.type.startsWith("video/");
     setAttachments((a) => [...a, { key, preview: URL.createObjectURL(f), video }]);
     const update = (u: Partial<Attachment>) => setAttachments((a) => a.map((x) => (x.key === key ? { ...x, ...u } : x)));

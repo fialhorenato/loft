@@ -123,6 +123,8 @@ pub fn lines(messages: &[Value], perms: &HashMap<String, Value>, agent: &str, wi
                 let status = p.map(|p| s(p, "status")).unwrap_or_default();
                 let (label, color) = match status.as_str() {
                     "pending" => ("waiting for you", WARN),
+                    // An allowed probe or watch command is remembered for the agent, so it isn't "once".
+                    "allowed_once" if p.is_some_and(|p| s(p, "tool_name") == "Probe" && s(p, "source") == "prompt") => ("allowed", AGENT),
                     "allowed_once" => ("allowed once", AGENT),
                     "allowed_always" => ("always allowed", AGENT),
                     "denied" => ("denied", BAD),
@@ -425,5 +427,17 @@ mod tests {
         let out: Vec<String> = lines(&msgs, &perms, "lofty", 60, &View::default()).iter().map(text).collect();
         assert_eq!(out[0], "  ⚠ Permission: Bash · waiting for you");
         assert_eq!(out[1], "    rm -rf build");
+    }
+
+    #[test]
+    fn an_allowed_probe_is_allowed_not_allowed_once() {
+        let msgs = vec![json!({"role":"system","kind":"permission","content":"Probe","meta":{"request_id":"r1"}})];
+        let said = |tool: &str, source: &str| {
+            let perms = HashMap::from([("r1".to_string(), json!({"status":"allowed_once","tool_name":tool,"source":source,"input":{"command":"gh pr checks 1"}}))]);
+            lines(&msgs, &perms, "lofty", 60, &View::default()).iter().map(text).next().unwrap()
+        };
+        assert_eq!(said("Probe", "prompt"), "  ⚠ Permission: Probe · allowed");
+        assert_eq!(said("Bash", "prompt"), "  ⚠ Permission: Probe · allowed once");
+        assert_eq!(said("Probe", "request"), "  ⚠ Permission: Probe · allowed once");
     }
 }

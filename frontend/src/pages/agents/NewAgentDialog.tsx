@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { X } from "lucide-react";
+import { FileUp, X } from "lucide-react";
 import { api, roleLabel, type Agent } from "../../lib/api";
 import { applyPick, createPayload, currentPick, EMPTY_FORM, refillTemplate, rolePicks, withTeam, type AgentTemplate } from "../../lib/newAgent";
 import { RoleField } from "./RolePicker";
@@ -11,7 +11,7 @@ import { ActionButton } from "../../components/ActionButton";
 import { ErrorLine } from "../../components/Callout";
 import { useAction } from "../../lib/useAction";
 
-export function NewAgentDialog({ groups, projects, onClose, onCreated }: { groups: string[]; projects: string[]; onClose: () => void; onCreated: (a: Agent) => void }) {
+export function NewAgentDialog({ groups, projects, onClose, onImport, onCreated }: { groups: string[]; projects: string[]; onClose: () => void; onImport: () => void; onCreated: (a: Agent) => void }) {
   const [form, setForm] = useState(EMPTY_FORM);
   const [typed, setTyped] = useState("");
   const creating = useAction();
@@ -69,13 +69,20 @@ export function NewAgentDialog({ groups, projects, onClose, onCreated }: { group
 
   return (
     <Dialog title="New agent" size="xl" onClose={close}>
-      <div className="pointer-events-none absolute -right-20 -top-24 h-64 w-80 rounded-full bg-[radial-gradient(closest-side,rgb(200_242_109/0.14),transparent)] blur-2xl" />
+      {/* The glow sticks out past the box: its own clip layer keeps it from widening what scrolls (#940). */}
+      <div aria-hidden className="pointer-events-none absolute inset-0 overflow-hidden">
+        <div className="absolute -right-20 -top-24 h-64 w-80 rounded-full bg-[radial-gradient(closest-side,rgb(200_242_109/0.14),transparent)] blur-2xl" />
+      </div>
       <div className="relative flex items-start justify-between px-7 pt-7">
         <div>
           <div className="eyebrow">New agent</div>
           <h2 className="mt-1.5 font-serif text-[34px] leading-none">Bring someone to life.</h2>
         </div>
-        <button className="btn-ghost" onClick={close} aria-label="Close"><X className="size-4" /></button>
+        <div className="flex items-center gap-1">
+          {/* An agent exported from another Loft (Export agent, in its settings). */}
+          {!moved && <button className="btn-ghost text-[12.5px]" onClick={onImport}><FileUp className="size-3.5" /> Import agent</button>}
+          <button className="btn-ghost" onClick={close} aria-label="Close"><X className="size-4" /></button>
+        </div>
       </div>
 
       <div className="relative space-y-5 px-7 py-6">

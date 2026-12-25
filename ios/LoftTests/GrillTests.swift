@@ -32,6 +32,45 @@ final class GrillDecodingTests: XCTestCase {
         XCTAssertEqual(qs[0].state, .open, "a posted round has no answers yet")
     }
 
+    /// A question and its options can carry previews (an upload's name each): the round message, its session, and
+    /// a question whose options are text only or that an older server sent without `option_previews`.
+    func testPreviews() throws {
+        let m = try message(#"""
+        {"id": 8, "agent_id": "designer", "role": "assistant", "kind": "text", "created_at": "2026-12-01T10:00:00Z", "content": "**Round 1**",
+         "meta": {"grill": {"session_id": "g2", "role": "round", "round": 1, "questions": [
+            {"id": "q1", "text": "Which home?", "speak": "Which home? I'd go with A.", "kind": "single_choice", "preview": "home.png",
+             "options": ["A", "B", "C"], "option_previews": ["a.jpg", null, "c.webp"], "recommendation": "A"},
+            {"id": "q2", "text": "Empty state copy?", "kind": "single_choice", "options": ["Nothing yet", "Start here"], "recommendation": "Start here"},
+            {"id": "q3", "text": "Diagram ok?", "kind": "yes_no", "options": [], "preview": "flow.png", "recommendation": "Yes"}]}}}
+        """#)
+        let qs = try XCTUnwrap(m.grill?.questions)
+        XCTAssertEqual(qs[0].preview, "home.png")
+        XCTAssertEqual(qs[0].optionPreviews, ["a.jpg", nil, "c.webp"])
+        XCTAssertEqual((0..<4).map(qs[0].optionPreview), ["a.jpg", nil, "c.webp", nil])
+        XCTAssertEqual(qs[0].previews, [GrillPreview(file: "home.png", option: nil), GrillPreview(file: "a.jpg", option: "A"), GrillPreview(file: "c.webp", option: "C")],
+                       "the question's own first, then the options' in order")
+        XCTAssertEqual(qs[1].options, ["Nothing yet", "Start here"])
+        XCTAssertNil(qs[1].preview)
+        XCTAssertNil(qs[1].optionPreviews, "an older server sends none")
+        XCTAssertNil(qs[1].optionPreview(0))
+        XCTAssertEqual(qs[1].previews, [])
+        XCTAssertEqual(qs[2].previews, [GrillPreview(file: "flow.png", option: nil)])
+
+        let json = #"""
+        {"session": {"session_id": "g2", "agent_id": "designer", "state": "active", "round": 1, "total": 1, "answered": 0, "waiting": false,
+         "questions": [{"id": "q1", "text": "Which home?", "kind": "single_choice", "options": ["A", "B"], "option_previews": [null, "b.png"],
+                        "recommendation": "A", "state": "open", "answer": null, "accepted": false, "from_round": null}]}}
+        """#
+        let s = try XCTUnwrap(LiveLoftAPI.decodeGrillSession(Data(json.utf8)))
+        XCTAssertEqual(s.questions?.first?.previews, [GrillPreview(file: "b.png", option: "B")])
+
+        // A malformed preview from a newer server drops the preview, not the round.
+        let odd = try message(#"{"id": 9, "agent_id": "a", "role": "assistant", "kind": "text", "content": "x", "created_at": "2026-12-01T10:00:00Z", "meta": {"grill": {"role": "round", "questions": [{"id": "q", "text": "?", "options": ["A"], "option_previews": {"A": "a.png"}, "preview": {"file": "x.png"}, "recommendation": "A"}]}}}"#)
+        let q = try XCTUnwrap(odd.grill?.questions?.first)
+        XCTAssertEqual(q.options, ["A"])
+        XCTAssertEqual(q.previews, [])
+    }
+
     func testUnknownValuesFromANewerServer() throws {
         // An unknown kind or state is dropped, not fatal; an unknown role means "not a grill message".
         let r = try message(#"{"id": 1, "agent_id": "a", "role": "assistant", "kind": "text", "content": "x", "created_at": "2026-10-22T10:00:00Z", "meta": {"grill": {"role": "round", "questions": [{"id": "q", "text": "?", "kind": "slider", "state": "pondering", "recommendation": "No"}]}}}"#)
@@ -89,6 +128,35 @@ final class GrillDecodingTests: XCTestCase {
         XCTAssertEqual(card.specs.compactMap(\.delivery?.key), ["octo/x#1", "octo/y#1"], "two repos can each have a #1")
         XCTAssertEqual(card.specs[1].tickets.map(\.number), [2])
         XCTAssertEqual(card.specs[1].delivery?.started?.agentName, "Lead")
+    }
+
+    /// A spec with UI tickets: the UI ticket is marked, the Designer's UI grill comes on the spec it's for (top or
+    /// `more`), `sent_at` once it started; a team without a Designer names one in the team check.
+    func testEndCardWithAUIGrill() throws {
+        let m = try message(#"{"id": 16, "agent_id": "a", "role": "assistant", "kind": "text", "content": "x", "created_at": "2026-12-01T10:00:00Z", "meta": {"grill": {"role": "summary", "final": true, "end_card": {"repo": "octo/x", "spec": {"number": 40, "title": "Offline", "url": "https://github.com/octo/x/issues/40"}, "tickets": [{"number": 41, "title": "Store", "url": "https://github.com/octo/x/issues/41"}, {"number": 42, "title": "Screen", "url": "https://github.com/octo/x/issues/42", "ui": true}], "delivery": {"repo": "octo/x", "spec": 40}, "ui_grill": {"agent_id": "d1", "agent_name": "Iris", "message": "Grill me on the UI of spec #40: Offline"}, "more": [{"repo": "octo/y", "spec": {"number": 1, "title": "B", "url": "https://github.com/octo/y/issues/1"}, "tickets": [], "ui_grill": {"agent_id": "d1", "agent_name": "Iris", "message": "Grill me on the UI of spec #1: B", "sent_at": "2026-12-01T10:01:00Z"}}], "next_message": "", "missing_roles": [], "setup": null}}}}"#)
+        let card = try XCTUnwrap(m.grill?.endCard)
+        XCTAssertEqual(card.tickets.map { $0.ui ?? false }, [false, true])
+        XCTAssertEqual(card.specs[0].uiGrill, EndCard.UIGrill(agentId: "d1", agentName: "Iris", message: "Grill me on the UI of spec #40: Offline"))
+        XCTAssertNil(card.specs[0].uiGrill?.sentAt, "not started yet")
+        XCTAssertEqual(card.specs[1].uiGrill?.sentAt, "2026-12-01T10:01:00Z")
+        // An older card has no UI grill.
+        let old = try message(#"{"id": 17, "agent_id": "a", "role": "assistant", "kind": "text", "content": "x", "created_at": "2026-12-01T10:00:00Z", "meta": {"grill": {"role": "summary", "final": true, "end_card": {"repo": "octo/x", "spec": null, "tickets": [], "next_message": "", "missing_roles": ["designer"], "setup": {"agent_id": "loft", "message": "Set up the team"}}}}}"#)
+        XCTAssertNil(old.grill?.endCard?.specs[0].uiGrill)
+        XCTAssertEqual(old.grill?.endCard?.teamNote, "Delivery works with this team. Add a Designer to grill you on the screens of the UI tickets.")
+    }
+
+    /// The end of a UI grill (`kind: "ui"`): its spec and UI tickets with the spec's Start delivery, and its own heading.
+    func testEndCardOfAUIGrill() throws {
+        let m = try message(#"{"id": 18, "agent_id": "d1", "role": "assistant", "kind": "text", "content": "Home: empty and full.", "created_at": "2026-12-01T11:00:00Z", "meta": {"grill": {"role": "summary", "final": true, "end_card": {"kind": "ui", "repo": "octo/x", "spec": {"number": 40, "title": "Offline", "url": "https://github.com/octo/x/issues/40"}, "tickets": [{"number": 42, "title": "Screen", "url": "https://github.com/octo/x/issues/42", "ui": true}], "delivery": {"repo": "octo/x", "spec": 40}, "next_message": "", "missing_roles": [], "setup": null}}}}"#)
+        let card = try XCTUnwrap(m.grill?.endCard)
+        XCTAssertEqual(card.kind, "ui")
+        XCTAssertEqual(card.heading, "UI grill done · octo/x")
+        XCTAssertEqual(card.delivery?.key, "octo/x#40")
+        XCTAssertEqual(card.tickets.map { $0.ui ?? false }, [true])
+        XCTAssertEqual(card.teamNote, "")
+        // A planning grill's card keeps its heading.
+        let plan = try message(#"{"id": 19, "agent_id": "a", "role": "assistant", "kind": "text", "content": "x", "created_at": "2026-12-01T10:00:00Z", "meta": {"grill": {"role": "summary", "final": true, "end_card": {"repo": "", "spec": null, "tickets": [], "next_message": "", "missing_roles": [], "setup": null}}}}"#)
+        XCTAssertEqual(plan.grill?.endCard?.heading, "Planning done · Loft")
     }
 
     /// A plan kept in Loft (`repo: ""`) links its issues as `/tasks/<id>`: they open in the app, GitHub links don't.
@@ -182,6 +250,42 @@ final class GrillDecodingTests: XCTestCase {
         XCTAssertEqual(pt.language, "pt")
         let none = try XCTUnwrap(LiveLoftAPI.decodeGrillSession(Data(#"{"session_id": "g1", "state": "preparing", "language": null}"#.utf8)))
         XCTAssertNil(none.language)
+    }
+
+    /// The line `/grill-ui` leaves in the chat it was typed in: started on the Designer, refused while it's in another
+    /// grill, or running here with the button asking lofty for a Designer, then sent.
+    func testUIGrillRouteLines() throws {
+        func line(_ route: String) throws -> ChatMessage {
+            try message(#"{"id": 9, "agent_id": "lead", "role": "system", "kind": "notice", "created_at": "2026-12-02T10:00:00Z", "content": "line", "meta": {"ui_grill_route": "# + route + #"}}"#)
+        }
+        let started = try XCTUnwrap(try line(#"{"outcome": "started", "agent_id": "d1", "agent_name": "Iris", "topic": "the PR card"}"#).uiGrillRoute)
+        XCTAssertEqual(started, UIGrillRoute(outcome: .started, agentId: "d1", agentName: "Iris", topic: "the PR card"))
+        XCTAssertEqual(started.view, .init(warn: false, link: ("d1", "Open Iris's chat"), offer: false))
+
+        let busy = try XCTUnwrap(try line(##"{"outcome": "busy", "agent_id": "d1", "agent_name": "Iris", "topic": "#40"}"##).uiGrillRoute)
+        XCTAssertEqual(busy.view, .init(warn: true, link: ("d1", "Open Iris's chat"), offer: false))
+
+        let alone = try XCTUnwrap(try line(#"{"outcome": "no_designer", "topic": "the PR card", "setup": {"agent_id": "loft", "message": "Set up a Designer"}}"#).uiGrillRoute)
+        XCTAssertEqual(alone.setup?.message, "Set up a Designer")
+        XCTAssertEqual(alone.view, .init(warn: true, link: nil, offer: true), "the button, until it's sent")
+        let sent = try XCTUnwrap(try line(#"{"outcome": "no_designer", "topic": "x", "setup": {"agent_id": "loft", "message": "m", "sent_at": "2026-12-02T10:01:00Z"}}"#).uiGrillRoute)
+        XCTAssertEqual(sent.view, .init(warn: true, link: ("loft", "Sent to lofty · Open its chat"), offer: false))
+
+        XCTAssertNil(try line(#"{"outcome": "elsewhere", "topic": "x"}"#).uiGrillRoute, "an outcome from a newer server is a plain notice")
+        XCTAssertNil(try message(#"{"id": 1, "agent_id": "a", "role": "system", "kind": "notice", "created_at": "2026-12-02T10:00:00Z", "content": "Hi"}"#).uiGrillRoute)
+    }
+
+    /// `POST /agents/{id}/ui-grill` answers with the line, and `busy` when nothing started.
+    func testUIGrillStartResponse() throws {
+        let r = try JSONCoding.decoder.decode(UIGrillStartResponse.self, from: Data(#"""
+        {"ok": false, "busy": true, "agent_id": "d1", "notice": {"id": 9, "agent_id": "lead", "role": "system", "kind": "notice",
+         "created_at": "2026-12-02T10:00:00Z", "content": "Iris is in another grill", "meta": {"ui_grill_route": {"outcome": "busy", "agent_id": "d1", "agent_name": "Iris", "topic": "x"}}}}
+        """#.utf8))
+        XCTAssertFalse(r.ok)
+        XCTAssertEqual(r.busy, true)
+        XCTAssertEqual(r.agentId, "d1")
+        XCTAssertEqual(r.notice?.uiGrillRoute?.outcome, .busy)
+        XCTAssertNil(r.message)
     }
 }
 
@@ -307,6 +411,25 @@ final class GrillStoreTests: XCTestCase {
             XCTFail("octo/docs can't start")
         } catch {}
         XCTAssertEqual(api.deliveriesStarted, 1)
+        store.deactivate()
+    }
+
+    /// "UI grill" goes through the server, which starts it once: the card shows it started, and a second tap starts nothing.
+    func testTheUIGrillStartsOnce() async throws {
+        let api = FixtureAPI(grill: true, grillEnded: true)
+        let store = try await store(api)
+        try await store.loadConversation("orch")
+        let card = try endCard(store)
+        XCTAssertNil(card.grill?.endCard?.uiGrill?.sentAt)
+
+        try await store.startUIGrill(agentId: "orch", messageId: card.id, entry: 0)
+        XCTAssertNotNil(try endCard(store).grill?.endCard?.uiGrill?.sentAt, "the card shows it started")
+        try await store.startUIGrill(agentId: "orch", messageId: card.id, entry: 0)
+        XCTAssertEqual(api.uiGrillsStarted, 1, "a second tap starts nothing")
+        do {
+            try await store.startUIGrill(agentId: "orch", messageId: card.id, entry: 1)
+            XCTFail("the card has no second spec")
+        } catch {}
         store.deactivate()
     }
 
@@ -598,6 +721,63 @@ final class GrillStoreTests: XCTestCase {
         XCTAssertFalse(store.supportsGrill)
         XCTAssertTrue(store.grillSessions.isEmpty)
         do { try await store.sendGrillCommand(.send, agentId: "orch"); XCTFail("no session") } catch {}
+        store.deactivate()
+    }
+
+    /// `/grill-ui` typed outside the Designer starts on the team's Designer, with a line linking there; while that grill
+    /// runs, another is refused with the line, and the composer keeps its text.
+    func testGrillUIGoesToTheTeamsDesigner() async throws {
+        let api = FixtureAPI(designer: true)
+        let store = try await store(api)
+        try await store.loadConversation("orch")
+
+        let busy = try await store.startUIGrill(agentId: "orch", topic: " the PR card ")
+        XCTAssertFalse(busy)
+        let line = try XCTUnwrap(store.conversation("orch").last)
+        XCTAssertEqual(line.content, "UI grill started with Iris.")
+        XCTAssertEqual(line.uiGrillRoute, UIGrillRoute(outcome: .started, agentId: "designer", agentName: "Iris", topic: "the PR card"))
+        // The Designer's chat gets its start from the live stream; read it again here.
+        try await store.loadConversation("designer")
+        XCTAssertEqual(store.conversation("designer").last?.content, "Grill me on the UI: the PR card")
+
+        let again = try await store.startUIGrill(agentId: "orch", topic: "#40")
+        XCTAssertTrue(again, "refused: the text stays in the composer")
+        XCTAssertEqual(store.conversation("orch").last?.uiGrillRoute?.outcome, .busy)
+        XCTAssertEqual(api.uiGrillsStarted, 1)
+        store.deactivate()
+    }
+
+    /// In a team with no Designer it runs where it was typed, under a line whose button asks lofty for one, once.
+    func testGrillUIWithNoDesignerRunsHereAndAsksLoftOnce() async throws {
+        let api = FixtureAPI()
+        let store = try await store(api)
+        try await store.loadConversation("orch")
+
+        try await store.run(.grillUI("the PR card"), agentId: "orch")
+        let chat = store.conversation("orch")
+        XCTAssertEqual(chat.dropLast().last?.content, "Grill me on the UI: the PR card")
+        let line = try XCTUnwrap(chat.last)
+        XCTAssertEqual(line.uiGrillRoute?.view, .init(warn: true, link: nil, offer: true))
+
+        try await store.sendTeamSetup(agentId: "orch", messageId: line.id)
+        let sent = try XCTUnwrap(store.conversation("orch").first { $0.id == line.id })
+        XCTAssertEqual(sent.uiGrillRoute?.view, .init(warn: true, link: ("loft", "Sent to lofty · Open its chat"), offer: false))
+        try await store.sendTeamSetup(agentId: "orch", messageId: line.id)
+        XCTAssertEqual(api.teamSetupsSent, 1, "a second tap sends nothing")
+        store.deactivate()
+    }
+
+    /// With no topic nothing starts: the hint says what to add.
+    func testGrillUIWithNoTopicGivesTheHint() async throws {
+        let api = FixtureAPI(designer: true)
+        let store = try await store(api)
+        do {
+            try await store.run(.grillUI(""), agentId: "orch")
+            XCTFail("no topic")
+        } catch {
+            XCTAssertEqual(APIError.from(error).localizedDescription.contains("#N for a spec or ticket"), true, "\(error)")
+        }
+        XCTAssertEqual(api.uiGrillsStarted, 0)
         store.deactivate()
     }
 }

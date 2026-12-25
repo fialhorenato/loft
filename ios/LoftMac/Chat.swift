@@ -308,7 +308,7 @@ private struct MessageRow: View {
                     .accessibilityAction(named: "Save") { if canSave { saving = true } }
                     .accessibilityActions {
                         // Only in its own state: Cancel while queued, Copy to box once cancelled.
-                        if mark == .queued { Button("Cancel this queued message", action: cancelQueued) }
+                        if mark == .queued || mark == .held { Button("Cancel this queued message", action: cancelQueued) }
                         if mark == .queued { Button("Send this message now", action: sendQueuedNow) }
                         if mark == .cancelled { Button("Copy to box", action: copyToBox) }
                     }
@@ -359,25 +359,25 @@ private struct MessageRow: View {
         Rectangle().fill(WebTheme.line).frame(width: 1, height: 12).padding(.horizontal, 4).accessibilityHidden(true)
     }
 
-    /// The footer's queue status (#668, #743): the queued mark with Cancel and Send now, the sent now mark, or the
-    /// cancelled mark with Copy to box.
+    /// The footer's queue status (#668, #743, #1135): the queued mark with Cancel and Send now, the held mark with
+    /// Cancel only, the sent now mark, or the cancelled mark with Copy to box.
     @ViewBuilder private var queueStatus: some View {
         switch mark {
-        case .queued?:
-            Label(QueueMark.queuedText, systemImage: "hourglass").foregroundStyle(Theme.attentionInk).accessibilityHidden(true)
+        case .queued?, .held?:
+            Label(mark == .held ? QueueMark.heldText : QueueMark.queuedText, systemImage: "hourglass").foregroundStyle(Theme.attentionInk).accessibilityHidden(true)
             Button(action: cancelQueued) { Label("Cancel", systemImage: "xmark") }
                 .buttonStyle(.borderless)
                 .foregroundStyle(Theme.attentionInk)
                 .disabled(cancelling)
                 .help(message.fromAgentName.map { "Cancel this queued message from \($0)" } ?? "Cancel this queued message")
                 .accessibilityIdentifier("cancelQueued")
-            Button(action: sendQueuedNow) { Label("Send now", systemImage: "paperplane") }
+            if mark == .queued { Button(action: sendQueuedNow) { Label("Send now", systemImage: "paperplane") }
                 .buttonStyle(.borderless)
                 .foregroundStyle(Theme.accent)
                 .disabled(cancelling)
                 .help("Deliver it into the run in progress now, instead of when it ends")
                 .accessibilityLabel(message.fromAgentName.map { "Send this message from \($0) now" } ?? "Send this message now")
-                .accessibilityIdentifier("sendQueuedNow")
+                .accessibilityIdentifier("sendQueuedNow") }
         case .sentNow?:
             Label(QueueMark.sentNowText, systemImage: "paperplane").foregroundStyle(Theme.accent).accessibilityHidden(true)
         case .cancelled?:
@@ -430,7 +430,7 @@ private struct MessageRow: View {
         if !message.photos.isEmpty { parts.append(message.photos.count == 1 ? "Image" : "\(message.photos.count) images") }
         if let q = message.replyQuote { parts.append("Replying to \(q.authorLabel): \(q.excerpt)") }
         parts.append(message.displayContent)
-        if mark == .queued { parts.append(QueueMark.queuedText) } else if mark == .cancelled { parts.append(QueueMark.cancelledText) }
+        if mark == .queued { parts.append(QueueMark.queuedText) } else if mark == .held { parts.append(QueueMark.heldText) } else if mark == .cancelled { parts.append(QueueMark.cancelledText) }
         else if mark == .sentNow { parts.append(QueueMark.sentNowText) }
         parts.append(message.createdAt.formatted(date: .omitted, time: .shortened))
         return parts.filter { !$0.isEmpty }.joined(separator: ", ")

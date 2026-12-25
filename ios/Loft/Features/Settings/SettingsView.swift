@@ -75,8 +75,11 @@ struct SettingsView: View {
     /// The idle timeout in hours as the stepper shows it, and as the server last saved it; nil on a Mac without it.
     @State private var idleHours: Int?
     @State private var savedIdleHours: Int?
+    /// Days until the Mac's sweep removes build output untouched; 3 until read, as on a Mac without the setting.
+    @State private var buildDays = 3
+    @State private var cloneDays: Int?
     @State private var idleError: APIError?
-    @State private var cleanSheet: CleanSheet.Start?
+    @State private var cleanSheet: CleanModel.Start?
     @State private var notificationStatus: UNAuthorizationStatus = .notDetermined
     @State private var confirmForget = false
     /// Re-read every few seconds while Settings is open and on returning to the app, so it changes as the model gets ready.
@@ -169,7 +172,7 @@ struct SettingsView: View {
                             LabeledContent("Last test push", value: t.formatted(date: .omitted, time: .shortened))
                         }
                     }
-                    if let e = push.lastError { Text(e).font(.footnote).foregroundStyle(Theme.failure) }
+                    if let e = push.lastError { Text(e).font(.footnote).foregroundStyle(Theme.failureInk) }
                 }
                 Toggle("Approval requests", isOn: $notifyApprovals)
                 Toggle("Issue done, failed or blocked", isOn: $notifyTaskOutcomes)
@@ -356,6 +359,8 @@ struct SettingsView: View {
         .task {
             savedIdleHours = try? await store.idleTimeoutHours()
             idleHours = savedIdleHours
+            if let d = try? await store.buildOutputDays() { buildDays = d }
+            cloneDays = try? await store.idleCloneDays()
         }
         .errorAlert($backupError)
         .errorAlert($idleError)
@@ -374,8 +379,9 @@ struct SettingsView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { aiStatus = OnDeviceModel.status }
         }
-        .fullScreenCover(item: $cleanSheet) { start in
-            CleanSheet(start: start, names: Dictionary(disk?.agents.map { ($0.id, $0.name) } ?? [], uniquingKeysWith: { a, _ in a })) {
+        // A sheet, so it swipes away once it can close. Closing it reloads the Disk row: a sweep it showed may have ended.
+        .sheet(item: $cleanSheet, onDismiss: { Task { await loadDisk() } }) { start in
+            CleanSheet(start: start, model: CleanModel(store: store, names: Dictionary(disk?.agents.map { ($0.id, $0.name) } ?? [], uniquingKeysWith: { a, _ in a }))) {
                 await loadDisk()
             }
         }
@@ -419,7 +425,7 @@ struct SettingsView: View {
         Section {
             LabeledContent("Free") {
                 Text(d.freeBytes.map(bytesText) ?? "Unknown")
-                    .foregroundStyle(d.isLow ? Theme.failure : .primary)
+                    .foregroundStyle(d.isLow ? Theme.failureInk : .primary)
             }
             .accessibilityIdentifier("diskFree")
             ForEach(d.agents.sorted { $0.bytes > $1.bytes }) { r in
@@ -469,7 +475,7 @@ struct SettingsView: View {
         } header: {
             Text("Disk")
         } footer: {
-            Text("Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Your Mac also removes build output untouched for 3 days, daily, and stops the processes and shuts down the Simulator device of an agent with no run for the idle timeout.")
+            Text("Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Your Mac also removes build output untouched for \(daysText(buildDays)), daily and in the workspaces of a ticket's agents when it ends, and the same in Xcode's DerivedData from agents' builds (your projects' entries stay)\(cloneDays.map { ", deletes a clone untouched for \(daysText($0)) once git says everything in it is pushed (its DerivedData goes with it)" } ?? ""), and stops the processes and shuts down the Simulator device of an agent with no run for the idle timeout.")
         }
     }
 
@@ -508,7 +514,7 @@ struct SettingsView: View {
             if let e = b.error {
                 Label("Failed \(e.at.formatted(.relative(presentation: .named))): \(e.message)", systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote)
-                    .foregroundStyle(Theme.failure)
+                    .foregroundStyle(Theme.failureInk)
                     .accessibilityIdentifier("backupError")
             }
             Picker("Back up to", selection: Binding(get: { folder }, set: { new in

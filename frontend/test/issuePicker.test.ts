@@ -1,15 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ATTACH, createdByMe, filterIssues } from "../src/lib/issueFilter.ts";
+import { createdByMe, filterIssues } from "../src/lib/issueFilter.ts";
 
 const issue = (title: string, number?: number, labels: string[] = []) =>
   ({ id: title, title, description: "", labels, owner: "", github: number ? { number } : null }) as never;
 const issues = [issue("Retry cap", 42), issue("Retry docs", 7, ["docs"]), issue("Local only"), issue("Fix #42 later")];
 const titles = (q: string, source: "all" | "loft" | "github") => filterIssues(issues, q, source).map((t: { title: string }) => t.title);
-
-test("the action is called Attach an issue", () => {
-  assert.equal(ATTACH, "Attach an issue");
-});
 
 test("All lists Loft-only and GitHub-origin issues together; the filter splits them", () => {
   assert.deepEqual(titles("", "all"), ["Retry cap", "Retry docs", "Local only", "Fix #42 later"]);

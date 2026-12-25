@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  TRY_IDEAS, createError, defaultLead, fixName, formView, leadsOf, loadProjectDraft, nameProblem, projectPath, saveProjectDraft,
+  GUIDE_ID, TRY_IDEAS, createError, fixName, formView, leadsOf, loadProjectDraft, nameProblem, planners, projectPath, saveProjectDraft, shouldGrill,
   type FormInput, type NameCheck,
 } from "../src/lib/newProject.ts";
 
@@ -30,22 +30,29 @@ test("Try chips are example sentences, not templates", () => {
   for (const t of TRY_IDEAS) assert.ok(t.idea.endsWith("."), t.label);
 });
 
-test("the Lead defaults to the last one talked to, else the first in team order", () => {
+test("Loft plans it first and by default, then the Leads in team order; Loft alone with no Lead", () => {
   const agents = [
     { id: "d", name: "Dev", role: "dev" },
     { id: "a", name: "A", role: "lead", group: "Acme" },
-    { id: "b", name: "B", role: "lead", group: "Beta" },
+    { id: "b", name: "B", role: "lead" },
   ];
-  const leads = leadsOf(agents);
-  assert.deepEqual(leads.map((l) => l.id), ["a", "b"]);
-  assert.equal(defaultLead(leads, "b"), "b");
-  assert.equal(defaultLead(leads, "d"), "a", "the last agent isn't a Lead");
-  assert.equal(defaultLead(leads, null), "a");
-  assert.equal(defaultLead([], "b"), null, "no Lead");
+  assert.deepEqual(leadsOf(agents).map((l) => l.id), ["a", "b"]);
+  assert.deepEqual(planners(agents), [
+    { id: GUIDE_ID, label: "Loft (sets up a new team)" },
+    { id: "a", label: "A · Acme" },
+    { id: "b", label: "B" },
+  ]);
+  assert.equal(GUIDE_ID, "loft", "the backend's LOFT_ID");
+  assert.deepEqual(planners([{ id: "d", name: "Dev", role: "dev" }]), [{ id: GUIDE_ID, label: "Loft (sets up a new team)" }]);
 });
 
 const ok = (name: string): NameCheck => ({ name, path: `~/projects/${name}`, problem: null });
 const base: FormInput = { name: "on-call", idea: "A rota", lead: "a", check: ok("on-call"), touched: false, creating: false };
+
+test("Loft's agent gets no grill on Create; a Lead does", () => {
+  assert.equal(shouldGrill(GUIDE_ID), false);
+  assert.equal(shouldGrill("lead-1"), true);
+});
 
 test("empty: Create waits for both Name and Idea, and untouched fields show no error", () => {
   assert.deepEqual(formView({ ...base, name: "", idea: "", check: null }), { nameError: null, taken: null, canCreate: false });
@@ -61,7 +68,7 @@ test("an invalid name shows only after blur or submit, and blocks Create", () =>
 });
 
 test("a taken name shows at once and blocks Create", () => {
-  const msg = "~/projects/loft already exists. Pick another name, or open it from Repos.";
+  const msg = "~/projects/loft already exists. Pick another name, or open it from Projects.";
   const v = formView({ ...base, name: "Loft", check: { name: "loft", path: "~/projects/loft", problem: { kind: "taken", message: msg } } });
   assert.equal(v.taken, msg);
   assert.equal(v.canCreate, false);
@@ -79,11 +86,15 @@ test("no Lead, or creating, blocks Create", () => {
 
 test("the error says what failed, that nothing was created, and what to do", () => {
   assert.equal(
-    createError("~/projects/x", "~/projects/x already exists. Pick another name, or open it from Repos."),
+    createError("~/projects/x", "~/projects/x already exists. Pick another name, or open it from Projects."),
     "Couldn't create ~/projects/x: ~/projects/x already exists. Nothing was created. Pick another name.",
   );
   assert.equal(createError("~/projects/x", "Failed to fetch"), "Couldn't create ~/projects/x: failed to fetch. Nothing was created. Check that Loft is running, then try again.");
   assert.match(createError("~/projects/x", "No Lead yet. A Lead plans new projects with you."), /no Lead yet\. Nothing was created\. Create a Lead/);
+  assert.equal(
+    createError("~/projects/x", "The Loft agent isn't set up. Restart Loft, then try again."),
+    "Couldn't create ~/projects/x: the Loft agent isn't set up. Nothing was created. Restart Loft, then try again.",
+  );
 });
 
 function memory() {

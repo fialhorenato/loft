@@ -964,6 +964,32 @@ final class LoftLegacyUITests: XCTestCase {
         XCTAssertTrue(any("ticketRow-QA", app).appears(timeout: 5), "back to the spec")
     }
 
+    /// #798: Loft issue links in a message get cards: a spec waiting for its Delivery with its progress and Start
+    /// delivery, which warns first when a ticket waits on another spec; a ticket with its parent; and none for an
+    /// issue this phone can't find. A card opens its issue.
+    func testIssueLinksInAMessageShowCards() {
+        let app = launch(["-fixture-specs", "-fixture-issue-links"])
+        openOrchestratorChat(app)
+        let card = { (prefix: String) in app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", prefix)) }
+        // Its progress shows once the Specs list's Deliveries load.
+        let spec = card("Spec: Offline mode, Ready, 0 of 2 tickets done").firstMatch
+        XCTAssertTrue(spec.appears(timeout: 5))
+        let ticket = card("Ticket: Implement backend endpoints").firstMatch
+        XCTAssertTrue(ticket.exists)
+        XCTAssertTrue(ticket.label.contains("Part of"), ticket.label)
+        XCTAssertEqual(card("Spec: ").count + card("Ticket: ").count, 2, "no card for the issue that doesn't exist")
+
+        let start = app.buttons["issueCardStart"]
+        XCTAssertTrue(start.appears(timeout: 5))
+        start.tap()
+        XCTAssertTrue(any("startWarning", app).appears(timeout: 3), "a ticket waits on octo/api#8")
+        any("startWarningCancel", app).tap()
+        XCTAssertTrue(start.appears(timeout: 3))
+
+        spec.tap()
+        XCTAssertTrue(any("delivery-start", app).appears(timeout: 5), "the spec's issue page, with its Delivery card")
+    }
+
     /// #149: an open spec on GitHub starts from the Delivery card and never merges here; Merge only for a plan kept
     /// in Loft that's ready.
     func testStartDeliveryAndMergeAppearOnlyWhenTheyApply() {
@@ -1090,6 +1116,21 @@ final class LoftLegacyUITests: XCTestCase {
         XCTAssertEqual(loft.value as? String, "Collapsed")
     }
 
+    /// #1088: the on-device summary is an extra line, never in place of the server's reason, which often has the
+    /// specifics: the folder a push changed, what a permission waits for.
+    func testNeedsYouShowsTheSummaryAndTheReason() {
+        let app = launch(["-fixture-pr-workflows", "-fixture-needs-you-summary", "A pull request needs your decision."])
+        app.buttons["needsYouSeeAll"].firstMatch.tap()
+        for (row, reason) in [("needsYou-pr_workflows", "It changed .github/workflows/"), ("needsYou-permission", "Waiting for your approval.")] {
+            let item = any(row, app)
+            XCTAssertTrue(item.appears(timeout: 5), row)
+            XCTAssertTrue(item.descendants(matching: .any)["needsYouSummary"].firstMatch.appears(timeout: 5), "\(row): the summary")
+            let shown = item.staticTexts["needsYouReason"].firstMatch
+            XCTAssertTrue(shown.exists, "\(row): the reason too")
+            XCTAssertTrue(shown.label.hasPrefix(reason), shown.label)
+        }
+    }
+
     /// #176: Settings › Backups shows the last backup and its error, Back up now clears it, and iCloud Drive is one
     /// tap after the privacy warning. A failing backup's Needs you item has Back up now too.
     func testBackupsInSettingsAndNeedsYou() {
@@ -1203,5 +1244,94 @@ final class LoftLegacyUITests: XCTestCase {
         XCTAssertFalse(any("autoSendBar", app).exists, "a brief never sends")
         app.buttons["briefUndo"].tap()
         XCTAssertEqual(composerValue(app), before, "what was said comes back word for word")
+    }
+
+    // Moved from the default suite (#1122): chat scrolling, popover placement and the loop bar's draft live in the views.
+
+    /// Stop on the chat's loop bar stops the loop and leaves a half-typed message in the composer (#841).
+    func testLoopBarStopKeepsTheDraft() {
+        let app = launch(["-fixture-loop"])
+        app.tabBars.buttons["Agents"].tap()
+        openAgent("QA Agent", app)
+        app.buttons["chatWithAgent"].tap()
+        let field = app.textFields["composerField"]
+        XCTAssertTrue(field.appears(timeout: 5))
+        field.tap()
+        field.typeText("Half a thought")
+        let stop = app.buttons["loopStop"]
+        XCTAssertTrue(stop.appears(timeout: 5))
+        stop.tap()
+        XCTAssertEqual(field.value as? String, "Half a thought", "the draft stays")
+    }
+
+    /// After a cold launch, a chat longer than a page opens on its newest messages: Needs you › Open chat shows the
+    /// approval card it was opened for (#625). The cached chat is there before the first layout, as on a real phone.
+    func testColdLaunchOpensTheChatOnItsNewestMessages() {
+        var app = launch(["-fixture-long-chat", "-fixture-risky-permission"])
+        app.tabBars.buttons["Agents"].tap()
+        openAgent("Backend Agent", app)
+        app.buttons["chatWithAgent"].tap()
+        XCTAssertTrue(text(containing: "Step 75 of", app).appears(timeout: 5))
+        sleep(3)  // the store saves its cache two seconds after a change
+        app.terminate()
+
+        app = launch(["-fixture-long-chat", "-fixture-risky-permission", "-keep-cache"])
+        app.buttons["needsYouSeeAll"].tap()
+        let item = any("needsYou-permission", app)
+        XCTAssertTrue(item.appears(timeout: 5))
+        item.buttons["Open chat"].tap()
+        let card = app.otherElements.matching(identifier: "approvalCard").firstMatch
+        XCTAssertTrue(card.appears(timeout: 5))
+        XCTAssertTrue(wait { card.isHittable }, "the approval card is in view, not 150 messages below")
+        XCTAssertFalse(app.buttons["Load earlier messages"].isHittable, "not on the oldest loaded messages")
+    }
+
+    /// Load earlier keeps your place: the item at the top stays put, both when the earlier messages are already
+    /// cached and when they come from the server (#630). The fixture's first page is the newest 100 of 150.
+    func testLoadEarlierKeepsYourPlace() {
+        let app = launch(["-fixture-long-chat"])
+        app.tabBars.buttons["Agents"].tap()
+        openAgent("Backend Agent", app)
+        app.buttons["chatWithAgent"].tap()
+        XCTAssertTrue(text(containing: "Step 75 of", app).appears(timeout: 5))
+        let load = app.buttons["Load earlier messages"]
+        // Each tap: the item at the top before it, and one that only the newly drawn page has.
+        for (path, top, new) in [("cached", "Step 46 of", "Step 26 of"), ("server", "Step 26 of", "Step 1 of")] {
+            // A tap on the status bar scrolls the chat to its oldest loaded message in one go: swiping up through
+            // 100 messages took over a minute (#663).
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 200, dy: 10)).tap()
+            XCTAssertTrue(wait { load.isHittable }, path)
+            let item = text(containing: top, app)
+            XCTAssertTrue(item.exists, path)
+            let before = item.frame.minY
+            load.tap()
+            XCTAssertTrue(text(containing: new, app).appears(timeout: 5), "\(path): the earlier page is drawn")
+            sleep(1)  // the scroll back to the kept item
+            // The old top item lands at the top of the view, where the button (and on the server path the row of
+            // tool calls) was: it moves up by about that much, not by the height of the page drawn above it.
+            XCTAssertEqual(item.frame.minY, before, accuracy: 80, "\(path): \(top) stays where it was")
+        }
+    }
+
+    /// A confirmation opens next to the button that asked for it (#661): on iPhone it's a popover, and attached to
+    /// the whole screen it pointed at an unrelated row near the top.
+    func testDeleteAgentConfirmationOpensNextToItsButton() {
+        let app = launch()
+        app.tabBars.buttons["Agents"].tap()
+        openAgent("QA Agent", app)
+        let delete = app.buttons["deleteAgent"]
+        XCTAssertTrue(app.buttons["chatWithAgent"].appears(timeout: 5))
+        // The bottom of a lazy list: swipe until the button is there and clear of the tab bar.
+        for _ in 0..<8 where !delete.exists || !delete.isHittable || delete.frame.maxY > app.tabBars.firstMatch.frame.minY - 8 { app.swipeUp() }
+        delete.tap()
+        let confirm = app.buttons["Delete agent and workspace"]
+        XCTAssertTrue(confirm.appears(timeout: 5))
+        XCTAssertLessThan(delete.frame.minY - confirm.frame.maxY, 150, "the confirmation sits just above Delete agent")
+    }
+
+    private func wait(_ done: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(5)
+        while !done(), Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.2)) }
+        return done()
     }
 }

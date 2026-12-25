@@ -41,7 +41,9 @@ test("the Lead option starts off, saves a change and shows a refusal and the log
   await act(async () => {});
   const sw = div.querySelector("[role=switch]")!;
   assert.equal(sw.getAttribute("aria-checked"), "false");
-  assert.match(div.textContent!, /No changes yet/);
+  // Off: the limits and their log stay folded under the row.
+  assert.equal(div.querySelectorAll("input[type=number]").length, 0);
+  assert.doesNotMatch(div.textContent!, /No changes yet/);
   await act(async () => (sw as HTMLElement).click());
   assert.deepEqual(sent[0], ["loft", { enabled: true }]);
   assert.match(div.textContent!, /user: turned on/);

@@ -10,6 +10,7 @@ Anything that can reach Loft's port and send a request. In particular:
 - **An agent's `curl`** (and a prompt injected into one). The user accepts this: agents on the Mac are trusted. It does not protect against an agent that edits Loft's files or reads the keys on disk either; that needs a separate OS user or sandbox, a different project.
 - **Another machine** on the network or tailnet that can open the port. Loft listens on the Mac; reaching it from outside is `tailscale serve` or the tailnet's own rules.
 - **There is no token**, so a loopback request is not special: Tailscale makes every request look local.
+- **Update from** (`update_from` in `PUT /api/settings`, #1006), and an Update click if one is added for it: an agent's `curl` can point auto-update at another branch of origin, like any other write.
 
 ## What still guards it
 1. **`Sec-Fetch-Site` on writes** (`guard::same_origin_writes`). A browser marks a cross-site `POST/PUT/PATCH/DELETE`; it is refused with 403. Our own frontend is `same-origin`; non-browsers (iPhone app, curl, MCP) send nothing and pass.

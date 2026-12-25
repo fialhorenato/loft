@@ -1,7 +1,10 @@
 import type { NeedsYouAction, NeedsYouList } from "./needsYou";
 import { errorText } from "./useAction.ts";
+import { newId } from "./id.ts";
 import type { AgentTemplate } from "./newAgent";
 import type { PlanName } from "./includedUsage";
+import type { UiGrill } from "./uiGrill";
+import type { FlowStep, LoftFlowView } from "./loftflow";
 
 export type Avatar = { svg: string };
 
@@ -29,6 +32,14 @@ export type Agent = {
   loop?: { prompt: string; interval_minutes: number; next_at: string } | null;
   /** `/schedule`: prompts Loft sends once, or at each due time of a repeat. */
   schedules?: { id: string; prompt: string; every: string | null; time: string | null; next_at: string }[];
+  /** The smart heartbeat: probes Loft runs with no model, and what to do when one changed. Missing from older servers. */
+  heartbeat?: Heartbeat;
+  /** Wakes the agent set itself with `schedule_wake`, soonest first. */
+  wakes?: AgentWake[];
+  /** Heartbeat runs in a row that ended in a silent acknowledgement. */
+  acks_in_row?: number;
+  /** When a heartbeat run last did something. */
+  last_acted_at?: string | null;
   allowed_tools: string[];
   disallowed_tools: string[];
   mcp_servers: Record<string, unknown>;
@@ -76,7 +87,19 @@ export type Agent = {
   unread_reply?: boolean;
   /** Agent messages in its chat (their ids) waiting for its current run to end. */
   queued_messages?: number[];
+  /** Of `queued_messages`, the ones held for Loft's restart into an update: no run takes them before it (older servers omit it). */
+  held_messages?: number[];
 };
+
+export type ProbeRun = { fingerprint: string; output: string; exit_code: number | null; checked_at: string; changed_at: string | null; error?: string | null };
+/** A probe the agent added (only it adds or removes them); the user can turn it off. `approved`: the user allowed its
+ * command; `refused`: why Loft turned it off when it asked ("denied", "no answer"). */
+export type Probe = { id: string; name: string; command: string; why?: string; enabled: boolean; approved?: boolean; refused?: string | null; created_at?: string; last?: ProbeRun | null };
+/** `approved_commands`: the probe and watch commands the user allowed for this agent; the same one doesn't ask again. */
+export type Heartbeat = { probes: Probe[]; approved_commands?: string[] };
+export type AgentWake = { id: string; at: string; reason: string; created_at: string; enabled?: boolean; watch?: string | null; approved?: boolean; refused?: string | null; watch_output?: string | null; watch_checked_at?: string | null };
+/** One line of the heartbeat log. `skipped` cost no model call. */
+export type Beat = { id: number; at: string; outcome: "skipped" | "woke" | "ack" | "acted" | "error" | string; reason: string; detail: string };
 
 /** The roles an agent can have, as stored in `Agent.role`, with what each does. */
 export const ROLES: { value: string; label: string; hint: string }[] = [
@@ -92,14 +115,14 @@ export const ROLES: { value: string; label: string; hint: string }[] = [
 /** The label an agent goes by, from its role: "Code reviewer", "Custom". No role yet reads as Custom. */
 export const roleLabel = (role?: string) => ROLES.find((r) => r.value === (role || "custom"))?.label ?? role ?? "Custom";
 
-export type RunningSubagent = { id: string; description: string; type: string; started_at: string };
+type RunningSubagent = { id: string; description: string; type: string; started_at: string };
 
 export type Message = {
   id: number;
   agent_id: string;
   run_id: string | null;
   role: "user" | "assistant" | "system" | "tool";
-  kind: "text" | "thinking" | "tool_use" | "tool_result" | "permission" | "error" | "notice" | "run_start" | "run_end" | "clear" | "compact" | "resume";
+  kind: "text" | "thinking" | "tool_use" | "tool_result" | "permission" | "error" | "notice" | "run_start" | "run_end" | "clear" | "compact" | "resume" | "remembered";
   content: string;
   meta: Record<string, any>;
   created_at: string;
@@ -122,7 +145,8 @@ export type TaskStatus = "inbox" | "ready" | "in_progress" | "blocked" | "waitin
 /** A Delivery as an issue page shows it. A spec's also lists its tickets: "elsewhere" ones are being built
  *  outside it (`skipped` says why), so it never hands them out. */
 /** An open ticket outside a spec that one of its tickets waits on (`owner/repo#n`), and the Delivery that owns it (null when it has none). */
-export type WaitsOn = { blocker: string; delivery: { repo: string; spec: number; started: boolean; issue_id: string | null } | null };
+/** `project` is the other spec's; `groups`, when its Start asks which group delivers it (as on its own read). */
+export type WaitsOn = { blocker: string; delivery: { repo: string; spec: number; project?: string; started: boolean; issue_id: string | null; groups?: string[] } | null };
 
 export type IssueDelivery = {
   /** "planned", "running", "final_review", "final_fixes", "needs_human", "stalled", "paused", "ready", "settled" or "merged". */
@@ -144,8 +168,14 @@ export type IssueDelivery = {
   /** A ticket, or the final review, waits for the user after too many changes rounds. */
   needs_human?: boolean;
   started: boolean;
+  /** Started and not done: a ready PR counts only while Loft still follows its CI. The Home's Live work and Active projects and the Project page count these. */
+  under_way: boolean;
   /** A Loft issue whose project can't hold its Delivery (no git repo of its own): why, instead of a Start button. */
   cannot_start?: string;
+  /** The spec's UI grill is running on this Designer: Start delivery waits until it ends or is stopped. Only before it started; an older server doesn't send it. */
+  ui_grill?: { agent_id: string; agent_name: string } | null;
+  /** UI tickets that only wait for the design (the LoftFlow's Design step), and the Designer whose UI grill the card offers until it starts. An older server doesn't send it. */
+  design_wait?: DesignWait | null;
   agent_id: string | null;
   agent_name: string | null;
   pr: number | null;
@@ -161,8 +191,9 @@ export type IssueDelivery = {
   current?: { number: number; title: string } | null;
   /** What the spec's tickets wait on outside it: starting it before those close leaves them waiting. */
   waits_on?: WaitsOn[];
-  /** `waiting_for_ci`: its reviewers all passed, only its CI is left (no agent on it), since `ci_since` (RFC 3339). */
-  tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null }[];
+  /** `waiting_for_ci`: its reviewers all passed, only its CI is left (no agent on it), since `ci_since` (RFC 3339).
+   *  `rounds`: its changes rounds so far; `log`: each submit, verdict and CI result, oldest first (an older server sends neither). */
+  tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; step?: string | null; rounds?: number; reviewers?: string[]; log?: import("./loftflowLive").TicketEvent[] }[];
   /** With a Lead on the team: the ready tickets nobody has yet, while the Lead hands them out. */
   waiting_for_lead?: number[];
   /** Tickets that had too many rounds of changes: no agent runs them until the user resumes. */
@@ -175,7 +206,24 @@ export type IssueDelivery = {
   no_ci?: string[];
   /** On a private repo: what the workflow check found, until the Delivery is done; null when there's nothing to warn about. An older server doesn't send it. */
   workflows?: WorkflowCheck | null;
+  /** An open spec on GitHub: its Owner, whose Loft delivers it (ADR 0008); null when it has none (open to the team). Only a spec's, and only once Loft knows its user. An older server doesn't send it. */
+  owner?: string | null;
+  /** The Owner is Loft's user: this Loft delivers it. Sent with `owner`. */
+  owner_is_you?: boolean;
+  /** A spec someone else owns: its tickets as GitHub has them now (`in_progress`: labelled `in-progress`, built in the Owner's Loft). */
+  github_tickets?: GithubTicket[];
+  /** A spec someone else owns whose tickets GitHub didn't give: why. */
+  github_error?: string;
+  /** A spec someone else owns whose UI grill (its `## UI` section) left its spec mockups in another Loft: Take over's confirmation warns. */
+  mockups_elsewhere?: boolean;
+  /** Not started, nobody planned it, and agents of more than one group work in its project: the groups Start delivery
+   *  asks the user to pick from. An older server doesn't send it. */
+  groups?: string[];
 };
+
+/** A spec's ticket as GitHub has it, on someone else's spec. `repo`: set when it isn't in the spec's repo (Take over
+ *  leaves its Owner as it is). */
+export type GithubTicket = { number: number; title: string; state: "closed" | "in_progress" | "open"; repo?: string };
 
 /** The workflow check of a private repo: each workflow's way of spending more Actions minutes than it needs to on the
  *  draft spec PR ("push_and_pull_request", "no_cancel_in_progress", "heavy_in_draft"), with the minutes each ticket will
@@ -261,6 +309,10 @@ export type GrillQuestion = {
   speak: string;
   kind: string;
   options: string[];
+  /** An image per option, in `options`' order: an upload's name, or null. Missing when no option has one, and from older Loft versions. */
+  option_previews?: (string | null)[];
+  /** An image shown with the question (an upload's name): a mockup or a diagram. Missing when there's none. */
+  preview?: string | null;
   /** The agent's proposed answer; "yes" accepts it. */
   recommendation: string;
   /** discuss: the answer is a comment, not a decision; decided: left to the agent, its recommendation stands; carried: sent unanswered. */
@@ -290,12 +342,12 @@ export type GrillSession = {
   questions: GrillQuestion[] | null;
   started_at: string;
   updated_at: string;
-  /** The new Project this grill was started for from Repos, for the chat's project strip. */
+  /** The new Project this grill was started for from Projects, for the chat's project strip. */
   project?: { name: string; path: string } | null;
 };
 
 /** A link to an issue the planning published. */
-export type PlannedIssue = { number: number; title: string; url: string };
+export type PlannedIssue = { number: number; title: string; url: string; /** A UI ticket. */ ui?: boolean };
 
 /** The end-of-planning card on a grill's final summary (`meta.grill.end_card`). */
 export type CardSpec = {
@@ -306,20 +358,28 @@ export type CardSpec = {
   delivery?: { repo: string; spec: number; standalone?: boolean; local?: boolean; started?: DeliveryStarted } | null;
   /** On a private repo whose workflows spend more than they need to: the workflow check, when the spec was published. */
   workflows?: WorkflowCheck;
+  /** A spec with UI tickets, when the team has a Designer: its UI grill. */
+  ui_grill?: UiGrill | null;
 };
 
 /** The first spec sits at the top (older cards have only that one); further specs of the grill are in `more`. */
 export type EndCard = CardSpec & {
+  /** "ui" for the end of a UI grill: its spec, its UI tickets and the spec's Start delivery, with no team check. */
+  kind?: "ui";
   more?: CardSpec[];
   /** Left in the composer after Clear context, never sent by Loft. Empty once every spec has a Delivery. */
   next_message: string;
-  /** Roles no agent in the project fills: "dev", "code_reviewer", "qa", "security". */
+  /** Roles no agent in the project fills: "dev", "code_reviewer", "qa", "security", and "designer" for a spec with UI tickets. */
   missing_roles: string[];
   /** The message "Set up the team with lofty" sends, when roles are missing; `sent_at` once it was sent. */
   setup: { agent_id: string; message: string; sent_at?: string } | null;
 };
 
-export type DeliveryStarted = { ticket: number; title?: string; agent_id: string; agent_name: string; at: string };
+/** UI tickets waiting for the design (`#41`, or a plan kept in Loft's titles in quotes), and the project's Designer, null once its UI grill started or with no Designer. */
+export type DesignWait = { tickets: string[]; designer: { agent_id: string; agent_name: string } | null };
+
+/** `design`: started with only UI tickets waiting for the design (`ticket` is then 0). */
+export type DeliveryStarted = { ticket: number; title?: string; agent_id: string; agent_name: string; at: string; design?: string[] };
 
 /** A phone registered for push (`/api/devices`). */
 export type PushDevice = {
@@ -362,7 +422,45 @@ export type PushStatus = {
   devices: number;
 };
 
-export type Memory = { id: number; agent_id: string; title: string; content: string; tags: string; created_at: string };
+export const MEMORY_TYPES = ["user", "feedback", "project", "reference", "episode", "procedure"] as const;
+export type MemoryType = (typeof MEMORY_TYPES)[number];
+
+/** A long-term memory (research/always-on/06): typed, scoped, and kept with its history. */
+export type Memory = {
+  id: number;
+  agent_id: string;
+  title: string;
+  content: string;
+  tags: string;
+  created_at: string;
+  updated_at: string | null;
+  /** "" for a memory saved before types, until its agent's memory is next consolidated. */
+  type: MemoryType | "";
+  scope: "agent" | "team";
+  team: string;
+  pinned: boolean;
+  valid_from: string;
+  /** Set once it ended: forgotten, merged, contradicted, or (with `version_of`) an old version. */
+  valid_to: string | null;
+  superseded_by: number | null;
+  version_of: number | null;
+  end_reason: string;
+  /** user, agent_run, web, github, email, agent, dream, import; "" for older ones. */
+  source: string;
+  source_ref: string;
+  confidence: number | null;
+  last_used_at: string | null;
+  use_count: number;
+  stale: boolean;
+  /** Its agent's (not a teammate's, for a team memory). */
+  own?: boolean;
+  /** The teammate who saved a team memory. */
+  by?: string | null;
+  /** The chat message of the run it was learned in. */
+  source_msg?: number | null;
+};
+
+export type MemoryEdit = Partial<{ title: string; content: string; type: MemoryType; pinned: boolean; tags: string }>;
 
 export type PermissionRequest = {
   id: string;
@@ -372,7 +470,12 @@ export type PermissionRequest = {
   source: "prompt" | "request" | "questions";
   tool_name: string;
   input: Record<string, any>;
+  /** Loft's sentence (for `request`, the agent's own words). */
   reason: string;
+  /** The agent's own words under Loft's sentence (set_group, create_agent, set_schedule); empty when none. */
+  said?: string;
+  /** Loft's title when the tool name wouldn't say what's asked ("Dev wants to watch a command"); absent otherwise. */
+  title?: string;
   rule: string;
   status: "pending" | "allowed_once" | "allowed_always" | "denied" | "expired";
   created_at: string;
@@ -385,6 +488,20 @@ export type Commit = {
   timestamp: number;
   insertions: number | null;
   deletions: number | null;
+  /** The author's GitHub login, when Loft could tell it; only `activity` sends it. */
+  login?: string;
+};
+
+/** One author of a project's commits in the last 30 days. */
+export type Contributor = {
+  name: string;
+  login: string | null;
+  /** commits in the last 30 days */
+  commits: number;
+  /** their newest commit, epoch seconds */
+  last: number;
+  /** their commits per day for the last 182 days, oldest first, like `Repo.daily` */
+  daily: number[];
 };
 
 export type LeadDeliveryOptions = { enabled: boolean; resumes_per_hour: number; resumes_per_day: number; running_deliveries: number };
@@ -550,7 +667,7 @@ export type AgentsSummary = {
 export type FileEntry = { path: string; dir: boolean; depth: number; size: number; is_repo: boolean };
 
 /** Herdr UI on this machine (`GET /api/herdr`). */
-export type HerdrStatus = {
+type HerdrStatus = {
   herdr: { path: string; version: string | null } | null;
   /** Loft's plugin as Herdr has it linked, if it is. */
   linked: { root: string; enabled: boolean } | null;
@@ -562,15 +679,32 @@ export type HerdrStatus = {
 };
 
 export type UpdateStatus = {
-  phase: "disabled" | "up_to_date" | "waiting" | "updating" | "restart" | "error" | "blocked";
+  phase: "disabled" | "up_to_date" | "waiting" | "available" | "updating" | "restart" | "error" | "blocked";
   current: string;
+  /** The branch Loft follows: Update from in Settings, else the checkout's; null when detached (older servers omit it). */
+  branch?: string | null;
   latest: string | null;
+  /** For "available": the full sha of `latest`, which the Update click sends (older servers omit it). */
+  latest_sha?: string | null;
+  /** For "available": the subject line of the commit it offers (older servers omit it). */
+  subject?: string | null;
+  /** Whether each new commit on `branch` waits for the Update click: it isn't origin's default branch (older servers omit it). */
+  asks?: boolean;
+  /** origin's default branch, which updates by itself (older servers omit it). */
+  default_branch?: string | null;
   running_agents: number;
   error: string | null;
   /** For "restart": why the restart hasn't happened. For "blocked": why the checkout can't update. */
   why: string | null;
   /** A voice rebuild: when its build, then its restart, began. */
   since?: string | null;
+  /** For "restart": the sweep or clean the restart waits for, with its build on disk, and since when. */
+  before_restart?: { what: "sweeping" | "sweep" | "clean" | "runs"; since: string } | null;
+  /** For "updating": the step it is on ("Pulling develop", "Building backend") and since when (older servers omit them). */
+  step?: string | null;
+  step_since?: string | null;
+  /** New runs held while the built update waits for the running ones to end; they start after the restart (older servers omit it). */
+  held_runs?: number;
 };
 
 export type Settings = {
@@ -580,12 +714,22 @@ export type Settings = {
   /** Always "" from the server; see SettingsView.github_token_set. */
   github_token: string;
   auto_update: boolean;
+  /** The branch of origin auto-update follows; "" follows the checkout's own, as before. Saving another switches to it. */
+  update_from?: string;
   show_simulator: boolean;
+  /** Session, week, RAM and temperature as meters in the top bar; off (Menu, the default) puts them in its status menu. Missing from older servers. */
+  readings_in_bar?: boolean;
   messaging_rules: boolean;
   /** Where the daily backups go; "" is Loft/backups in the system's data folder (~/Library/Application Support on a Mac, %APPDATA% on Windows). */
   backup_dir: string;
   /** Hours with no run before an agent counts as idle and Loft shuts its Simulator device down. At least 1. */
   idle_timeout_hours: number;
+  /** Days with no change after which the sweep removes build output: a whole number from 1 to 365, 3 by default. */
+  build_output_days: number;
+  /** Days with no change after which the sweep deletes a clone or worktree git says is safe: a whole number from 1 to 365, 7 by default. */
+  idle_clone_days: number;
+  /** MB an agent's notes/ + scratch/ take together past which Needs you warns and Clean shows the agent: 500 by default. */
+  notes_warn_mb: number;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
   handoff_auto_approve?: "none" | "low" | "medium" | "high";
   /** Windows and Linux: build with voice (CMake and LLVM needed). Off until the user turns it on. */
@@ -603,13 +747,20 @@ export type BackupStatus = {
 
 /** Every agent's workspace size, whether it is busy, how many processes it left running, and the disk's free space. */
 export type WorkspaceSizes = {
-  /** `busy`: in a run, so Clean can't remove its items. `processes`: how many an idle agent left running. */
-  agents: { id: string; name: string; bytes: number; busy: boolean; processes: number }[];
+  /** `busy`: in a run, so Clean can't remove its items. `processes`: how many an idle agent left running.
+   * `notes_bytes`: what its notes/ + scratch/ take together, as last measured (when Loft starts, when its run ends, and after a sweep or clean). */
+  agents: { id: string; name: string; bytes: number; busy: boolean; processes: number; notes_bytes: number }[];
   free_bytes: number | null;
   low_disk_bytes: number;
+  /** Past this, an agent's notes/ + scratch/ get a warning: Settings → Disk's MB. */
+  notes_warn_bytes: number;
   /** The shared Rust build cache: whether sccache is installed, what its cache takes, and its cap. */
   sccache: { installed: boolean; bytes: number; limit_bytes: number };
-};
+} & MeasuredSizes;
+
+/** The sizes are the last measured: when the oldest shown was (null: just now), and whether old ones are being
+ * measured again (asked again once done, they show the new ones). */
+export type MeasuredSizes = { measured_at: string | null; measuring: boolean };
 /** A process an idle agent left running, listed in Clean; `age_secs` is how long ago it started. */
 export type LeftProcess = { pid: number; command: string; age_secs: number };
 /** What a clean leaves, and why; `rel` is inside the agent's workspace, empty for all of it. */
@@ -622,7 +773,8 @@ export type CleanItem = {
   path: string;
   rel: string;
   name: string;
-  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink";
+  /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). */
+  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived";
   bytes: number;
   changed: string;
   command: string;
@@ -652,6 +804,10 @@ export type CleanLog = {
   /** "Cleaning Loft Tester…" while running, then "Cleaned Loft Tester"; empty in an older log. */
   title?: string;
   running: boolean;
+  /** A sweep's, not the user's clean: each has its own live log. Missing from older Loft versions. */
+  sweep?: boolean;
+  /** When it finished; missing while it runs and from older Loft versions. */
+  ended_at?: string | null;
   /** `done` is what was done when it isn't a removal, like "Shut down" a Simulator device (`rel` is its name). */
   lines: { agent: string; path: string; rel: string; bytes: number; error: string | null; command: string; done?: string }[];
   skipped: CleanSkip[];
@@ -672,7 +828,7 @@ export type GithubBudget = {
 
 /** A Billing account's Included usage in Linux minutes and dollars: the plan GitHub says (`github`, when the token may
  *  read it), else the one the user picked (`chosen`), else Free (`presumed`). */
-export type IncludedUsage = { plan: PlanName; minutes: number; dollars: number; source: "github" | "chosen" | "presumed" };
+type IncludedUsage = { plan: PlanName; minutes: number; dollars: number; source: "github" | "chosen" | "presumed" };
 
 /** A Billing account's (org or account) GitHub Actions minutes this month, in UTC, as Linux minutes and dollars: the
  *  minutes GitHub's billing took off the org's Included usage, its private repos' (`billing`, when the token has
@@ -707,7 +863,7 @@ export type ActionsAccounts = {
 };
 
 /** A plan to pick for a Billing account: one of GitHub's, or other minutes. */
-export type PlanChoice = { plan: Exclude<PlanName, "other"> } | { plan: "other"; minutes: number };
+type PlanChoice = { plan: Exclude<PlanName, "other"> } | { plan: "other"; minutes: number };
 
 /** A project's repo minutes this month and its Billing account's month; `repo` is null when the project isn't on GitHub. */
 export type ProjectActions =
@@ -769,7 +925,7 @@ export type SettingsView = {
 export type ClaudeLogin = { logged_in: boolean; account: string | null; plan: string | null; note: string | null; steps: string };
 
 /** Claude plan limits, as in Claude Code's /usage. percent is 0–100. */
-export type UsageWindow = { key: string; label: string; percent: number; resets_at: string | null };
+type UsageWindow = { key: string; label: string; percent: number; resets_at: string | null };
 export type Usage = { windows: UsageWindow[]; error: string | null };
 
 /** The Mac's hottest CPU die sensor and memory, sampled every 30 s. Null where it can't be read. */
@@ -786,7 +942,10 @@ export type SystemReading = {
 
 /** A folder suggested for the Projects folder: `label` is `path` with `~` for home; `repos` counts the git repos in it. */
 export type FolderSuggestion = { path: string; label: string; repos: number };
-export type Info = { projects_dir: string; storage_dir: string; github_token: boolean; version: string; platform: string; features: string[] };
+export type Info = { projects_dir: string; storage_dir: string; github_token: boolean; version: string; platform: string; features: string[]; older_build?: OlderBuild | null };
+/** start.sh's build failed and Loft runs the older build on disk (updater.rs): the short shas of the running build and
+ *  of the checkout's HEAD, the build's first error lines, and the fix. */
+export type OlderBuild = { running: string; head: string; error: string; fix: string; since: string };
 
 /** One of a project's settings: its choices, Loft's default, its value and, once changed, when and by which agent (none: the user).
  *  A `branch` setting takes one of the repo's branches (`projectBranches`) instead of `choices`; empty is the repo's default branch.
@@ -800,7 +959,10 @@ type ProjectSettingBase = {
   changed: { at: string; agent: { id: string; name: string } | null } | null;
 };
 /** One role that can review each ticket: the project's agent in it (none when the team has none) and whether it does. */
-export type ReviewerRow = { role: string; label: string; note: string; agent: { id: string; name: string; avatar: Avatar } | null; on: boolean };
+export type ReviewerAgent = { id: string; name: string; avatar: Avatar };
+/** A reviewer role in Project settings: the agent a Delivery of the project wakes in it, or, when that depends on the
+ *  group delivering (the project is in more than one group), `groups` with each group's agent and no `agent`. */
+export type ReviewerRow = { role: string; label: string; note: string; agent: ReviewerAgent | null; groups: { group: string; agent: ReviewerAgent | null }[] | null; on: boolean };
 export type ProjectSetting =
   | (ProjectSettingBase & { kind: "choice" | "branch" | "merge_method"; default: string; value: string })
   | (ProjectSettingBase & { kind: "reviewers"; default: string[]; value: string[]; reviewers: ReviewerRow[] })
@@ -898,13 +1060,15 @@ export const api = {
   leadDelivery: (project: string) => req<LeadDeliveryView>("GET", `/projects/lead-delivery?project=${encodeURIComponent(project)}`),
   saveLeadDelivery: (project: string, change: Partial<LeadDeliveryOptions>) => req<LeadDeliveryView>("PUT", "/projects/lead-delivery", { project, ...change }),
   restart: () => req<{ ok: boolean }>("POST", "/restart"),
+  /** "Update to <sha>": installs the commit an update from another branch offers; refused once the branch moved on. */
+  installUpdate: (sha: string) => req<{ ok: boolean }>("POST", "/update/install", { sha }),
   herdrStatus: () => req<HerdrStatus>("GET", "/herdr"),
   /** Builds the client, links Loft's plugin into this machine's Herdr and opens the agents' tabs. */
   herdrSetup: () => req<{ ok: boolean; done: string[]; message: string }>("POST", "/herdr/setup"),
   backups: () => req<BackupStatus>("GET", "/backups"),
   workspaces: () => req<WorkspaceSizes>("GET", "/workspaces"),
   /** What Clean on one agent, or Clean all, lists: each workspace's top-level items. */
-  cleanPreview: (agent?: string) => req<{ items: CleanItem[] }>("GET", agent ? `/workspaces/clean/preview?defer=1&agent=${encodeURIComponent(agent)}` : "/workspaces/clean/preview?defer=1"),
+  cleanPreview: (agent?: string) => req<{ items: CleanItem[] } & MeasuredSizes>("GET", agent ? `/workspaces/clean/preview?defer=1&agent=${encodeURIComponent(agent)}` : "/workspaces/clean/preview?defer=1"),
   /** The folders in `rel` inside one of the agent's main clones. */
   cleanFolders: (agent: string, rel: string) => req<{ items: CleanItem[] }>("GET", `/workspaces/clean/folders?agent=${encodeURIComponent(agent)}&rel=${encodeURIComponent(rel)}`),
   /** Runs Clean's read-only git check in one of the agent's clones or worktrees; only on the user's click. */
@@ -912,7 +1076,8 @@ export const api = {
   /** Removes the previewed folders the user kept ticked. */
   clean: (agent: string | undefined, paths: string[], anyway: CleanAnyway[] = []) => req<CleanLog>("POST", "/workspaces/clean", { agent, paths, anyway }),
   /** The running or last clean's log, the daily sweep's included. */
-  cleanLog: () => req<CleanLog>("GET", "/workspaces/log"),
+  /** `sweep`: that kind's own log, a sweep's or the user's clean's; without, the user's running clean, else the latest. */
+  cleanLog: (sweep?: boolean) => req<CleanLog>("GET", sweep === undefined ? "/workspaces/log" : `/workspaces/log?sweep=${sweep}`),
   /** What each idle agent left running, by agent id. */
   leftRunning: () => req<Record<string, LeftProcess[]>>("GET", "/workspaces/processes"),
   /** Stops what an agent not in a run left running (409 when it is in one). */
@@ -930,7 +1095,8 @@ export const api = {
   createProject: (b: { name: string; idea: string; lead_id: string }) =>
     req<{ ok: boolean; project: { name: string; path: string }; agent_id: string; session_id: string | null }>("POST", "/projects", b),
   github: (refresh = false) => req<Record<string, GithubInfo>>("GET", `/repos/github${refresh ? "?refresh=true" : ""}`),
-  commits: (name: string) => req<Commit[]>("GET", `/repos/${encodeURIComponent(name)}/commits`),
+  /** A Project page's last 30 commits and the contributors of the last 30 days, most commits first. */
+  activity: (name: string) => req<{ commits: Commit[]; contributors: Contributor[] }>("GET", `/repos/${encodeURIComponent(name)}/activity`),
   /** Folders for what's typed in Settings → Projects folder: the typed parent's, then the ones found by name in home. */
   suggestFolders: (q: string) => req<FolderSuggestion[]>("GET", `/folders/suggest?q=${encodeURIComponent(q)}`),
   /** The Agent templates, their instructions filled in for `project` ("" before one is picked). */
@@ -940,9 +1106,13 @@ export const api = {
   /** Asks Loft's own agent `loft` to set up an agent in a reviewer role the project's team has no one in. */
   /** Gives the agents whose main project it is the project's team defaults that are set; `applied` names the ones it changed. */
   applyTeamDefaults: (project: string) => req<ProjectSettingsView & { applied: { id: string; name: string }[] }>("POST", "/project-settings/apply-team", { project }),
-  createReviewer: (project: string, role: string) => req<{ agent: { id: string; name: string }; message: string }>("POST", "/project-settings/reviewer", { project, role }),
   projectBranches: (project: string) => req<ProjectBranches>("GET", `/project-settings/branches?project=${encodeURIComponent(project)}`),
   projectMergeMethods: (project: string) => req<ProjectMergeMethods>("GET", `/project-settings/merge-methods?project=${encodeURIComponent(project)}`),
+  projectLabels: (project: string) => req<{ repo: string; labels: string[] }>("GET", `/project-settings/labels?project=${encodeURIComponent(project)}`),
+  loftflow: (project: string) => req<LoftFlowView>("GET", `/projects/loftflow?project=${encodeURIComponent(project)}`),
+  setLoftflow: (project: string, steps: FlowStep[]) => req<LoftFlowView>("PUT", "/projects/loftflow", { project, steps }),
+  draftLoftflow: (project: string, text: string) => req<{ lead: { id: string; name: string; avatar: Avatar } }>("POST", "/projects/loftflow/draft", { project, text }),
+  decideLoftflow: (id: number, decision: "approve" | "reject") => req<LoftFlowView>("POST", `/projects/loftflow/proposals/${id}`, { decision }),
 
   agents: () => req<Agent[]>("GET", "/agents"),
   /** Only what the ⌘J shortcut reads; see docs/needs-you-api.md for the whole item. */
@@ -957,6 +1127,8 @@ export const api = {
   needsYouCall: (a: NeedsYouAction, body?: Record<string, unknown>) =>
     req<{ delivered_to?: unknown }>(a.method ?? "POST", (a.path ?? "").replace(/^\/api(?=\/)/, ""), body ?? a.body ?? {}),
   agentsSummary: () => req<AgentsSummary>("GET", "/agents/summary?totals=true"),
+  /** The Home's Stats tab: this calendar week and the 11 before it. */
+  weekStats: () => req<import("./weekStats").WeekStats>("GET", "/stats/weeks"),
   createAgent: (a: Partial<Agent>) => req<Agent & { notice?: string }>("POST", "/agents", a),
   reorderAgents: (ids: string[]) => req<{ ok: boolean }>("PUT", "/agents/order", { ids }),
   updateAgent: (id: string, a: Partial<Agent>) => req<Agent & { notice?: string }>("PATCH", `/agents/${id}`, a),
@@ -970,9 +1142,12 @@ export const api = {
     req<{ ok: boolean; queued: boolean }>("POST", `/agents/${id}/messages`, {
       text, images, ...(taskId ? { meta: { task_id: taskId } } : {}), ...(replyTo != null ? { reply_to: replyTo } : {}),
     }),
-  /** "Set up the team with lofty" on an end-of-planning card: sends its setup message once. */
+  /** "Set up the team with lofty" on an end-of-planning card, or "Ask lofty for a Designer" under a UI grill: sends its setup message once. */
   sendTeamSetup: (id: string, messageId: number) =>
     req<{ ok: boolean; duplicate?: boolean; message: Message }>("POST", `/agents/${id}/messages/${messageId}/team-setup`),
+  /** "UI grill" on an end-of-planning card's spec `entry` (0 the top one, then `more`'s): starts the Designer's UI grill, once. */
+  startUiGrill: (id: string, messageId: number, entry: number) =>
+    req<{ ok: boolean; duplicate?: boolean; message: Message }>("POST", `/agents/${id}/messages/${messageId}/ui-grill?entry=${entry}`),
   /** "Start delivery" on an end-of-planning card: starts the spec's first ready ticket on the team's Dev, once. */
   startDelivery: (id: string, messageId: number, repo: string, spec: number, initGit = false) =>
     req<{ ok: boolean; duplicate?: boolean; needs_git?: boolean; dir?: string; message: Message }>("POST", `/agents/${id}/messages/${messageId}/start-delivery?repo=${encodeURIComponent(repo)}&spec=${spec}${initGit ? "&init_git=true" : ""}`),
@@ -1006,7 +1181,6 @@ export const api = {
   tasks: () => req<Task[]>("GET", "/issues"),
   /** Reads the projects' GitHub issues now; new and changed ones arrive as task events. */
   syncIssues: () => req<MirrorSync>("POST", "/issues/sync", {}),
-  task: (id: string) => req<Task>("GET", `/issues/${id}`),
   pushStatus: () => req<PushStatus>("GET", "/push"),
   configurePush: (b: { key_id?: string; team_id?: string; bundle_id?: string; key_p8?: string; remove_key?: boolean; relay_key?: string; remove_relay_key?: boolean; relay_url?: string }) =>
     req<PushStatus>("PUT", "/push", b),
@@ -1023,10 +1197,10 @@ export const api = {
   commentTask: (id: string, text: string, opts: { send: boolean; github: boolean; reopen: boolean; agent_id?: string }) =>
     req<{ comment: TaskComment | null; queued?: boolean; delivered_to?: string | null; task?: Task }>("POST", `/issues/${id}/comments`, {
       text,
-      client_id: crypto.randomUUID(),
+      client_id: newId(),
       ...opts,
     }),
-  createTask: (t: Partial<Task> & { title: string }) => req<Task>("POST", "/issues", { ...t, id: crypto.randomUUID() }),
+  createTask: (t: Partial<Task> & { title: string }) => req<Task>("POST", "/issues", { ...t, id: newId() }),
   updateTask: (id: string, p: Partial<Omit<Task, "owner">> & { owner?: string | null }) => req<Task>("PATCH", `/issues/${id}`, p),
   runTask: (id: string, agentId?: string, note = "") => req<{ task: Task; queued: boolean }>("POST", `/issues/${id}/execute`, { agent_id: agentId, note }),
   cancelTask: (id: string, stopRun: boolean) => req<{ task: Task; stopped: boolean }>("POST", `/issues/${id}/cancel`, { stop_run: stopRun }),
@@ -1040,11 +1214,16 @@ export const api = {
   /** A standalone ticket's or a spec's Delivery: whether it started, who has it, its PR and a spec's tickets; null when it has none. */
   /** Every spec's Delivery in one read, for the Issues page's spec views. */
   deliverySummaries: () => req<import("./specViews").DeliverySummary[]>("GET", "/deliveries/summary"),
+  /** The Home's Live work: the Deliveries under way in every project, the agents running outside one, the idle ones. */
+  liveWork: () => req<import("./liveWork").LiveWork>("GET", "/deliveries/live"),
   issueDelivery: (id: string) => req<IssueDelivery | null>("GET", `/issues/${id}/delivery`),
-  /** "Start delivery" on a standalone ticket or a spec: its branch, its draft PR and the team's Dev, once. */
-  startIssueDelivery: (id: string) => req<IssueDelivery & { ok: boolean; duplicate: boolean; ticket: number }>("POST", `/issues/${id}/start-delivery`),
+  /** "Start delivery" on a standalone ticket or a spec: its branch, its draft PR and the team's Dev, once. `group`: the
+   *  group picked to deliver it, when the Delivery's read lists `groups`. */
+  startIssueDelivery: (id: string, group?: string) => req<IssueDelivery & { ok: boolean; duplicate: boolean; ticket: number }>("POST", `/issues/${id}/start-delivery${group ? `?group=${encodeURIComponent(group)}` : ""}`),
   /** Resume on a stalled or paused Delivery: Loft checks what was done meanwhile, then wakes only the agent its step waits on. */
   resumeIssueDelivery: (id: string) => req<IssueDelivery & { ok: boolean; message: string }>("POST", `/issues/${id}/resume-delivery`),
+  /** Take over on a spec someone else owns: you become the Owner of the spec and its open tickets on GitHub, so this Loft delivers it. */
+  takeOverSpec: (id: string) => req<{ ok: boolean; already: boolean; owner: string; previous: string | null; mockups_elsewhere: boolean; message: string }>("POST", `/issues/${id}/take-over`, {}),
   /** Pause on a running Delivery: Loft stops the run working on it and sends no more wakes until Resume. */
   pauseIssueDelivery: (id: string) => req<IssueDelivery & { ok: boolean; message: string }>("POST", `/issues/${id}/pause-delivery`),
   /** Reopen a done Delivery for tickets published since: its spec PR goes back to draft, and the Lead (or Dev) is woken. */
@@ -1056,18 +1235,28 @@ export const api = {
   grill: (id: string) => req<GrillSession>("GET", `/agents/${id}/grill`).catch(() => null),
   /** `note`, with "send": the Round note that goes with the round. */
   grillCommand: (sessionId: string, command: "send" | "decide" | "pause" | "resume" | "end", questionId?: string, note?: { text: string; images: string[] }) =>
-    req<{ ok: boolean; session: GrillSession }>("POST", `/grill/${sessionId}/command`, { command, question_id: questionId, client_id: crypto.randomUUID(), note }),
+    req<{ ok: boolean; session: GrillSession }>("POST", `/grill/${sessionId}/command`, { command, question_id: questionId, client_id: newId(), note }),
   /** Holds an answer to a round question (Loft doesn't run the agent until the round is sent). "Yes" accepts the recommendation. */
   /** Holds an answer to one question of the open round; with `discuss`, it is a comment for the agent instead of a decision. */
   grillAnswer: (agentId: string, sessionId: string, questionId: string, text: string, discuss = false, images: string[] = []) =>
     req<{ ok: boolean }>("POST", `/agents/${agentId}/messages`, { text, images, meta: { grill: { role: "answer", session_id: sessionId, question_id: questionId, discuss } } }),
   /** Asks a Planning agent for a grill; the backend opens the session. */
-  grillStart: (agentId: string, text: string) =>
-    req<{ ok: boolean }>("POST", `/agents/${agentId}/messages`, { text, client_id: crypto.randomUUID(), meta: { grill: { role: "start_request" } } }),
+  grillStart: (agentId: string, text: string, images: string[] = []) =>
+    req<{ ok: boolean }>("POST", `/agents/${agentId}/messages`, { text, images, client_id: newId(), meta: { grill: { role: "start_request" } } }),
+  /** `/grill-ui <topic>`: starts a UI grill on that free topic in this agent's chat, or on the team's Designer; `busy`
+   *  when that Designer is in another grill and nothing started. The backend opens the session; `images` go with its
+   *  start to whichever agent runs it. */
+  uiGrillStart: (agentId: string, topic: string, images: string[] = []) =>
+    req<{ ok: boolean; duplicate?: boolean; busy?: boolean; agent_id?: string }>("POST", `/agents/${agentId}/ui-grill`, { topic, images, client_id: newId() }),
   restartRun: (id: string) => req("POST", `/agents/${id}/restart`),
   resetSession: (id: string) => req<Agent>("POST", `/agents/${id}/reset-session`),
   loopStart: (id: string, interval: string, prompt: string) => req<{ ok: boolean }>("POST", `/agents/${id}/loop`, { interval, prompt }),
   scheduleAdd: (id: string, text: string) => req<{ ok: boolean }>("POST", `/agents/${id}/schedules`, { text }),
+  heartbeats: (id: string) => req<{ beats: Beat[] }>("GET", `/agents/${id}/heartbeats`),
+  heartbeatCheck: (id: string) => req<{ changed: string[]; failed: string[] }>("POST", `/agents/${id}/heartbeat/check`),
+  wakeToggle: (id: string, wid: string, enabled: boolean) => req<{ ok: boolean }>("POST", `/agents/${id}/wakes/${wid}`, { enabled }),
+  probeToggle: (id: string, pid: string, enabled: boolean) => req<{ ok: boolean }>("POST", `/agents/${id}/probes/${pid}`, { enabled }),
+  forgetCommand: (id: string, command: string) => req<{ ok: boolean }>("DELETE", `/agents/${id}/approved-commands`, { command }),
   scheduleCancel: (id: string, sid: string) => req<{ ok: boolean }>("DELETE", `/agents/${id}/schedules/${sid}`),
   agentCommand: (id: string, name: string, arg: string) => req<{ text: string }>("POST", `/agents/${id}/command`, { name, arg }),
   loopStop: (id: string) => req<{ ok: boolean }>("DELETE", `/agents/${id}/loop`),
@@ -1085,9 +1274,21 @@ export const api = {
   exportSaved: (id: number, project: string) => req<PullRequest>("POST", `/saved/${id}/export`, { project }),
   updateSaved: (id: number, title: string, tag: string, content: string) => req<SavedItem>("PUT", `/saved/${id}`, { title, tag, content }),
   deleteSaved: (id: number) => req<{ ok: boolean }>("DELETE", `/saved/${id}`),
-  memories: (id: string) => req<Memory[]>("GET", `/agents/${id}/memories`),
-  addMemory: (id: string, title: string, content = "", tags = "") => req<Memory>("POST", `/agents/${id}/memories`, { title, content, tags }),
+  /** Current memories (its own and its team's); with `q`, found by meaning and words, best first. */
+  memories: (id: string, q = "") => req<Memory[]>("GET", `/agents/${id}/memories${q ? `?${new URLSearchParams({ q })}` : ""}`),
+  addMemory: (id: string, title: string, content = "", opts: { type?: MemoryType; pinned?: boolean; scope?: "agent" | "team"; tags?: string } = {}) =>
+    req<Memory>("POST", `/agents/${id}/memories`, { title, content, ...opts }),
+  editMemory: (id: string, mid: number, e: MemoryEdit) => req<Memory>("PATCH", `/agents/${id}/memories/${mid}`, e),
+  /** Forgets it: it stays in the history, where `restoreMemory` brings it back. */
   deleteMemory: (id: string, mid: number) => req("DELETE", `/agents/${id}/memories/${mid}`),
+  restoreMemory: (id: string, mid: number) => req<Memory>("POST", `/agents/${id}/memories/${mid}/restore`),
+  /** Its old versions, and the memories merged into it or replaced by it, newest first. */
+  memoryHistory: (id: string, mid: number) => req<Memory[]>("GET", `/agents/${id}/memories/${mid}/history`),
+  /** Forgotten, merged and contradicted memories, last ended first. */
+  endedMemories: (id: string) => req<Memory[]>("GET", `/agents/${id}/memories/ended`),
+  exportMemories: (id: string) => req<{ markdown: string }>("GET", `/agents/${id}/memories/export`),
+  importMemories: (id: string, markdown: string) => req<{ imported: number }>("POST", `/agents/${id}/memories/import`, { markdown }),
+  memoryStatus: () => req<{ embeddings: "off" | "loading" | "ready" | "failed" }>("GET", `/memory/status`),
   /** Opens the workspace in VS Code; on a remote loft, via a Remote-SSH link handed to the local VS Code. */
   openEditor: async (id: string) => {
     const r = await req<{ ok: boolean; path: string; url?: string }>("POST", `/agents/${id}/open-editor`);

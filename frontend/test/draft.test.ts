@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  EMPTY_DRAFT, NOTE_DRAFT, clearAnswerDrafts, loadAnswerDraft, loadDraft, saveAnswerDraft, saveDraft,
+  EMPTY_DRAFT, NOTE_DRAFT, afterGrillStart, clearAnswerDrafts, loadAnswerDraft, loadDraft, saveAnswerDraft, saveDraft,
 } from "../src/lib/draft.ts";
 
 /** An in-memory localStorage; a fresh `loadDraft` on it stands in for a reload. */
@@ -98,4 +98,10 @@ test("storage that throws never breaks the composer", () => {
   saveAnswerDraft("g1", 1, "q1", { text: "a", images: [] }, blocked);
   clearAnswerDrafts("g1", 1, ["q1"], blocked);
   assert.deepEqual(loadAnswerDraft("g1", 1, "q1", blocked), NO_ANSWER);
+});
+
+test("a grill started with the composer's images takes its text and those images, and keeps the rest", () => {
+  const d = { text: "/grill-ui the PR card", images: ["a.png", "b.png", "c.png"], task: "t1", reply: null };
+  assert.deepEqual(afterGrillStart(d, ["a.png", "b.png"]), { text: "", images: ["c.png"], task: "t1", reply: null }, "c.png was added while it started");
+  assert.deepEqual(afterGrillStart({ ...d, images: [] }, []), { ...d, text: "", images: [] }, "/grill with no images, as before");
 });

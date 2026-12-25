@@ -7,6 +7,7 @@ import SwiftUI
 /// server's `delivery` events.
 struct DeliveryCardSection: View {
     @Environment(LoftStore.self) private var store
+    @Environment(Router.self) private var router
     let task: HBTask
     @State private var busy: IssueDeliveryAction?
     @State private var said: (ok: Bool, text: String)?
@@ -50,6 +51,11 @@ struct DeliveryCardSection: View {
                         }
                     }
                 }
+                // Its UI tickets wait for the design: say so, under a bare "Running." once it started, a little apart so
+                // it doesn't read as part of the paragraph above.
+                if let line = d?.designWaitLine {
+                    Text(line).font(.subheadline).foregroundStyle(.secondary).padding(.top, 4).accessibilityIdentifier("deliveryDesignWait")
+                }
             }
             .padding(.vertical, 2)
             if let skipped = d?.skippedTickets, !skipped.isEmpty {
@@ -64,6 +70,15 @@ struct DeliveryCardSection: View {
                                  onStarted: { Task { try? await store.loadDelivery(task.id) } })
                 } else {
                     button(.start, "Start delivery", "Starting delivery…", symbol: "play.fill")
+                }
+                // The spec's UI grill is running: Start delivery waits for it, and this opens the Designer's chat.
+                if let hold = d?.uiGrillHold {
+                    Button { router.open(.chat(agentId: hold.agentId)) } label: {
+                        Label(hold.label, systemImage: "paintpalette")
+                    }
+                    .font(.footnote)
+                    .accessibilityHint(hold.why)
+                    .accessibilityIdentifier("deliveryUIGrillHold")
                 }
             }
             if d?.showsPause == true {
@@ -105,7 +120,7 @@ struct DeliveryCardSection: View {
         case .stalled: Theme.failureInk
         case .paused: .secondary
         case .needsYou: Theme.attentionInk
-        case .done: Theme.working
+        case .done: Theme.workingInk
         }
     }
 
@@ -120,7 +135,7 @@ struct DeliveryCardSection: View {
                 if busy == action { ProgressView().controlSize(.mini) } else { Image(systemName: symbol) }
             }
         }
-        .disabled(busy != nil || !store.canWrite)
+        .disabled(busy != nil || !store.canWrite || (action == .start && store.deliveries[task.id]?.uiGrillHold != nil))
         .accessibilityIdentifier("delivery-\(action.rawValue)")
     }
 

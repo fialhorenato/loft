@@ -28,7 +28,7 @@ struct SavedListView: View {
                 .listRowBackground(Color.clear)
             }
             if let error {
-                Label(error.title, systemImage: "exclamationmark.triangle").foregroundStyle(Theme.failure)
+                Label(error.title, systemImage: "exclamationmark.triangle").foregroundStyle(Theme.failureInk)
             }
             if let list, list.items.isEmpty {
                 Text(query.isEmpty && tag.isEmpty ? "Nothing saved yet. Save a message from a chat: touch and hold it, then Save." : "Nothing saved matches.")

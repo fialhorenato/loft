@@ -12,7 +12,6 @@ test("one agent: Delivery works with it, and every role is suggested", () => {
 
 test("only the missing roles are named", () => {
   assert.equal(teamNote(["code_reviewer", "qa", "security"]), "Delivery works with this team. Add a QA and a Security agent to have each ticket reviewed, and a Code reviewer for the spec PR.");
-  assert.equal(teamNote(["designer"]), "", "a Delivery never asks for a Designer");
   assert.equal(teamNote(["security"]), "Delivery works with this team. Add a Security agent to have each ticket reviewed.");
   assert.equal(teamNote(["dev", "qa"]), "Delivery works with this agent building the tickets. Add a Dev to build them, and a QA agent to have each ticket reviewed.");
   assert.equal(teamNote(["code_reviewer"]), "Delivery works with this team. Add a Code reviewer for the spec PR.");
@@ -20,4 +19,9 @@ test("only the missing roles are named", () => {
 
 test("a full team gets no note", () => {
   assert.equal(teamNote([]), "");
+});
+
+test("the Designer, asked for only by a spec with UI tickets, is named after the others", () => {
+  assert.equal(teamNote(["designer"]), "Delivery works with this team. Add a Designer to grill you on the screens of the UI tickets.");
+  assert.equal(teamNote(["code_reviewer", "designer"]), "Delivery works with this team. Add a Code reviewer for the spec PR, and a Designer to grill you on the screens of the UI tickets.");
 });

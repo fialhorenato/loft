@@ -297,6 +297,7 @@ private struct DeliveryCard: View {
                 if let line = d?.line {
                     Text(line.text).fontWeight(.medium).foregroundStyle(color(line.tone)).accessibilityIdentifier("deliveryState")
                 }
+                if let line = d?.designWaitLine { Text(line).foregroundStyle(.secondary).padding(.top, 4).accessibilityIdentifier("deliveryDesignWait") }
             }
             ForEach(d?.skippedTickets ?? [], id: \.number) { x in
                 Text("Skipped #\(x.number) \(x.title): it \(x.skipped), so it's being built elsewhere. It counts as done when it closes.")
@@ -465,7 +466,8 @@ private struct ProgressRow: View {
     }
 }
 
-/// A ticket state's colour, as on the web: done green, needs you orange, being worked on the accent.
+/// A ticket state's colour, as on the web: done the mint `good` (never the accent, #945), needs you amber,
+/// being worked on the accent (the web's running tone).
 private func ticketTone(_ state: String) -> Color {
     switch state {
     case "closed": Theme.working

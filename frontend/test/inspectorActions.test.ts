@@ -20,7 +20,8 @@ before(async () => {
   ({ createRoot } = await import("react-dom/client"));
   vite = await createServer({ logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false } });
   ({ api } = await vite.ssrLoadModule("/src/lib/api.ts"));
-  ({ DangerZone, MemoryTab } = await vite.ssrLoadModule("/src/pages/agents/Inspector.tsx"));
+  ({ DangerZone } = await vite.ssrLoadModule("/src/pages/agents/Inspector.tsx"));
+  ({ MemoryTab } = await vite.ssrLoadModule("/src/pages/agents/MemoryTab.tsx"));
 });
 after(() => vite.close());
 
@@ -59,10 +60,22 @@ test("Clear it and Delete agent show they're working, then their error", async (
   assert.ok([...div.querySelectorAll('[role="alert"]')].some((e) => e.textContent === "delete failed" || e.textContent === "clear failed"));
 });
 
+test("deleting a team's last agent says its memories go with it; another agent's dialog doesn't", async () => {
+  api.workspaceSize = () => Promise.resolve({ bytes: 0 });
+  const line = "It's the last agent of Acme: the team's memories are deleted with it, for good.";
+  for (const last of [true, false]) {
+    const div = render(h(DangerZone, { agent: { ...agent, group: " Acme " }, lastOfTeam: last, onCleared: () => {} }));
+    act(() => button(div, "Delete agent").click());
+    await act(async () => {});
+    assert.equal(div.textContent!.includes(line), last, div.textContent!);
+  }
+});
+
 test("adding and forgetting a memory show they're working, then their error", async () => {
   const add = slowFail("add failed");
   const forget = slowFail("forget failed");
-  api.memories = () => Promise.resolve([{ id: 7, title: "Use pnpm", content: "", tags: "", created_at: new Date().toISOString() }]);
+  api.memories = () => Promise.resolve([{ id: 7, title: "Use pnpm", content: "", tags: "", created_at: new Date().toISOString(), type: "feedback", source: "user", use_count: 0 }]);
+  api.memoryStatus = () => Promise.resolve({ embeddings: "ready" });
   api.addMemory = add.call;
   api.deleteMemory = forget.call;
   const div = render(h(MemoryTab, { agent }));
@@ -84,4 +97,18 @@ test("adding and forgetting a memory show they're working, then their error", as
   assert.ok(busy.querySelector(".animate-spin"));
   await act(async () => forget.fail());
   assert.ok([...div.querySelectorAll('[role="alert"]')].some((e) => e.textContent === "forget failed"));
+});
+
+test("a team memory whose agent was deleted never says the viewing agent learned it", async () => {
+  const at = new Date().toISOString();
+  const team = (id: number, by?: string) => ({ id, title: `Team ${id}`, content: "", tags: "", created_at: at, type: "project", source: "agent_run", source_ref: "run", scope: "team", team: "loft", own: false, by, use_count: 0 });
+  api.memories = () => Promise.resolve([team(1), team(2, "QA"), { ...team(3), own: true, scope: "agent" }]);
+  api.memoryStatus = () => Promise.resolve({ embeddings: "ready" });
+  const div = render(h(MemoryTab, { agent }));
+  await act(async () => {});
+  for (const b of div.querySelectorAll('button[aria-expanded="false"]')) act(() => (b as HTMLElement).click());
+  const text = div.textContent!;
+  assert.ok(text.includes("a former agent learned it in a run"), text);
+  assert.ok(text.includes("QA learned it in a run"));
+  assert.equal(text.split("Dev learned it in a run").length - 1, 1, "only Dev's own memory");
 });

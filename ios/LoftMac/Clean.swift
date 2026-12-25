@@ -7,54 +7,34 @@ import SwiftUI
 /// leftover processes and Stop them sit before its first row. Delete selected shows each removal as it happens, then
 /// the summary. Opened on a log, it shows that one.
 struct CleanSheet: View {
-    enum Start: Identifiable {
-        case check
-        case log(CleanLog)
-        var id: String {
-            switch self {
-            case .check: "check"
-            case .log: "log"
-            }
-        }
-    }
-
-    let start: Start
-    /// Agent names by id; a deleted agent's workspace shows its id.
-    let names: [String: String]
+    let start: CleanModel.Start
+    @State var model: CleanModel
     /// After a clean, so the sizes behind refresh.
     var onCleaned: () async -> Void
     @Environment(LoftStore.self) private var store
     @Environment(\.dismiss) private var dismiss
-    @State private var items: [CleanItem]?
-    @State private var ticked: Set<String> = []
-    /// Folders listed inside opened items, by path; nil while loading.
-    @State private var inside: [String: [CleanItem]?] = [:]
-    @State private var log: CleanLog?
-    @State private var error: String?
-    @State private var copied = false
-    /// Git check results by path; nil while checking. Each clone and worktree is checked once the table shows, 4 at a
-    /// time, and can be ticked only once its check says safe.
-    @State private var checks: [String: GitCheck?] = [:]
     @State private var sort: CleanSort = .size
     @State private var agentFilter = ""
     @State private var deletableOnly = false
-    @State private var left: [String: [LeftProcess]] = [:]
-    @State private var stoppingId: String?
 
-    private var known: [CleanItem] { (items ?? []) + inside.values.flatMap { $0 ?? [] } }
-    private var chosen: [CleanItem] { known.filter { ticked.contains($0.path) } }
+    /// Every agent's rows the filters let through, sorted.
+    private var shown: [CleanItem] {
+        sortedClean((model.items ?? []).filter { (agentFilter.isEmpty || $0.agent == agentFilter) && (!deletableOnly || $0.canTick) }, by: sort, agentName: name)
+    }
+    /// The ticked rows shown, and the ticked folders opened inside them: a row a filter hides is never removed unseen.
+    private var chosen: [CleanItem] { CleanItem.chosen(shown: shown, inside: model.inside, ticked: model.ticked) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(title).font(.title2.bold())
-                if items == nil && log == nil { ProgressView().controlSize(.small) }
+                Text(model.title).font(.title2.bold())
+                if model.items == nil && model.log == nil { ProgressView().controlSize(.small) }
                 Spacer()
             }
-            if let error { Text(error).foregroundStyle(Theme.failureInk).accessibilityIdentifier("cleanError") }
-            if let log {
+            if let error = model.error { Text(error.title).foregroundStyle(Theme.failureInk).accessibilityIdentifier("cleanError") }
+            if let log = model.log {
                 logView(log)
-            } else if let items {
+            } else if let items = model.items {
                 picker(items)
             } else {
                 Text("Measuring workspaces…").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -62,34 +42,12 @@ struct CleanSheet: View {
         }
         .padding(20)
         .frame(width: 940, height: 620)
-        .interactiveDismissDisabled(log?.running == true)
-        .task {
-            switch start {
-            case .log(let l): log = l
-            case .check: await load()
-            }
-        }
-        .task(id: items) { await checkOnOpen() }
+        .interactiveDismissDisabled(!model.canClose)
+        .task { await model.begin(start) }
+        .task(id: model.loads) { await model.checkOnOpen() }
     }
 
-    private var title: String {
-        if let log { return log.title ?? (log.running ? "Cleaning…" : log.what.isEmpty ? "Clean" : log.what) }
-        return "Clean"
-    }
-
-    private func name(_ id: String) -> String { names[id] ?? "Deleted agent \(id.prefix(8))" }
-
-    /// Lists every agent's items; nothing is ticked.
-    private func load() async {
-        do {
-            if store.info?.supports(.leftProcesses) == true { left = (try? await store.leftRunning()) ?? [:] }
-            // Clones come unchecked ("Checking git…"); `checkOnOpen` checks each.
-            items = CleanItem.unlockingToCheck(try await store.cleanPreview(agentId: nil))
-            ticked = []
-            inside = [:]
-            error = nil
-        } catch { self.error = APIError.from(error).title }
-    }
+    private func name(_ id: String) -> String { model.name(id) }
 
     // MARK: - The table
 
@@ -107,11 +65,10 @@ struct CleanSheet: View {
             Toggle("Deletable only", isOn: $deletableOnly)
             Spacer()
         }
-        let shown = sortedClean(items.filter { (agentFilter.isEmpty || $0.agent == agentFilter) && (!deletableOnly || $0.canTick) }, by: sort, agentName: name)
         List {
             if items.isEmpty { Text("Nothing in any workspace.").foregroundStyle(.secondary) }
             ForEach(Array(shown.enumerated()), id: \.element.id) { n, i in
-                if !shown[..<n].contains(where: { $0.agent == i.agent }), let ps = left[i.agent], !ps.isEmpty, i.blocked != "Working" {
+                if !shown[..<n].contains(where: { $0.agent == i.agent }), let ps = model.left[i.agent], !ps.isEmpty, i.blocked != "Working" {
                     leftRunning(i.agent, ps)
                 }
                 rows([i], depth: 0)
@@ -130,7 +87,7 @@ struct CleanSheet: View {
             Spacer()
             copyButton(chosen.map { ($0.agent, $0.command) })
             Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
-            Button("Delete selected", role: .destructive) { confirm() }
+            Button("Delete selected", role: .destructive) { model.clean(chosen.map(\.path), then: onCleaned) }
                 .buttonStyle(.accent)
                 .disabled(chosen.isEmpty || !store.canWrite)
                 .accessibilityIdentifier("cleanConfirm")
@@ -143,16 +100,9 @@ struct CleanSheet: View {
             HStack {
                 Text("\(name(agent)): \(ps.count) process\(ps.count == 1 ? "" : "es") still running").fontWeight(.medium)
                 Spacer()
-                Button(stoppingId == agent ? "Stopping…" : "Stop them") {
-                    stoppingId = agent
-                    Task {
-                        do { try await store.stopLeftRunning(agentId: agent) } catch { self.error = APIError.from(error).title }
-                        await load()
-                        stoppingId = nil
-                    }
-                }
+                Button(model.stoppingId == agent ? "Stopping…" : "Stop them") { model.stopLeftRunning(agent) }
                 .controlSize(.small)
-                .disabled(stoppingId != nil || !store.canWrite)
+                .disabled(model.stoppingId != nil || !store.canWrite)
                 .accessibilityIdentifier("stop-\(agent)")
             }
             ForEach(ps) { p in
@@ -172,7 +122,7 @@ struct CleanSheet: View {
     private func rows(_ items: [CleanItem], depth: Int) -> AnyView {
         AnyView(ForEach(items) { i in
             row(i, depth: depth)
-            if let sub = inside[i.path] {
+            if let sub = model.inside[i.path] {
                 if let sub {
                     if sub.isEmpty {
                         Text("No folders inside.").font(.caption).foregroundStyle(.secondary).padding(.leading, CGFloat(depth + 1) * 18 + 40)
@@ -187,30 +137,29 @@ struct CleanSheet: View {
     }
 
     private func row(_ item: CleanItem, depth: Int) -> some View {
-        let check = checks[item.path] ?? nil
+        let check = model.check(of: item.path)
         // A main clone found safe is deletable, as the preview leaves it without `defer`.
         let i = item.afterCheck(check)
-        let status = i.status(checking: checks[i.path] != nil && check == nil, check: check)
-        let unsafe = status.locked || check.map { $0.state != "safe" } == true
+        let status = i.status(checking: model.isChecking(i.path), check: check)
         return HStack(alignment: .top, spacing: 10) {
             Text(depth == 0 ? name(i.agent) : "").foregroundStyle(.secondary).frame(width: 130, alignment: .leading).lineLimit(1)
             HStack(alignment: .top, spacing: 6) {
-                Toggle("", isOn: Binding(get: { ticked.contains(i.path) }, set: { on in if on { ticked.insert(i.path) } else { ticked.remove(i.path) } }))
+                Toggle("", isOn: Binding(get: { model.ticked.contains(i.path) }, set: { model.tick(i.path, $0) }))
                     .toggleStyle(.checkbox)
                     .labelsHidden()
-                    .disabled(!i.tickable(after: check) || log != nil)
+                    .disabled(!i.tickable(after: check) || model.log != nil)
                     .accessibilityLabel("Select \(name(i.agent)) \(i.rel)")
                     .accessibilityIdentifier("tick-\(i.rel)")
                 if i.opens {
-                    Button { open(i) } label: {
-                        Image(systemName: "chevron.right").rotationEffect(.degrees(inside[i.path] != nil ? 90 : 0))
+                    Button { model.open(i) } label: {
+                        Image(systemName: "chevron.right").rotationEffect(.degrees(model.inside[i.path] != nil ? 90 : 0))
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel(inside[i.path] != nil ? "Close \(i.name)" : "Open \(i.name)")
+                    .accessibilityLabel(model.inside[i.path] != nil ? "Close \(i.name)" : "Open \(i.name)")
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(i.name).font(.body.monospaced()).lineLimit(1).truncationMode(.middle)
-                    if ticked.contains(i.path), !i.warning.isEmpty, checks[i.path] == nil {
+                    if model.ticked.contains(i.path), !i.warning.isEmpty, model.checks[i.path] == nil {
                         Text(i.warning).font(.caption).foregroundStyle(Theme.attentionInk)
                     }
                     if i.canCheck, depth == 0 { checkLine(i) }
@@ -223,7 +172,8 @@ struct CleanSheet: View {
             Text(bytesText(i.bytes)).monospacedDigit().frame(width: 80, alignment: .trailing)
             Text(i.changed.shortAgo).foregroundStyle(.secondary).frame(width: 70, alignment: .leading)
             VStack(alignment: .leading, spacing: 2) {
-                Text(status.text).foregroundStyle(unsafe ? Theme.attentionInk : i.tickable(after: check) ? Theme.working : Color.secondary).lineLimit(3)
+                // Locked is a warning; a clone not yet found safe (checking, unsafe, unknown) is neutral, as on the web.
+                Text(status.text).foregroundStyle(status.locked ? Theme.attentionInk : i.tickable(after: check) ? Theme.working : Color.secondary).lineLimit(3)
                 if !status.locked, !i.label.isEmpty { Text(i.label).font(.caption).foregroundStyle(.secondary) }
             }
             .frame(width: 180, alignment: .leading)
@@ -235,66 +185,24 @@ struct CleanSheet: View {
     }
 
     @ViewBuilder private func checkLine(_ i: CleanItem) -> some View {
-        switch checks[i.path] {
+        switch model.checks[i.path] {
         case .some(.none):
             HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Checking git…") }.font(.caption).foregroundStyle(.secondary)
         case .some(.some(let c)):
             Text(c.text).font(.caption)
                 .foregroundStyle(c.state == "safe" ? Theme.working : c.state == "unsafe" ? Theme.attentionInk : Color.secondary)
                 .accessibilityIdentifier("check-\(i.rel)")
-            Button("Check again") { check(i) }.buttonStyle(.link).foregroundStyle(Theme.accent).font(.caption)
+            Button("Check again") { model.check(i) }.buttonStyle(.link).foregroundStyle(Theme.accent).font(.caption)
         case .none:
-            Button("Check git") { check(i) }.buttonStyle(.link).foregroundStyle(Theme.accent).font(.caption).accessibilityIdentifier("checkButton-\(i.rel)")
-        }
-    }
-
-    /// The table comes without git (`defer=1`): checks each clone and worktree it shows, 4 at a time, each row filling in as its result arrives.
-    private func checkOnOpen() async {
-        let todo = (items ?? []).filter(\.checksOnOpen)
-        for i in todo { checks[i.path] = .some(nil) }
-        await withTaskGroup(of: Void.self) { g in
-            for (n, i) in todo.enumerated() {
-                if n >= 4 { await g.next() }
-                g.addTask { await runCheck(i) }
-            }
-        }
-    }
-
-    private func check(_ i: CleanItem) {
-        Task { await runCheck(i) }
-    }
-
-    private func runCheck(_ i: CleanItem) async {
-        checks[i.path] = .some(nil)
-        let c: GitCheck
-        do { c = try await store.cleanCheck(agentId: i.agent, rel: i.rel) } catch {
-            if Task.isCancelled { return }
-            c = GitCheck(state: "unknown", lines: ["Can't check: \(APIError.from(error).title)"])
-        }
-        checks[i.path] = .some(c)
-        // A safe check only unlocks the row (git-ignored files like `.env` go with a clone); any other result unticks it.
-        if c.state != "safe" { ticked.remove(i.path) }
-    }
-
-    private func open(_ i: CleanItem) {
-        if inside[i.path] != nil {
-            inside[i.path] = nil
-            return
-        }
-        inside[i.path] = .some(nil)
-        Task {
-            do { inside[i.path] = .some(try await store.cleanFolders(agentId: i.agent, rel: i.rel)) } catch {
-                inside[i.path] = nil
-                self.error = APIError.from(error).title
-            }
+            Button("Check git") { model.check(i) }.buttonStyle(.link).foregroundStyle(Theme.accent).font(.caption).accessibilityIdentifier("checkButton-\(i.rel)")
         }
     }
 
     private func copyButton(_ items: [(agent: String, command: String)]) -> some View {
-        Button(copied ? "Copied" : "Copy commands") {
+        Button(model.copied ? "Copied" : "Copy commands") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(commandsText(items.filter { !$0.command.isEmpty }, name: name) + "\n", forType: .string)
-            copied = true
+            model.copied = true
         }
         .disabled(items.allSatisfy { $0.command.isEmpty })
     }
@@ -302,8 +210,11 @@ struct CleanSheet: View {
     // MARK: - The log
 
     @ViewBuilder private func logView(_ log: CleanLog) -> some View {
-        Text("\(log.running && log.lines.isEmpty ? "Removing…" : "Freed \(bytesText(log.freedBytes)) · \(log.removed) removed") · \(log.skipped.count) skipped\(log.failed > 0 ? " · \(log.failed) failed" : "")")
+        Text("\(log.running && !model.lost && log.lines.isEmpty ? "Removing…" : "Freed \(bytesText(log.freedBytes)) · \(log.removed) removed") · \(log.skipped.count) skipped\(log.failed > 0 ? " · \(log.failed) failed" : "")")
             .accessibilityIdentifier("cleanLogSummary")
+        if model.lost {
+            Label(CleanModel.lostText, systemImage: "exclamationmark.triangle").foregroundStyle(Theme.attentionInk).accessibilityIdentifier("cleanLost")
+        }
         List {
             ForEach(groupedByAgent(log.lines, \.agent), id: \.agent) { group in
                 Section(name(group.agent)) {
@@ -333,33 +244,10 @@ struct CleanSheet: View {
         HStack {
             copyButton(log.lines.map { ($0.agent, $0.command) })
             Spacer()
-            Button(log.running ? "Cleaning…" : "Done") { dismiss() }
+            Button(model.canClose ? "Done" : "Cleaning…") { dismiss() }
                 .keyboardShortcut(.defaultAction)
-                .disabled(log.running)
+                .disabled(!model.canClose)
                 .accessibilityIdentifier("cleanDone")
-        }
-    }
-
-    private func confirm() {
-        let paths = chosen.map(\.path)
-        copied = false
-        log = CleanLog(at: nil, what: "", title: "Cleaning…", running: true, lines: [], skipped: [], freedBytes: 0, removed: 0, failed: 0)
-        Task {
-            // The log fills in as Loft removes each folder.
-            let poll = Task {
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(500))
-                    if let l = try? await store.cleanLog(), l.running, !Task.isCancelled { log = l }
-                }
-            }
-            defer { poll.cancel() }
-            do {
-                log = try await store.clean(agentId: nil, paths: paths)
-                await onCleaned()
-            } catch {
-                log = nil
-                self.error = APIError.from(error).title
-            }
         }
     }
 }

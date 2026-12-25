@@ -86,6 +86,12 @@ public struct CleanItem: Codable, Hashable, Identifiable {
     public var waitsForCheck: Bool { toCheck == true && canCheck }
     /// Clean checks this one as soon as the list shows.
     public var checksOnOpen: Bool { waitsForCheck && !status.locked }
+    /// Its Status line says what the check found ("Checking git…", "Deletable · checked", the reason it can't go), so the
+    /// check's own line needn't repeat it. A locked row, like a kept main clone, keeps its Status and needs that line.
+    public var statusShowsCheck: Bool { waitsForCheck && !status.locked }
+    /// The `rm -rf` shown under it, given its check: none until it may be ticked, so no copyable command sits under a
+    /// clone still checking or found unsafe.
+    public func shownCommand(after check: GitCheck?) -> String { tickable(after: check) ? shownCommand : "" }
     /// Whether it may be ticked, given its check so far: a clone or worktree left to check only once it said safe.
     public func tickable(after check: GitCheck?) -> Bool {
         !status.locked && (!waitsForCheck || check?.state == "safe")
@@ -105,6 +111,12 @@ public struct CleanItem: Codable, Hashable, Identifiable {
         var i = self
         i.label = ""
         return i
+    }
+    /// What Delete selected removes: the ticked rows shown, and the ticked folders opened inside them, at any depth. A
+    /// row a filter hides is never removed unseen, even if it was ticked.
+    public static func chosen(shown: [CleanItem], inside: [String: [CleanItem]?], ticked: Set<String>) -> [CleanItem] {
+        func rows(_ items: [CleanItem]) -> [CleanItem] { items.flatMap { [$0] + rows((inside[$0.path] ?? nil) ?? []) } }
+        return rows(shown).filter { ticked.contains($0.path) }
     }
     /// The preview locks a clone until it is checked, for a client that doesn't check; Clean does, row by row, so it
     /// takes the lock off and `tickable(after:)` waits for a safe check instead.
@@ -163,6 +175,8 @@ public struct CleanLog: Codable, Hashable {
     /// "Cleaning Loft Tester…" while running, then "Cleaned Loft Tester"; nil from an older Mac.
     public var title: String?
     public var running: Bool
+    /// A sweep's log, not a clean's: each has its own, asked for with `cleanLog(sweep:)`. Nil from an older Loft.
+    public var sweep: Bool?
     public var lines: [Line]
     public var skipped: [CleanSkip]
     public var freedBytes: Int64
@@ -170,7 +184,8 @@ public struct CleanLog: Codable, Hashable {
     public var failed: Int
 
     public init(at: Date?, what: String, title: String?, running: Bool, lines: [Line], skipped: [CleanSkip], freedBytes: Int64,
-                removed: Int, failed: Int) {
+                removed: Int, failed: Int, sweep: Bool? = nil) {
+        self.sweep = sweep
         self.at = at
         self.what = what
         self.title = title
@@ -210,6 +225,11 @@ public struct AgentDevices: Codable, Hashable {
 /// A size as Settings › Disk says it: "0 bytes", never "Zero KB".
 public func bytesText(_ n: Int64) -> String {
     n == 0 ? "0 bytes" : n.formatted(.byteCount(style: .file))
+}
+
+/// Days as Settings › Disk says them: "1 day", "7 days".
+public func daysText(_ n: Int) -> String {
+    n == 1 ? "1 day" : "\(n) days"
 }
 
 /// The commands for "Copy commands": each agent's under a `# <name>` line, kept to that line whatever the name.

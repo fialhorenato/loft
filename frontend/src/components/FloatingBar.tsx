@@ -20,29 +20,53 @@ export function FloatingBar({ at, accent, role, children }: { at: keyof typeof A
   );
 }
 
-const shown = new Set<(text: string) => void>();
-const TOAST_MS = 2500;
+/** A toast's one action, like Undo. */
+type ToastAction = { label: string; run: () => void };
+type Toast = { text: string; action?: ToastAction };
 
-/** Shows a short message at the bottom of the page for a moment, from anywhere. Needs a <Toaster/> on the page. */
-export function toast(text: string) {
-  shown.forEach((f) => f(text));
+const shown = new Set<(t: Toast | null) => void>();
+const TOAST_MS = 2500;
+/** A toast with an action stays longer, so there's time to reach it. */
+const ACTION_MS = 6000;
+
+/** Shows a short message at the bottom of the page for a moment, from anywhere, with an optional action like Undo.
+ *  Needs a <Toaster/> on the page. */
+export function toast(text: string, action?: ToastAction) {
+  shown.forEach((f) => f({ text, action }));
+}
+
+/** Hides the toast showing, if any: its action no longer applies. */
+export function clearToast() {
+  shown.forEach((f) => f(null));
 }
 
 export function Toaster() {
-  const [text, setText] = useState<string | null>(null);
+  const [t, setT] = useState<Toast | null>(null);
   useEffect(() => {
-    shown.add(setText);
-    return () => void shown.delete(setText);
+    shown.add(setT);
+    return () => void shown.delete(setT);
   }, []);
   useEffect(() => {
-    if (!text) return;
-    const t = setTimeout(() => setText(null), TOAST_MS);
-    return () => clearTimeout(t);
-  }, [text]);
-  if (!text) return null;
+    if (!t) return;
+    const timer = setTimeout(() => setT(null), t.action ? ACTION_MS : TOAST_MS);
+    return () => clearTimeout(timer);
+  }, [t]);
+  if (!t) return null;
   return (
     <FloatingBar at="toast" role="status">
-      <span className="pr-2.5 text-fg-2">{text}</span>
+      <span className={cx("text-fg-2", !t.action && "pr-2.5")}>{t.text}</span>
+      {t.action && (
+        <button
+          type="button"
+          className="btn"
+          onClick={() => {
+            setT(null);
+            t.action!.run();
+          }}
+        >
+          {t.action.label}
+        </button>
+      )}
     </FloatingBar>
   );
 }

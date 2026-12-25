@@ -127,6 +127,32 @@ final class ChatItemTests: XCTestCase {
         ChatMessage(id: id, agentId: "a", runId: nil, role: role, kind: kind, content: "c\(id)", meta: nil, createdAt: .now)
     }
 
+    func testAnAllowedProbeKeepsItsCardWhereItWasAsked() {
+        func perm(_ id: Int64, _ rid: String) -> ChatMessage {
+            ChatMessage(id: id, agentId: "a", runId: nil, role: "system", kind: "permission", content: "Probe", meta: ["request_id": .string(rid)], createdAt: .now)
+        }
+        func req(_ id: String, _ tool: String, _ status: String) -> PermissionRequest {
+            PermissionRequest(id: id, agentId: "a", source: "prompt", toolName: tool, input: ["command": "ls"], reason: nil, rule: "", status: status, createdAt: .now)
+        }
+        let perms = [req("p1", "Probe", "allowed_once"), req("p2", "Probe", "pending"), req("p3", "Bash", "allowed_once"), req("p4", "Probe", "denied")]
+        let items = ChatItem.build([m(1, "text"), perm(2, "p1"), perm(3, "p2"), perm(4, "p3"), perm(5, "p4"), perm(6, "gone"), m(7, "text")], permissions: perms)
+        XCTAssertEqual(items.map(\.id), ["m1", "p2", "m7"], "only the allowed probe; a pending one is the live card at the bottom")
+        XCTAssertEqual(ChatItem.build([perm(2, "p1")]).count, 0, "without its request, nothing")
+    }
+
+    func testAnAllowedCardSaysAllowedOnlyWhileTheCommandIsInAllowedCommands() {
+        let p = PermissionRequest(id: "p1", agentId: "a", source: "prompt", toolName: "Probe", input: ["command": "gh pr checks 619"],
+                                  reason: nil, title: "QA wants to watch a command", rule: "", status: "allowed_once", createdAt: .now)
+        var a = Agent(id: "a", name: "QA", status: "idle")
+        a.heartbeat = AgentHeartbeat(approvedCommands: ["gh pr checks 619"])
+        XCTAssertTrue(p.isStillAllowed(by: a))
+        a.heartbeat = AgentHeartbeat(approvedCommands: ["ls"])
+        XCTAssertFalse(p.isStillAllowed(by: a), "removed, or dropped past the 50-command cap: it asks next time")
+        a.heartbeat = nil
+        XCTAssertFalse(p.isStillAllowed(by: a), "a server that sends no Allowed commands")
+        XCTAssertEqual(p.decidedTitle(agentName: "QA"), "QA watches a command")
+    }
+
     func testGroupsToolCallsAndHidesBookkeeping() {
         let items = ChatItem.build([m(1, "text", "user"), m(2, "run_start", "system"), m(3, "thinking"), m(4, "tool_use"),
                                     m(5, "tool_result"), m(6, "tool_use"), m(7, "text"), m(8, "run_end", "system"), m(9, "clear", "system")])

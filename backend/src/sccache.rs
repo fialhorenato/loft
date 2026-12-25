@@ -1,15 +1,14 @@
 //! sccache shares compiled Rust dependencies between agents, so a second agent building the same crates reuses
 //! what the first built. Loft uses it only for a project that turned it on (Project settings, off by default: agents
 //! share one cache) and only when it's installed (`brew install sccache`); it never installs it.
-//! One cache lives in Loft's data folder, capped at [`LIMIT`], and only agent runs get `RUSTC_WRAPPER`: the
+//! One cache lives in Loft's data folder, capped at [`LIMIT_BYTES`], and only agent runs get `RUSTC_WRAPPER`: the
 //! user's shell is left alone.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-/// `SCCACHE_CACHE_SIZE` and the cap Settings shows.
-pub const LIMIT: &str = "10G";
+/// The cache's cap: `SCCACHE_CACHE_SIZE`, and what Settings shows.
 pub const LIMIT_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 /// The port of Loft's own sccache server, off sccache's default (4226), so Loft only ever stops its own.
@@ -90,7 +89,7 @@ async fn reset_with(bin: Option<PathBuf>, data_dir: &Path) -> bool {
 
 fn apply_with(cmd: &mut tokio::process::Command, bin: Option<PathBuf>, data_dir: &Path) {
     if let Some(bin) = bin {
-        cmd.env("RUSTC_WRAPPER", bin).env("SCCACHE_DIR", cache_dir(data_dir)).env("SCCACHE_CACHE_SIZE", LIMIT).env("SCCACHE_SERVER_PORT", PORT).env_remove("SCCACHE_SERVER_UDS");
+        cmd.env("RUSTC_WRAPPER", bin).env("SCCACHE_DIR", cache_dir(data_dir)).env("SCCACHE_CACHE_SIZE", format!("{}G", LIMIT_BYTES >> 30)).env("SCCACHE_SERVER_PORT", PORT).env_remove("SCCACHE_SERVER_UDS");
     }
 }
 
@@ -98,8 +97,16 @@ fn apply_with(cmd: &mut tokio::process::Command, bin: Option<PathBuf>, data_dir:
 mod tests {
     use super::*;
 
+    /// What `cmd` sets, but for what every command Loft starts sets (Windows' program search, in sys::command).
     fn envs(cmd: &tokio::process::Command) -> Vec<(String, String)> {
-        cmd.as_std().get_envs().filter_map(|(k, v)| Some((k.to_string_lossy().into(), v?.to_string_lossy().into()))).collect()
+        let set = |c: &tokio::process::Command| -> Vec<(String, String)> { c.as_std().get_envs().filter_map(|(k, v)| Some((k.to_string_lossy().into(), v?.to_string_lossy().into()))).collect() };
+        let every = set(&crate::sys::async_command("true"));
+        set(cmd).into_iter().filter(|e| !every.contains(e)).collect()
+    }
+
+    /// What a command has set when it starts: `sys::command` sets a variable of its own on Windows.
+    fn started() -> Vec<(String, String)> {
+        envs(&crate::sys::async_command("true"))
     }
 
     #[test]
@@ -118,7 +125,7 @@ mod tests {
     fn without_sccache_the_command_is_untouched() {
         let mut cmd = crate::sys::async_command("true");
         apply_with(&mut cmd, None, Path::new("/data"));
-        assert!(envs(&cmd).is_empty());
+        assert_eq!(envs(&cmd), started());
     }
 
     #[test]
@@ -130,7 +137,7 @@ mod tests {
         for var in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "SCCACHE_DIR", "SCCACHE_SERVER_UDS"] {
             assert!(gone.iter().any(|g| g == var), "{var} not cleared: {gone:?}");
         }
-        assert!(envs(&cmd).is_empty(), "nothing set");
+        assert_eq!(envs(&cmd), started(), "nothing set");
     }
 
     #[cfg(unix)]

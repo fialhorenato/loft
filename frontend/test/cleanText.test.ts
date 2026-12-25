@@ -1,7 +1,7 @@
 // Run with `pnpm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { afterCheck, anywayFiles, statusTone, unticksAfter, chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, gitCheckText, oneLine, shownCommand } from "../src/lib/format.ts";
+import { afterSafeCheck, anywayFiles, cleanProgress, statusTone, unticksAfter, chosenRows, tickable, canCheck, cleanState, filterClean, inBatches, initialTicks, selectable, unlockToCheck, cleanLineText, cleanNow, followLog, gitCheckText, oneLine, sizesAge, userClean, withSizes } from "../src/lib/clean.ts";
 
 const item = (o: Partial<{ label: string; blocked: string; opens: boolean; ticked: boolean; to_check: boolean; path: string; doubt: boolean; ignored: string[] }> = {}) => ({
   agent: "a", path: "/s/a/loft", rel: "loft", name: "loft", kind: "clone" as const, bytes: 1, changed: "", command: "rm -rf /s/a/loft",
@@ -20,13 +20,6 @@ test("Simulator device and process lines say what was done to which one", () => 
   assert.equal(cleanLineText({ ...line, rel: "Loft Dev (Loft)", bytes: 0, done: "Shut down Simulator device" }), "Shut down Simulator device Loft Dev (Loft)");
   assert.equal(cleanLineText({ ...line, bytes: 0, error: "busy" }), "failed: Deleted Simulator device Loft Dev 93543007: busy");
   assert.equal(cleanLineText({ ...line, path: "pid 42", rel: "node vite --port 20070", bytes: 0, command: "kill 42", done: "Stopped process" }), "Stopped process node vite --port 20070");
-});
-
-test("only items that can be removed show their command", () => {
-  assert.equal(shownCommand(item(), 0), "rm -rf /s/a/loft");
-  assert.equal(shownCommand(item({ label: "main clone of loft", opens: true }), 0), "", "a main clone");
-  assert.equal(shownCommand(item({ blocked: "Working" }), 0), "", "a working agent's item");
-  assert.equal(shownCommand(item({ label: "kept", opens: true }), 1), "rm -rf /s/a/loft", "a folder inside a main clone");
 });
 
 test("a name keeps to its one line in Copy commands", () => {
@@ -48,7 +41,7 @@ test("a check reads as its sign and lines", () => {
 });
 
 test("status says Working, why a row is locked, or Deletable", async () => {
-  const { cleanStatus, cleanType } = await import("../src/lib/format.ts");
+  const { cleanStatus, cleanType } = await import("../src/lib/clean.ts");
   assert.deepEqual(cleanStatus(item({ blocked: "Working" }), 0), { text: "Working", locked: true });
   assert.deepEqual(cleanStatus(item({ blocked: "symlink" }), 0), { text: "Locked: symlink", locked: true });
   assert.deepEqual(cleanStatus(item({ opens: true, note: "Clean, all pushed: safe to delete" }), 0), { text: "Deletable", locked: false }, "a main clone git says is safe");
@@ -60,10 +53,23 @@ test("status says Working, why a row is locked, or Deletable", async () => {
   assert.deepEqual(cleanStatus(item(), 0), { text: "Deletable", locked: false });
   assert.equal(cleanType(item()), "git clone");
   assert.equal(cleanType({ ...item(), kind: "build" }), "build output");
+  assert.equal(cleanType({ ...item(), kind: "mockups" }), "spec mockups");
+  assert.equal(cleanType({ ...item(), kind: "derived" }), "Xcode DerivedData");
+  // A spec's mockups, locked while its spec is open.
+  assert.deepEqual(cleanStatus({ ...item({ blocked: "spec #40 in progress" }), kind: "mockups" as const, agent: "" }, 0), { text: "Locked: spec #40 in progress", locked: true });
+});
+
+test("a row no agent owns, like a spec's mockups, is Loft's", async () => {
+  const { cleanOwner } = await import("../src/lib/clean.ts");
+  const agents = [{ id: "a1b2c3d4e5", name: "Dev" }];
+  assert.equal(cleanOwner(agents, "a1b2c3d4e5"), "Dev");
+  assert.equal(cleanOwner(agents, ""), "Loft");
+  assert.equal(cleanOwner(undefined, ""), "Loft");
+  assert.equal(cleanOwner(agents, "ffffffff99"), "Deleted agent ffffffff");
 });
 
 test("the table sorts by size, agent or last change, either way", async () => {
-  const { sortClean } = await import("../src/lib/format.ts");
+  const { sortClean } = await import("../src/lib/clean.ts");
   const a = { ...item(), agent: "b", name: "x", bytes: 5, changed: "2026-01-02T00:00:00Z" };
   const b = { ...item(), agent: "a", name: "y", bytes: 9, changed: "2026-01-01T00:00:00Z" };
   const c = { ...item(), agent: "a", name: "z", bytes: 1, changed: "2026-01-03T00:00:00Z" };
@@ -75,7 +81,7 @@ test("the table sorts by size, agent or last change, either way", async () => {
 });
 
 test("an empty or invalid last change sorts as the oldest, not as NaN", async () => {
-  const { sortClean } = await import("../src/lib/format.ts");
+  const { sortClean } = await import("../src/lib/clean.ts");
   const at = (name: string, changed: string) => ({ ...item(), name, bytes: 1, changed });
   const rows = [at("a", "2026-01-02T00:00:00Z"), at("b", ""), at("c", "not a date"), at("d", "2026-01-01T00:00:00Z")];
   const names = (desc: boolean) => sortClean(rows, { by: "changed", desc }, (id) => id).map((i) => i.name).join("");
@@ -84,7 +90,7 @@ test("an empty or invalid last change sorts as the oldest, not as NaN", async ()
 });
 
 test("a locked reason splits into its lines, and the filters keep one agent, one type, or what can be ticked", async () => {
-  const { reasonLines, filterClean } = await import("../src/lib/format.ts");
+  const { reasonLines, filterClean } = await import("../src/lib/clean.ts");
   assert.deepEqual(reasonLines("2 commits not pushed (main) · Stashed changes · Uncommitted changes (3 files)"), ["2 commits not pushed (main)", "Stashed changes", "Uncommitted changes (3 files)"]);
   assert.deepEqual(reasonLines(""), []);
   const a = { ...item(), agent: "a", name: "x" };
@@ -94,6 +100,18 @@ test("a locked reason splits into its lines, and the filters keep one agent, one
   assert.deepEqual(filterClean([a, b], { ...all, agent: "b" }).map((i) => i.name), ["y"]);
   assert.deepEqual(filterClean([a, b], { ...all, type: "build output" }).map((i) => i.name), ["y"]);
   assert.deepEqual(filterClean([a, b], { ...all, deletable: true }).map((i) => i.name), ["x"]);
+});
+
+test("the Agent filter's Loft keeps only the rows no agent owns, not every row", async () => {
+  const { filterClean, cleanFilterAgent } = await import("../src/lib/clean.ts");
+  const mine = { ...item(), agent: "a", name: "x" };
+  const loft = { ...item(), agent: "", name: "spec-1", kind: "mockups" };
+  const all = { agent: "", type: "", deletable: false };
+  assert.notEqual(cleanFilterAgent(""), "");
+  assert.equal(cleanFilterAgent("a"), "a");
+  assert.deepEqual(filterClean([mine, loft], { ...all, agent: cleanFilterAgent("") }).map((i) => i.name), ["spec-1"]);
+  assert.deepEqual(filterClean([mine, loft], { ...all, agent: cleanFilterAgent("a") }).map((i) => i.name), ["x"]);
+  assert.equal(filterClean([mine, loft], all).length, 2);
 });
 
 test("a clone is Deletable only after a clean check; select all skips unchecked and locked rows", () => {
@@ -201,13 +219,13 @@ test("a main clone found safe becomes selectable and tickable; before, or when u
   const safe = { state: "safe" as const, lines: [] };
   assert.equal(cleanState(main, 0, safe).locked, true, "kept until checked");
   assert.equal(selectable([main], new Map([[main.path, safe]])).length, 0);
-  const after = afterCheck(main, safe);
+  const after = afterSafeCheck(main, safe);
   assert.equal(cleanState(after, 0, safe).locked, false);
   assert.equal(cleanState(after, 0, safe).text, "Deletable · checked");
   assert.deepEqual(selectable([after], new Map([[main.path, safe]])).map((i) => i.path), [main.path]);
-  assert.equal(afterCheck(main, { state: "unsafe", lines: [] }), main);
-  assert.equal(afterCheck(main, null), main);
-  assert.equal(afterCheck(main), main);
+  assert.equal(afterSafeCheck(main, { state: "unsafe", lines: [] }), main);
+  assert.equal(afterSafeCheck(main, null), main);
+  assert.equal(afterSafeCheck(main), main);
 });
 
 test("a safe check result leaves the user's tick alone; only another result unticks; Status is warn, neutral or good", () => {
@@ -221,4 +239,57 @@ test("a safe check result leaves the user's tick alone; only another result unti
   assert.equal(statusTone(clone, false, { state: "unsafe", lines: [] }), "neutral");
   assert.equal(statusTone(clone, false, { state: "safe", lines: [] }), "good");
   assert.equal(statusTone(log, false), "good");
+});
+
+test("Clean's one status line counts the workspaces it measures, then the git checks, then says nothing", () => {
+  assert.equal(cleanProgress(true, null, null), "Measuring workspaces…");
+  assert.equal(cleanProgress(true, 8, null), "Measuring 8 workspaces…");
+  assert.equal(cleanProgress(true, 1, null), "Measuring 1 workspace…");
+  assert.equal(cleanProgress(false, 8, { done: 2, total: 5 }), "Checking git on 3 of 5 clones");
+  assert.equal(cleanProgress(false, 8, { done: 0, total: 1 }), "Checking git on 1 of 1 clone");
+  assert.equal(cleanProgress(false, 8, { done: 5, total: 5 }), "");
+  assert.equal(cleanProgress(false, 8, null), "");
+});
+
+test("the sizes' age reads how long ago, and says when old ones are measured again", () => {
+  assert.equal(sizesAge(null), "");
+  assert.equal(sizesAge({ measured_at: null, measuring: false }), "Sizes measured just now");
+  assert.equal(sizesAge({ measured_at: new Date(Date.now() - 5 * 60e3).toISOString(), measuring: true }), "Sizes measured 5m ago · measuring again…");
+});
+
+test("new sizes change only the size and last change of the rows they match", () => {
+  const items = withSizes([item({ path: "/a", label: "kept" }), item({ path: "/b" })], [{ ...item({ path: "/a", label: "other" }), bytes: 9, changed: "new" }]);
+  assert.deepEqual(items.map((i) => [i.path, i.bytes, i.changed, i.label]), [["/a", 9, "new", "kept"], ["/b", 1, "", ""]]);
+});
+
+test("a running log's run line says what it did last: the list that grew, else what it said before", () => {
+  const line = (rel: string) => ({ agent: "a", path: `/s/a/${rel}`, rel, bytes: 1_000_000, error: null, command: "" });
+  const skip = (rel: string) => ({ agent: "a", rel, reason: "kept: 1 commit not pushed" });
+  // A sweep starts with its plan's skips all at once: not a step.
+  let n = cleanNow({ lines: [], skipped: [skip("old-1"), skip("old-2")] }, null);
+  assert.equal(n.text, "Checking…");
+  n = cleanNow({ lines: [], skipped: [skip("old-1"), skip("old-2"), skip("loft-wt849")] }, n);
+  assert.equal(n.text, "Skipped loft-wt849");
+  n = cleanNow({ lines: [line("target")], skipped: [skip("old-1"), skip("old-2"), skip("loft-wt849")] }, n);
+  assert.equal(n.text, "Removed /s/a/target (1.0 MB)");
+  // Nothing new since: it still says the same.
+  assert.equal(cleanNow({ lines: [line("target")], skipped: [skip("old-1"), skip("old-2"), skip("loft-wt849")] }, n).text, n.text);
+  // A log opened mid-run starts at its last removal.
+  assert.equal(cleanNow({ lines: [line("a"), line("b")], skipped: [skip("x")] }, null).text, "Removed /s/a/b (1.0 MB)");
+});
+
+test("only Clean's own runs are the user's clean, not a sweep's", () => {
+  assert.deepEqual(["Clean", "Clean all", "Daily sweep", "Sweep before update"].map((what) => userClean({ what })), [true, true, false, false]);
+});
+
+test("the log on screen follows its own run: a sweep's never replaces the user's clean's, nor the other way round", () => {
+  const log = (what: string, sweep: boolean | undefined, removed: number) => ({ at: null, what, running: true, sweep, lines: [], skipped: [], freed_bytes: 0, removed, failed: 0 });
+  const sweep = log("Daily sweep", true, 1);
+  const clean = log("Clean", false, 1);
+  assert.equal(followLog(sweep, log("Daily sweep", true, 2))?.removed, 2);
+  assert.equal(followLog(sweep, clean), sweep);
+  assert.equal(followLog(clean, sweep), clean);
+  assert.equal(followLog(null, sweep), null);
+  // An older Loft sends no `sweep`: its one log is the user's clean.
+  assert.equal(followLog(log("Clean", undefined, 1), log("Clean", false, 3))?.removed, 3);
 });

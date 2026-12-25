@@ -296,7 +296,7 @@ private struct SummaryGrid: View {
                 Text(store.hasLoaded ? "\(n)" : "–")
                     .font(.system(.title, design: .rounded).weight(.semibold))
                     .contentTransition(.numericText())
-                    .foregroundStyle(n > 0 ? s.color : .secondary)
+                    .foregroundStyle(n > 0 ? s.ink : .secondary)
                 Text(s.shortLabel)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -457,21 +457,32 @@ struct ApprovalCard: View {
             HStack(spacing: 10) {
                 Image(systemName: "hand.raised.fill").foregroundStyle(Theme.attention)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(store.agent(request.agentId)?.name ?? "An agent") \(request.isQuestions ? "has questions for you" : "needs approval")")
+                    Text(request.cardTitle(agentName: store.agent(request.agentId)?.name))
                         .font(.subheadline.weight(.semibold))
                     RelativeTime(date: request.createdAt).font(.caption).foregroundStyle(.secondary)
                 }
             }
             if !request.isQuestions {
-                Text(request.summary)
+                // What is asked is shown whole, whatever the tool: what is approved is what is seen.
+                // A kill lists what it stops.
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(request.approvalText)
+                    if let processes = request.killProcesses {
+                        Text(processes).foregroundStyle(.secondary)
+                    }
+                }
                     .font(.footnote.monospaced())
-                    .lineLimit(4)
+                    .textSelection(.enabled)
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
             }
+            // Loft's sentence plain, and only the agent's own words in quotes: all of a `request`, or `said` under Loft's.
             if let reason = request.reason, !reason.isEmpty {
-                Text(reason).font(.footnote).foregroundStyle(.secondary)
+                Text(request.source == "request" ? "“\(reason)”" : reason).font(.footnote).foregroundStyle(.secondary)
+            }
+            if let said = request.said, !said.isEmpty {
+                Text("“\(said)”").font(.footnote).foregroundStyle(.secondary)
             }
             let risks = request.risks
             if !risks.isEmpty {
@@ -496,7 +507,7 @@ struct ApprovalCard: View {
                 let answers = AskQuestion.answers(qs, picks: picks)
                 AdaptiveStack {
                     Button(role: .destructive) { decide("deny") } label: { Text("Skip").frame(maxWidth: .infinity) }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.bordered).failureInkWhenEnabled()
                     Button { decide("allow_once", answers: answers) } label: { Text("Send answers").frame(maxWidth: .infinity) }
                         .buttonStyle(.accent)
                         .disabled(answers == nil)
@@ -508,10 +519,10 @@ struct ApprovalCard: View {
                 explainer
                 AdaptiveStack {
                     Button(role: .destructive) { decide("deny") } label: { Text("Deny").frame(maxWidth: .infinity) }
-                        .buttonStyle(.bordered)
-                    Button { decide("allow_once") } label: { Text("Allow once").frame(maxWidth: .infinity) }
+                        .buttonStyle(.bordered).failureInkWhenEnabled()
+                    Button { decide("allow_once") } label: { Text(request.remembersAllow ? "Allow" : "Allow once").frame(maxWidth: .infinity) }
                         .buttonStyle(.accent)
-                    // A kill with no program to name has no rule to save.
+                    // A kill with no program to name, a change to the checkout and a probe have no rule to save.
                     if request.canAlwaysAllow {
                         Menu {
                             Button("Always allow \(request.rule ?? request.toolName)") { confirmAlways = true }

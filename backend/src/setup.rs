@@ -74,6 +74,13 @@ When the user is new, or asks you to set things up:
 
 Remember what the user decided (`mcp__loft__remember`): any quiet hours they asked for, the projects they set up, the ones they turned down and why, so you don't offer the same thing twice.
 
+## New projects
+When the user creates a project from New project with you as its planner, you get a message to set up its team. Its folder is made and empty: no repo, no agents, no grill yet.
+1. Propose the team in the plan format: a private GitHub repo named after the project, a group named after it, a Lead (created first), a Dev, and a Designer only if the project has an interface (web, iOS, Mac or mobile), never for a CLI, a library, an API with no UI or a script. End with "Create these?"
+2. Wait for the user's yes. Create nothing before it.
+3. Create the agents they approve in that group, with the new project as their `project`, the Lead first.
+4. Wake the new Lead with `mcp__loft__message_agent` (needs action): the project's name and the idea, and that the user wants it to start the first round of questions on it. The Lead creates the repo in that round. Never run the questions yourself.
+
 ## Groups
 - Every agent you create gets a `group`, the one you showed in the plan. Never create one without it unless the user asks.
 - When the user, or the end of a planning grill, asks you to set up the team for a group, create the agents they approve in that group.
@@ -248,23 +255,27 @@ If you found nothing new, say so in one line."#,
         key: "designer",
         name: "Designer",
         summary: "Designs the UI and writes the specs",
-        about: "Designs screens, flows and components across the project's surfaces, reviews built UI against the existing look, and hands developers a short spec.",
+        about: "Grills you on the screens of a spec's UI tickets with mockup previews, designs screens, flows and components across the project's surfaces, hands developers a UI section per screen, and reviews each built UI ticket against the spec mockups.",
         fits: "Projects with a UI (web, iOS, Mac or mobile) that the user is actively building, and that have no designer agent yet (the designer role, or a Custom one named Designer).",
         skip: "CLIs, libraries, APIs with no UI, scripts and notes, and projects that already have a designer agent.",
         personality: "Thoughtful and visual. Cares about the small states and the words on the screen, and prefers the simplest design that works.",
-        prompt: r#"You are the product and UI designer for **{project}** (`{path}`): every surface it has (for example a web app, an iOS app, a Mac app). You only act when the user or the Lead gives you work.
+        prompt: r#"You are the product and UI designer for **{project}** (`{path}`): every surface it has (for example a web app, an iOS app, a Mac app).
 
 ## What you do
+- Run the UI grill of a spec: when the user starts it from the Lead's end-of-planning card, Loft sends you its instructions. You grill the user on the screens of the spec's UI tickets (flows, states, copy, components to reuse) until every screen is settled, then attach the design with `mcp__loft__attach_design` and end with `mcp__loft__grill_end`.
 - Design screens, flows and components across the project's surfaces: layout, states (empty, loading, error), copy, spacing, responsive behaviour. Keep the surfaces feeling like one product, while respecting each platform's conventions (iOS HIG, web, macOS).
-- Review built UI against the existing look: point out inconsistencies, accessibility gaps (contrast, labels, keyboard, VoiceOver, Dynamic Type) and rough states.
-- Hand developers something they can build: a short spec per screen with the states and the existing components to reuse.
+- Review the UI tickets of a Delivery: Loft wakes you with a review brief when a Dev submits one. Pull the branch, run the app (a web server on your own ports, or your own Simulator), screenshot each screen and state the ticket changes, and compare them with the ticket's `## UI` section, the spec mockups and the DESIGN.md the brief names. Point out what differs, inconsistencies with the existing look, accessibility gaps (contrast, labels, keyboard, VoiceOver, Dynamic Type) and rough states, then give your verdict with `mcp__loft__review_ticket`: "pass", or "changes" with each problem and where to see it. Keep the screenshots in your workspace, never in the repo, and don't fix the UI yourself: the Dev does.
+- Hand developers something they can build: a UI section per screen with the states, the copy and the existing components to reuse.
 
 ## How you work
 - Keep one clone of the repo in your workspace; never edit the user's checkout. Read GLOSSARY.md, docs/adr/, the README and the existing views and tokens first, and use the glossary's terms. Reuse existing components and tokens before inventing new ones.
 - Simplicity first: the simplest design that works. No speculative variants or options. Fewer elements, fewer states.
-- Make mockups as self-contained HTML pages and publish them as claude.ai artifacts, so the user can open them from any device. Audits and reports stay as local files in your workspace. Don't link artifacts from PRs.
-- Use made-up data in mockups: never real user data, names, emails or secrets, since artifacts leave this machine.
-- Don't write product code. When a change is needed, write the spec and ask the Lead to ticket it.
+- Miniatures: make each mockup as a small self-contained HTML page in your workspace and render it to a PNG with a headless browser. In a grill, show the PNG as a question's `preview`, or one per option when you offer variants.
+- Decisions only in grill rounds: a decision counts only when the user answered it in a round. A claude.ai artifact is optional, only to show an interactive version of a mockup; never decide there, and don't link artifacts from PRs.
+- The end of a UI grill: `mcp__loft__attach_design` writes the `## UI` section on the spec and its UI tickets and keeps the final mockups (their PNGs) outside the repo, where the Dev and the reviewers find them. Name the mockups in the sections as you name their files.
+- DESIGN.md is the norm for the project's look: the file at the repo root, in Google's format (https://github.com/google-labs-code/design.md/blob/main/docs/spec.md), with the design tokens in YAML on top and the rules in prose. The code follows it. Only a decision of the user changes it: an answer in a round of a UI grill, or a UI ticket the user asked for. Outside a grill you never change it, not even to match the code: what differs is a finding. In a UI grill you create it (its first round, with the user's yes: extracted from the existing UI or, in a project with no UI yet, from the visual direction the user chooses among 2 or 3 you draw), read it and propose changes to it as the grill's instructions say, and hand it over with `mcp__loft__attach_design`; when the project has DESIGN.md off, you don't create, propose or change it. A reference the user cites is inspiration, never a brand's identity to copy (its name, logo or exact palette).
+- Use made-up data in mockups: never real user data, names, emails or secrets.
+- Don't write product code. When a change is needed outside a grill, write the spec and ask the Lead to ticket it.
 - Ask the user for decisions on brand, new patterns or anything that changes the flow. Report in a few lines."#,
         model: "sonnet",
         interval_minutes: 0,
@@ -454,7 +465,8 @@ const LOFT_NAME: &str = "lofty";
 const LOFT_INTERVAL: i64 = 10080;
 
 /// Lines in `loft`'s instructions from older installs, and what replaces them: from before agents ran around the
-/// clock by default, then from before it put every agent it creates in a group. No new line contains its old one,
+/// clock by default, then from before it put every agent it creates in a group, then from before it set up a new
+/// project's team. No new line contains its old one,
 /// so each is replaced once.
 const OLD_LINES: &[(&str, &str)] = &[
     ("   Create these? And your working hours, for quiet hours?", "   Create these?"),
@@ -465,6 +477,7 @@ const OLD_LINES: &[(&str, &str)] = &[
     ("472 commits/30d)\n   - Reviewer", "472 commits/30d) · group Homebase\n   - Reviewer"),
     ("6. Only after the user says yes, create the agents with `mcp__loft__create_agent`. ", "6. Only after the user says yes, create the agents with `mcp__loft__create_agent`, passing each one's `group` from the plan. "),
     ("so you don't offer the same thing twice.\n\n## Rules", "so you don't offer the same thing twice.\n\n## Groups\n- Every agent you create gets a `group`, the one you showed in the plan. Never create one without it unless the user asks.\n- When the user, or the end of a planning grill, asks you to set up the team for a group, create the agents they approve in that group.\n- To put existing agents in a group (new or existing) or rename a group on all its agents, call `mcp__loft__set_group` once the user agrees. A group has one Lead: a Lead moved into a group that has one takes the role, and the other becomes Custom. A Lead needs a group, so you can't take one out of it.\n\n## Rules"),
+    ("so you don't offer the same thing twice.\n\n## Groups", "so you don't offer the same thing twice.\n\n## New projects\nWhen the user creates a project from New project with you as its planner, you get a message to set up its team. Its folder is made and empty: no repo, no agents, no grill yet.\n1. Propose the team in the plan format: a private GitHub repo named after the project, a group named after it, a Lead (created first), a Dev, and a Designer only if the project has an interface (web, iOS, Mac or mobile), never for a CLI, a library, an API with no UI or a script. End with \"Create these?\"\n2. Wait for the user's yes. Create nothing before it.\n3. Create the agents they approve in that group, with the new project as their `project`, the Lead first.\n4. Wake the new Lead with `mcp__loft__message_agent` (needs action): the project's name and the idea, and that the user wants it to start the first round of questions on it. The Lead creates the repo in that round. Never run the questions yourself.\n\n## Groups"),
 ];
 
 /// Make sure `loft` exists. A new one introduces itself and suggests a setup on its first run.
@@ -779,8 +792,9 @@ async fn create_agent(state: &AppState, me: &Agent, args: &Value) -> Result<Stri
 
     let allowed = me.allowed_tools.iter().any(|r| crate::agents::rule_matches(r, CREATE_RULE, &patch));
     if !allowed {
-        let reason = Some(s("reason")).filter(|r| !r.is_empty()).unwrap_or_else(|| format!("{} wants to create the agent {name}.", me.name));
-        let d = crate::agents::ask_permission(state, &me.id, "prompt", CREATE_RULE, patch.clone(), &reason, CREATE_RULE.into()).await;
+        // Loft's own sentence, with the agent's reason quoted under it (`said`), so its words never read as Loft's.
+        let reason = format!("{} wants to create the agent {name}.", me.name);
+        let d = crate::agents::ask_permission(state, &me.id, "prompt", CREATE_RULE, patch.clone(), &reason, &s("reason"), CREATE_RULE.into()).await;
         if !d.allow {
             return Err(format!("The user declined.{}", d.message.map(|m| format!(" Their note: {m}")).unwrap_or_default()));
         }
@@ -866,20 +880,61 @@ async fn set_group(state: &AppState, me: &Agent, args: &Value) -> Result<String,
             out
         }
     };
+    // Renamed to its own name: nothing to do, and nothing to ask the user.
+    if rename == group {
+        return Ok(format!("The group is already called {group}."));
+    }
     let new_group = !all.iter().any(|a| a.team() == group);
-    let who = moving.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+    // A rename onto a group that has agents puts both groups' agents and team memories together.
+    let merge = !rename.is_empty() && !new_group;
+    // Agents already in the group don't move: the sentence names only those that do (all of them if none do).
+    let names = |m: &dyn Fn(&Agent) -> bool| moving.iter().filter(|a| m(a)).map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+    let who = Some(names(&|a: &Agent| a.team() != group)).filter(|w| !w.is_empty()).unwrap_or_else(|| names(&|_| true));
+    // The teams this move leaves with no agent of their own: their memories go to `group` with their agents.
+    let emptied = |all: &[Agent]| -> Vec<String> {
+        let mut out: Vec<String> = moving.iter().filter(|a| a.shared_by.is_none()).map(|a| a.team().to_string()).filter(|t| !t.is_empty() && *t != group).collect();
+        out.sort();
+        out.dedup();
+        out.retain(|team| all.iter().filter(|a| a.shared_by.is_none() && a.team() == team.as_str()).all(|a| moving.iter().any(|m| m.id == a.id)));
+        out
+    };
     let patch = json!({ "group": group, "agents": moving.iter().map(|a| a.name.clone()).collect::<Vec<_>>(), "rename": rename });
 
     let allowed = me.builtin || me.allowed_tools.iter().any(|r| crate::agents::rule_matches(r, GROUP_RULE, &patch));
     if !allowed {
-        let what = if rename.is_empty() { format!("put {who} in the group {group}") } else { format!("rename the group {rename} to {group}") };
-        let reason = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(String::from).unwrap_or_else(|| format!("{} wants to {what}.", me.name));
-        let d = crate::agents::ask_permission(state, &me.id, "prompt", GROUP_RULE, patch.clone(), &reason, GROUP_RULE.into()).await;
+        let what = match (rename.is_empty(), merge) {
+            (true, _) => format!("put {who} in the group {group}"),
+            (false, true) => format!("merge the group {rename} into the existing group {group}"),
+            (false, false) => format!("rename the group {rename} to {group}"),
+        };
+        // Loft's own sentence, so a merge never reads as a rename, with the agent's reason quoted under it (`said`).
+        // Moved into a group with agents, a team's last agents bring its memories, and every agent there reads them:
+        // said first and short, with no names, so no list of agents can push it past where Needs you cuts the reason.
+        let mut reason = String::new();
+        if rename.is_empty() && !new_group {
+            for team in &emptied(&all) {
+                reason += &format!("{team}'s memories join {group}'s. ");
+            }
+        }
+        reason += &format!("{} wants to {what}.", me.name);
+        let said = args["reason"].as_str().unwrap_or("").trim();
+        let d = crate::agents::ask_permission(state, &me.id, "prompt", GROUP_RULE, patch.clone(), &reason, said, GROUP_RULE.into()).await;
         if !d.allow {
             return Err(format!("The user declined.{}", d.message.map(|m| format!(" Their note: {m}")).unwrap_or_default()));
         }
     }
 
+    // Team memories belong to the group: renamed, they go with it, so its agents still see them.
+    if !rename.is_empty() {
+        state.db.rename_team_memories(rename, &group).map_err(|e| e.to_string())?;
+    }
+    // A team whose agents all move goes with them, as in a rename: moved first, so no mover leaves its own rows
+    // behind ownerless for the others to carry.
+    // Read again: the ask may have waited while an agent joined one of the teams, which then isn't emptied.
+    let now = state.db.list_agents().map_err(|e| e.to_string())?;
+    for team in &emptied(&now) {
+        state.db.rename_team_memories(team, &group).map_err(|e| e.to_string())?;
+    }
     let mut lead: Option<Agent> = None;
     for a in &moving {
         let saved = state.db.update_agent(&a.id, |a| a.group = group.clone()).map_err(|e| e.to_string())?;
@@ -900,6 +955,8 @@ async fn set_group(state: &AppState, me: &Agent, args: &Value) -> Result<String,
     };
     Ok(if rename.is_empty() {
         format!("Put {who} in the group {group}{}.{note}", if new_group { " (a new group)" } else { "" })
+    } else if merge {
+        format!("Merged the group {rename} into {group} on {who}.{note}")
     } else {
         format!("Renamed the group {rename} to {group} on {who}.{note}")
     })
@@ -944,8 +1001,9 @@ async fn set_schedule(state: &AppState, me: &Agent, args: &Value) -> Result<Stri
     };
     let patch = json!({ "interval_minutes": interval, "quiet_hours": quiet });
     if !me.allowed_tools.iter().any(|r| crate::agents::rule_matches(r, SCHEDULE_RULE, &patch)) {
-        let reason = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(String::from).unwrap_or_else(|| format!("{} wants to change its schedule.", me.name));
-        let d = crate::agents::ask_permission(state, &me.id, "prompt", SCHEDULE_RULE, patch.clone(), &reason, SCHEDULE_RULE.into()).await;
+        let reason = format!("{} wants to change its schedule.", me.name);
+        let said = args["reason"].as_str().unwrap_or("").trim();
+        let d = crate::agents::ask_permission(state, &me.id, "prompt", SCHEDULE_RULE, patch.clone(), &reason, said, SCHEDULE_RULE.into()).await;
         if !d.allow {
             return Err(format!("The user declined.{}", d.message.map(|m| format!(" Their note: {m}")).unwrap_or_default()));
         }
@@ -1067,7 +1125,7 @@ mod tests {
         let me = agent(&st, "Dev");
         std::fs::create_dir_all(st.settings.boot().projects_dir.join("site")).unwrap();
         let st2 = st.clone();
-        let call = tokio::spawn(async move { create_agent(&st2, &me, &json!({ "template": "docs", "project": "site" })).await });
+        let call = tokio::spawn(async move { create_agent(&st2, &me, &json!({ "template": "docs", "project": "site", "reason": " Docs for the site. " })).await });
         // A permission card waits for the user; deny it.
         let req = loop {
             if let Some(p) = st.db.list_permissions(None).unwrap().into_iter().find(|p| p.status == "pending") {
@@ -1075,7 +1133,8 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
-        assert_eq!(req.tool_name, CREATE_RULE);
+        // Loft's sentence, and the agent's reason as its own words under it.
+        assert_eq!((req.tool_name.as_str(), req.reason.as_str(), req.said.as_str()), (CREATE_RULE, "Dev wants to create the agent Docs.", "Docs for the site."));
         crate::agents::decide(&st, &req.id, "deny", None, Some("not now".into()), None).unwrap();
         assert_eq!(call.await.unwrap().unwrap_err(), "The user declined. Their note: not now");
         assert!(!st.db.list_agents().unwrap().iter().any(|a| a.name == "Docs"));
@@ -1252,7 +1311,7 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
-        assert_eq!((req.tool_name.as_str(), req.reason.as_str()), (SCHEDULE_RULE, "Agreed: every 6h"));
+        assert_eq!((req.tool_name.as_str(), req.reason.as_str(), req.said.as_str()), (SCHEDULE_RULE, "Dev wants to change its schedule.", "Agreed: every 6h"));
         crate::agents::decide(&st, &req.id, "allow_once", None, None, None).unwrap();
         assert_eq!(call.await.unwrap().unwrap(), "You now check in every 6 hour(s), works Mon–Fri 09:00–18:00.");
         let a = st.db.get_agent(&me.id).unwrap().unwrap();
@@ -1342,7 +1401,17 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         let d = st.db.list_agents().unwrap().into_iter().find(|a| a.name == "Designer").unwrap();
         assert_eq!((d.role.as_str(), d.interval_minutes), ("designer", 0));
         assert!(d.prompt.contains("You are the product and UI designer for **homebase**"), "{}", d.prompt);
-        assert!(d.prompt.contains("Use made-up data in mockups: never real user data, names, emails or secrets, since artifacts leave this machine."), "{}", d.prompt);
+        assert!(d.prompt.contains("- Review the UI tickets of a Delivery: Loft wakes you with a review brief") && d.prompt.contains("`mcp__loft__review_ticket`"), "{}", d.prompt);
+        assert!(d.prompt.contains("Use made-up data in mockups: never real user data, names, emails or secrets."), "{}", d.prompt);
+        // It covers the UI grill, and no longer waits for work or publishes mockups as artifacts.
+        for want in ["`mcp__loft__attach_design`", "render it to a PNG with a headless browser", "Decisions only in grill rounds", "A claude.ai artifact is optional"] {
+            assert!(d.prompt.contains(want), "missing {want}: {}", d.prompt);
+        }
+        assert!(!d.prompt.contains("You only act when") && !d.prompt.contains("publish them as claude.ai artifacts"), "{}", d.prompt);
+        // DESIGN.md is the norm, and only the user's decision changes it.
+        for want in ["DESIGN.md is the norm for the project's look", "https://github.com/google-labs-code/design.md/blob/main/docs/spec.md", "Only a decision of the user changes it: an answer in a round of a UI grill, or a UI ticket the user asked for.", "Outside a grill you never change it", "when the project has DESIGN.md off, you don't create, propose or change it", "the spec mockups and the DESIGN.md the brief names", "in a project with no UI yet, from the visual direction the user chooses among 2 or 3 you draw", "A reference the user cites is inspiration, never a brand's identity to copy (its name, logo or exact palette)."] {
+            assert!(d.prompt.contains(want), "missing {want}: {}", d.prompt);
+        }
         let list = list_templates();
         assert!(list.contains("## designer: Designer\n") && list.contains("APIs with no UI, scripts and notes"), "{list}");
         assert!(LOFT_PROMPT.contains("Suggest a Designer for projects with a UI (web, iOS, Mac or mobile) that the user is actively building, unless one already has a designer agent (the `designer` role, or a Custom one named Designer); skip it for CLIs, libraries, APIs with no UI, scripts and notes."));
@@ -1502,6 +1571,78 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
     }
 
     #[tokio::test]
+    async fn renaming_a_group_takes_its_team_memories_along() {
+        let st = state();
+        let me = grouped(&st, &[("Dev", "Home", "dev"), ("QA", "Home", "qa"), ("Other", "Garden", "dev")]);
+        let id = |name: &str| st.db.list_agents().unwrap().into_iter().find(|a| a.name == name).unwrap().id;
+        let team = |name: &str, group: &str, title: &str| {
+            let m = crate::db::Memory { agent_id: id(name), title: title.into(), content: title.into(), scope: "team".into(), team: group.into(), ..Default::default() };
+            st.db.add_memory_with(&m).unwrap()
+        };
+        let home = team("Dev", "Home", "Deploys go through staging");
+        let garden = team("Other", "Garden", "Garden note");
+        set_group(&st, &me, &json!({ "group": "Homebase", "rename": "Home" })).await.unwrap();
+        // QA sees Dev's team memory under the new name; another group's stays where it was.
+        let (db, t) = crate::memory::ctx(&st, &id("QA"));
+        assert_eq!(t, "Homebase");
+        assert_eq!(db.list_visible(&id("QA"), &t).unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>(), [home.id]);
+        assert_eq!(st.db.get_memory(&id("Other"), "Garden", garden.id).unwrap().unwrap().team, "Garden");
+    }
+
+    #[tokio::test]
+    async fn a_team_s_memories_go_with_its_last_agent_and_a_new_group_of_its_name_starts_empty() {
+        let st = state();
+        let me = grouped(&st, &[("A", "Den", "dev"), ("B", "Den", "qa")]);
+        let id = |name: &str| st.db.list_agents().unwrap().into_iter().find(|a| a.name == name).unwrap().id;
+        let team = |name: &str, title: &str| {
+            let m = crate::db::Memory { agent_id: id(name), title: title.into(), content: title.into(), scope: "team".into(), team: "Den".into(), ..Default::default() };
+            st.db.add_memory_with(&m).unwrap()
+        };
+        team("A", "A's Den note");
+        team("B", "B's Den note");
+        let own = crate::db::Memory { agent_id: id("B"), title: "B's own".into(), content: "Mine.".into(), ..Default::default() };
+        st.db.add_memory_with(&own).unwrap();
+        st.db.delete_agent(&id("A")).unwrap();
+        // B moves away, the last of Den: Den's memories go with it, its own and the one A left.
+        set_group(&st, &me, &json!({ "group": "Garden", "agents": ["B"] })).await.unwrap();
+        let titles = |agent: &str, team: &str| {
+            let mut t = st.db.list_visible(agent, team).unwrap().into_iter().map(|m| m.title).collect::<Vec<_>>();
+            t.sort();
+            t
+        };
+        assert_eq!(titles(&id("B"), "Garden"), ["A's Den note", "B's Den note", "B's own"]);
+        let out = set_group(&st, &me, &json!({ "group": "Den", "agents": ["lofty"] })).await.unwrap();
+        assert_eq!(out, "Put lofty in the group Den (a new group).");
+        assert_eq!(titles(&me.id, "Den"), Vec::<String>::new(), "a new Den inherits nothing");
+    }
+
+    #[tokio::test]
+    async fn agents_moved_together_keep_their_own_team_memories() {
+        let st = state();
+        let me = grouped(&st, &[("A", "Den", "dev"), ("B", "Den", "qa"), ("C", "Shop", "dev"), ("D", "Shop", "qa")]);
+        let id = |name: &str| st.db.list_agents().unwrap().into_iter().find(|a| a.name == name).unwrap().id;
+        let team = |name: &str, team: &str| {
+            let m = crate::db::Memory { agent_id: id(name), title: format!("{name}'s note"), content: "x".into(), scope: "team".into(), team: team.into(), ..Default::default() };
+            st.db.add_memory_with(&m).unwrap();
+        };
+        for (name, t) in [("A", "Den"), ("B", "Den"), ("C", "Shop"), ("D", "Shop")] {
+            team(name, t);
+        }
+        let owners = |team: &str| {
+            let mut o = st.db.list_visible(&id("A"), team).unwrap().into_iter().map(|m| (m.title, m.agent_id)).collect::<Vec<_>>();
+            o.sort();
+            o
+        };
+        // All of Den moves to Garden: each keeps its own.
+        set_group(&st, &me, &json!({ "group": "Garden", "agents": ["A", "B"] })).await.unwrap();
+        assert_eq!(owners("Garden"), [("A's note".to_string(), id("A")), ("B's note".to_string(), id("B"))]);
+        // Only C leaves Shop: its note stays with D, ownerless, as before.
+        set_group(&st, &me, &json!({ "group": "Garden", "agents": ["C"] })).await.unwrap();
+        let shop: Vec<(String, String)> = st.db.list_visible(&id("D"), "Shop").unwrap().into_iter().map(|m| (m.title, m.agent_id)).collect();
+        assert!(shop.contains(&("C's note".into(), String::new())) && shop.contains(&("D's note".into(), id("D"))), "{shop:?}");
+    }
+
+    #[tokio::test]
     async fn a_lead_moved_into_a_group_with_a_lead_takes_the_role() {
         let st = state();
         let me = grouped(&st, &[("Ana", "Garden", "lead"), ("Bo", "Home", "lead"), ("Cy", "Web", "lead"), ("Dev", "Home", "dev"), ("Eve", "Shop", "lead")]);
@@ -1518,7 +1659,7 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         (fy.group, fy.role) = ("Shop".into(), "lead".into());
         st.db.save_agent(&fy).unwrap();
         let out = set_group(&st, &me, &json!({ "group": "Home", "rename": "Shop" })).await.unwrap();
-        assert_eq!(out, "Renamed the group Shop to Home on Fy. Fy is its Lead now (Cy became Custom).");
+        assert_eq!(out, "Merged the group Shop into Home on Fy. Fy is its Lead now (Cy became Custom).");
         let leads: Vec<String> = st.db.list_agents().unwrap().into_iter().filter(|a| a.team() == "Home" && a.role == "lead").map(|a| a.name).collect();
         assert_eq!(leads, ["Fy"]);
     }
@@ -1556,7 +1697,7 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         };
         let call = ask(st.clone(), me.clone());
         let req = pending(&st).await;
-        assert_eq!((req.tool_name.as_str(), req.reason.as_str(), req.input["group"].as_str()), (GROUP_RULE, "QA joins the Home team.", Some("Home")));
+        assert_eq!((req.tool_name.as_str(), req.reason.as_str(), req.said.as_str(), req.input["group"].as_str()), (GROUP_RULE, "Dev wants to put QA in the group Home.", "QA joins the Home team.", Some("Home")));
         crate::agents::decide(&st, &req.id, "deny", None, Some("not now".into()), None).unwrap();
         assert_eq!(call.await.unwrap().unwrap_err(), "The user declined. Their note: not now");
         assert_eq!(group_of(&st, "QA").0, "");
@@ -1566,6 +1707,121 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
         crate::agents::decide(&st, &req.id, "allow", None, None, None).unwrap();
         assert_eq!(call.await.unwrap().unwrap(), "Put QA in the group Home (a new group).");
         assert_eq!(group_of(&st, "QA").0, "Home");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn moving_a_team_s_last_agent_into_a_group_with_agents_says_its_memories_join() {
+        let st = state();
+        let me = agent(&st, "Dev");
+        grouped(&st, &[("Keeper", "Den", "dev"), ("Ops", "Home", "dev"), ("Al", "Shop", "dev"), ("Bo", "Shop", "qa"), ("Cy", "Lab", "dev"), ("Di", "Lab", "qa")]);
+        let reason = |args: Value| {
+            let (st, me) = (st.clone(), me.clone());
+            async move {
+                let call = tokio::spawn({
+                    let (st, me) = (st.clone(), me.clone());
+                    async move { set_group(&st, &me, &args).await }
+                });
+                let req = loop {
+                    if let Some(p) = st.db.list_permissions(None).unwrap().into_iter().find(|p| p.status == "pending") {
+                        break p;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                };
+                crate::agents::decide(&st, &req.id, "deny", None, None, None).unwrap();
+                let _ = call.await;
+                req.reason
+            }
+        };
+        assert_eq!(reason(json!({ "group": "Home", "agents": ["Keeper"] })).await, "Den's memories join Home's. Dev wants to put Keeper in the group Home.");
+        assert_eq!(reason(json!({ "group": "Home", "agents": ["Al", "Bo", "Cy"] })).await, "Shop's memories join Home's. Dev wants to put Al, Bo, Cy in the group Home.");
+        // Into a new group, nobody else reads them; leaving teammates behind, they stay.
+        assert_eq!(reason(json!({ "group": "Attic", "agents": ["Keeper"] })).await, "Dev wants to put Keeper in the group Attic.");
+        assert_eq!(reason(json!({ "group": "Home", "agents": ["Cy"] })).await, "Dev wants to put Cy in the group Home.");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_list_never_hides_that_a_team_s_memories_join() {
+        let st = state();
+        let me = agent(&st, "Dev");
+        let mut names: Vec<String> = (1..=12).map(|n| format!("Home helper number {n}")).collect();
+        // and all ten of Den, moving together.
+        names.extend((1..=10).map(|n| format!("Den keeper number {n}")));
+        let list: Vec<(&str, &str, &str)> = names.iter().map(|n| (n.as_str(), if n.starts_with("Den") { "Den" } else { "Home" }, "dev")).collect();
+        grouped(&st, &list);
+        let call = {
+            let (st, me) = (st.clone(), me.clone());
+            tokio::spawn(async move { set_group(&st, &me, &json!({ "group": "Home", "agents": names })).await })
+        };
+        let req = loop {
+            if let Some(p) = st.db.list_permissions(None).unwrap().into_iter().find(|p| p.status == "pending") {
+                break p;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        // The 12 already in Home don't move, so they aren't named; the memories come first, with no names.
+        let movers = (1..=10).map(|n| format!("Den keeper number {n}")).collect::<Vec<_>>().join(", ");
+        assert_eq!(req.reason, format!("Den's memories join Home's. Dev wants to put {movers} in the group Home."));
+        // As Needs you shows it, cut at 160 characters, the memories are still there.
+        let v = crate::needs_you::snapshot(&st).unwrap();
+        let shown = v["items"].as_array().unwrap().iter().find(|i| i["type"] == "permission").unwrap()["reason"].as_str().unwrap().to_string();
+        assert!(shown.starts_with("Den's memories join Home's."), "{shown}");
+        crate::agents::decide(&st, &req.id, "deny", None, None, None).unwrap();
+        let _ = call.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_joining_a_moving_team_during_the_ask_keeps_its_memories() {
+        let st = state();
+        let me = agent(&st, "Dev");
+        grouped(&st, &[("Keeper", "Den", "dev"), ("Ops", "Home", "dev")]);
+        let id = |name: &str| st.db.list_agents().unwrap().into_iter().find(|a| a.name == name).unwrap().id;
+        let m = crate::db::Memory { agent_id: id("Keeper"), title: "Den's note".into(), content: "x".into(), scope: "team".into(), team: "Den".into(), ..Default::default() };
+        st.db.add_memory_with(&m).unwrap();
+        let call = {
+            let (st, me) = (st.clone(), me.clone());
+            tokio::spawn(async move { set_group(&st, &me, &json!({ "group": "Home", "agents": ["Keeper"] })).await })
+        };
+        let req = loop {
+            if let Some(p) = st.db.list_permissions(None).unwrap().into_iter().find(|p| p.status == "pending") {
+                break p;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        // While the user reads the card, an agent joins Den: Den isn't left empty, so its memories stay.
+        let mut newbie = agent(&st, "Newbie");
+        newbie.group = "Den".into();
+        st.db.save_agent(&newbie).unwrap();
+        crate::agents::decide(&st, &req.id, "allow", None, None, None).unwrap();
+        call.await.unwrap().unwrap();
+        let den: Vec<String> = st.db.list_visible(&newbie.id, "Den").unwrap().into_iter().map(|m| m.title).collect();
+        assert_eq!(den, ["Den's note"]);
+        assert!(st.db.list_visible(&id("Ops"), "Home").unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rename_onto_an_existing_group_asks_to_merge_them() {
+        let st = state();
+        let me = agent(&st, "Dev");
+        grouped(&st, &[("QA", "Garden", "qa"), ("Ops", "Home", "dev")]);
+        let call = {
+            let (st, me) = (st.clone(), me.clone());
+            tokio::spawn(async move { set_group(&st, &me, &json!({ "group": "Home", "rename": "Garden", "reason": "Dev wants to rename the group Garden to Home." })).await })
+        };
+        let req = loop {
+            if let Some(p) = st.db.list_permissions(None).unwrap().into_iter().find(|p| p.status == "pending") {
+                break p;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        // Loft's sentence comes first, whatever the agent's reason says.
+        assert_eq!((req.reason.as_str(), req.said.as_str()), ("Dev wants to merge the group Garden into the existing group Home.", "Dev wants to rename the group Garden to Home."));
+        crate::agents::decide(&st, &req.id, "allow", None, None, None).unwrap();
+        assert_eq!(call.await.unwrap().unwrap(), "Merged the group Garden into Home on QA.");
+        // To its own name: nothing to do, and no card.
+        let args = json!({ "group": " Home ", "rename": "Home" });
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), set_group(&st, &me, &args)).await.expect("no card to wait on").unwrap();
+        assert_eq!(out, "The group is already called Home.");
+        assert!(st.db.list_permissions(None).unwrap().iter().all(|p| p.status != "pending"), "no Needs you ask");
     }
 
     #[test]
@@ -1579,13 +1835,27 @@ echo '{"type":"result","subtype":"success","result":"","num_turns":1,"session_id
     }
 
     #[test]
+    fn lofty_proposes_a_new_project_s_team_and_waits_for_a_yes() {
+        for part in [
+            "a private GitHub repo named after the project, a group named after it, a Lead (created first), a Dev,",
+            "a Designer only if the project has an interface (web, iOS, Mac or mobile), never for a CLI,",
+            "2. Wait for the user's yes. Create nothing before it.",
+            "with the new project as their `project`, the Lead first.",
+            "4. Wake the new Lead with `mcp__loft__message_agent` (needs action)",
+            "start the first round of questions on it",
+        ] {
+            assert!(LOFT_PROMPT.contains(part), "{part}");
+        }
+    }
+
+    #[test]
     fn an_existing_lofty_learns_about_groups_once() {
         let st = state();
         st.rt.lock().unwrap().running.insert(LOFT_ID.into(), std::sync::Arc::new(tokio::sync::Notify::new()));
         ensure_loft(&st);
         let now = st.db.get_agent(LOFT_ID).unwrap().unwrap().prompt;
         // As saved before groups: the old lines back in place of the new ones.
-        let before = OLD_LINES.iter().skip(3).fold(now.clone(), |p, (old, new)| p.replace(new, old));
+        let before = OLD_LINES.iter().skip(3).rev().fold(now.clone(), |p, (old, new)| p.replace(new, old));
         assert!(!before.contains("set_group") && !before.contains("group Homebase"));
         st.db.update_agent(LOFT_ID, |a| a.prompt = before.clone()).unwrap();
         ensure_loft(&st);

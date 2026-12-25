@@ -1125,7 +1125,7 @@ mod tests {
         follow(&st, now).await;
         assert_eq!(quota_items(&st), vec![(format!("actions_quota:acme:{month}:70"), "acme used 70% of its GitHub Actions Included usage".into(), "1400 of 2000 minutes this month, past 70% of the Included usage.".into())]);
         let (item, push) = quota_item(&st);
-        assert_eq!(item["links"], json!([{ "label": "Billing on GitHub", "url": billing }, { "label": "Settings → GitHub API", "path": "/settings#github" }]));
+        assert_eq!(item["links"], json!([{ "label": "Billing on GitHub", "url": billing }, { "label": "Settings → Accounts", "path": "/settings/accounts#github" }]));
         assert_eq!(item["actions"][0], json!({ "kind": "open", "label": "Open billing", "target": { "url": billing } }));
         assert_eq!(push.target, json!({ "url": billing }), "tapping the push opens the billing");
         at(&fake, 1800);

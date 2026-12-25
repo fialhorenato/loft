@@ -1,6 +1,7 @@
 /** The Issues page's spec views: which Delivery a spec (or a standalone ticket) has and where it stands. Pure, so the board, its URL options and a spec's own page agree. */
-import type { IssueDelivery, Task, TaskStatus } from "./api";
+import type { GithubTicket, IssueDelivery, Task, TaskStatus } from "./api";
 import { NEEDS_YOU_LABEL } from "./taskStatus.ts";
+import { deliveryHeader, deliveryStateLine } from "./deliveryState.ts";
 
 /** `GET /api/deliveries/summary`: a spec's Delivery, with the spec it belongs to, or a standalone ticket's (`spec` is then the ticket's number, `spec_id` its Loft issue, and it has no `tickets`). */
 export type DeliverySummary = Omit<IssueDelivery, "tickets" | "spec"> & {
@@ -10,7 +11,7 @@ export type DeliverySummary = Omit<IssueDelivery, "tickets" | "spec"> & {
   local: boolean;
   /** A standalone ticket's Delivery. An older server sends none of those. */
   standalone?: boolean;
-  tickets: { number: number; id?: string; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; verdicts?: Record<string, string> }[];
+  tickets: { number: number; id?: string; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; verdicts?: Record<string, string>; step?: string | null }[];
 };
 
 export type Stage = "planned" | "delivery" | "ready" | "shipped" | "dropped";
@@ -62,16 +63,87 @@ export function badgeText(stage: Stage, d: Pick<DeliverySummary, "state" | "stat
   return label + sub;
 }
 
-/** The Delivery's "Needs you" (warn: the user acts) and "Waiting for the Lead" (muted: the Lead acts) lines; none when nobody waits. */
-export function deliveryWaits(d: { waiting_on_you?: number[]; waiting_for_lead?: number[] } | null): { text: string; tone: "warn" | "muted" }[] {
-  const list = (ns: number[]) => ns.map((n) => `#${n}`).join(", ");
-  const you = d?.waiting_on_you?.length ? [{ text: `${NEEDS_YOU_LABEL}: ${list(d.waiting_on_you)}`, tone: "warn" as const }] : [];
-  const lead = d?.waiting_for_lead?.length ? [{ text: `Waiting for the Lead: ${list(d.waiting_for_lead)}`, tone: "muted" as const }] : [];
-  return [...you, ...lead];
+/** The spec panel's badge: where its Delivery stands, in the Delivery card's words while it runs (Running, Waiting for
+ *  CI, Stalled, Paused, Needs you, Final review) and its tone; `live` pulses its dot. */
+export function panelBadge(stage: Stage, d: Parameters<typeof deliveryStateLine>[0]): { text: string; tone: "accent" | "bad" | "warn" | "good" | "muted"; live: boolean } {
+  if (stage === "planned") return { text: "Not started", tone: "muted", live: false };
+  if (stage === "ready") return { text: "Ready to merge", tone: "warn", live: false };
+  if (stage === "shipped") return { text: "Done", tone: "good", live: false };
+  if (stage === "dropped") return { text: DROPPED.label, tone: "muted", live: false };
+  const line = deliveryStateLine(d) ?? { tone: "running" as const, text: "" };
+  const tone = ({ running: "accent", ci: "accent", final: "accent", stalled: "bad", paused: "muted", needs_you: "warn", done: "good" } as const)[line.tone];
+  return { text: deliveryHeader(line).title, tone, live: line.tone === "running" };
 }
 
-/** A ticket's state in a few words and a tone: the one wording and colour for the board, the spec panel and the Delivery card. An open one waiting on tickets outside its spec says which (`owner/repo#n`); one in review whose reviewers all passed is waiting for CI. */
-export function ticketState(t: { state: string; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_lead?: boolean }): { text: string; tone: "good" | "accent" | "warn" | "muted" } {
+/** Who delivers a spec, from its page's Delivery read (ADR 0008): you, as before; nobody, so it's open to the team and
+ *  Start delivery makes you its Owner; or someone else, whose Loft delivers it, so this one offers no Start. Null while
+ *  that isn't known (not read yet, an older server, or Loft doesn't know its user). */
+export type SpecOwner = { kind: "yours" } | { kind: "open" } | { kind: "other"; login: string };
+export function specOwner(d: Pick<IssueDelivery, "owner" | "owner_is_you"> | null | undefined): SpecOwner | null {
+  if (!d || d.owner_is_you === undefined) return null;
+  if (d.owner_is_you) return { kind: "yours" };
+  return d.owner ? { kind: "other", login: d.owner } : { kind: "open" };
+}
+
+/** The panel of a spec someone else delivers: its progress and a row per ticket as GitHub has them, not this Loft's
+ *  record. A closed ticket is done; one labelled `in-progress` is in progress, and its row's `owner` (the Owner's login)
+ *  goes in the who column, as an agent does on your own Delivery's rows. */
+export function githubProgress(login: string, tickets: GithubTicket[]): { done: number; total: number; segments: ("done" | "active" | "todo")[]; rows: (GithubTicket & { text: string; tone: "good" | "accent" | "muted"; owner: string | null })[] } {
+  const rows = tickets.map((t) => ({ ...t, owner: t.state === "in_progress" ? login : null, ...(t.state === "closed" ? { text: "done", tone: "good" as const } : t.state === "in_progress" ? { text: "in progress", tone: "accent" as const } : { text: "open", tone: "muted" as const }) }));
+  return {
+    done: tickets.filter((t) => t.state === "closed").length,
+    total: tickets.length,
+    segments: tickets.map((t) => (t.state === "closed" ? "done" : t.state === "in_progress" ? "active" : "todo")),
+    rows,
+  };
+}
+
+/** Take over's confirmation on the panel of a spec `login` delivers today, before anything changes: who that is and
+ *  what moves (the spec and its open tickets in the spec's repo on GitHub; open ones in another repo keep their Owner
+ *  and closed ones stay as they are), from its tickets as GitHub has them (undefined when they couldn't be read).
+ *  `mockups`: the warning when its UI grill's spec mockups are in another Loft (`mockups_elsewhere`), null otherwise. */
+export function takeOverConfirm(login: string, tickets: GithubTicket[] | undefined, mockupsElsewhere: boolean | undefined): { text: string; mockups: string | null } {
+  const opened = tickets?.filter((t) => t.state !== "closed");
+  const open = opened ? opened.filter((t) => !t.repo).length : null;
+  const kept = (opened ?? []).filter((t) => t.repo).map((t) => `${t.repo}#${t.number}`);
+  const done = tickets ? tickets.length - (opened?.length ?? 0) : 0;
+  const moving = open === null ? ", and of its open tickets" : open === 0 ? "" : open === 1 ? ", and of its open ticket" : `, and of its ${open} open tickets`;
+  const elsewhere = kept.length === 0 ? "" : kept.length === 1 ? ` ${kept[0]} is in another repo, so it keeps its Owner.` : ` ${kept.slice(0, -1).join(", ")} and ${kept.at(-1)} are in other repos, so they keep their Owner.`;
+  const staying = done === 0 ? "" : done === 1 ? " The done ticket stays as it is." : ` The ${done} done tickets stay as they are.`;
+  return {
+    text: `@${login} delivers this spec today. Take over makes you its Owner on GitHub${moving}, so this Loft delivers it and theirs pauses its Delivery.${elsewhere}${staying}`,
+    mockups: mockupsElsewhere ? "Its UI grill ran in another Loft, which keeps its spec mockups: the Designer and the Dev here get its UI section as text only." : null,
+  };
+}
+
+/** What the chat's issue card says about who delivers a spec: "Delivered by @x" for someone else's, "Open to the team"
+ *  for one with no Owner, as the spec panel does; nothing for yours or while it isn't known. */
+export const ownerFact = (o: SpecOwner | null) => (o?.kind === "other" ? `Delivered by @${o.login}` : o?.kind === "open" ? "Open to the team" : null);
+
+/** A ticket built elsewhere, under its row on the spec panel: why it was skipped, sentence-cased. */
+export const elsewhereNote = (skipped: string) => `${skipped.charAt(0).toUpperCase()}${skipped.slice(1)}: it counts as done when it closes.`;
+
+/** The Delivery's "Needs you" (warn: the user acts), "Waiting for the Lead" (muted: the Lead acts) and "Waiting for the design" (muted: UI tickets wait for the
+ *  mockup approved in the UI grill) lines; none when nobody waits. */
+export function deliveryWaits(d: { waiting_on_you?: number[]; waiting_for_lead?: number[]; tickets?: { number: number; step?: string | null }[] } | null): { text: string; tone: "warn" | "muted" }[] {
+  const list = (ns: number[]) => ns.map((n) => `#${n}`).join(", ");
+  const design = d?.tickets?.filter((t) => t.step === "Design").map((t) => t.number) ?? [];
+  const you = d?.waiting_on_you?.length ? [{ text: `${NEEDS_YOU_LABEL}: ${list(d.waiting_on_you)}`, tone: "warn" as const }] : [];
+  const lead = d?.waiting_for_lead?.length ? [{ text: `Waiting for the Lead: ${list(d.waiting_for_lead)}`, tone: "muted" as const }] : [];
+  const ui = design.length ? [{ text: `Waiting for the design: ${list(design)}`, tone: "muted" as const }] : [];
+  return [...you, ...lead, ...ui];
+}
+
+/** A ticket's state in a few words and a tone: the one wording and colour for the board, the spec panel and the Delivery card. An open one waiting on tickets outside its spec says which (`owner/repo#n`); one in review whose reviewers all passed is waiting for CI.
+ *  In a LoftFlow step it names the step first, then the state only when that adds something: "Build", "Build · fixing", "QA + Security · waiting for CI", "Design · waiting for your mockup approval". */
+export function ticketState(t: { state: string; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_lead?: boolean; step?: string | null }): { text: string; tone: "good" | "accent" | "warn" | "muted" } {
+  const l = stateOnly(t);
+  if (!t.step || t.state === "closed" || t.state === "needs_human") return l;
+  if (t.step === "Design") return { text: "Design · waiting for your mockup approval", tone: "muted" };
+  return { text: l.text === "building" || l.text === "in review" ? t.step : `${t.step} · ${l.text}`, tone: l.tone };
+}
+
+function stateOnly(t: Parameters<typeof ticketState>[0]): ReturnType<typeof ticketState> {
   const { state, waiting_on: waitingOn = [], waiting_for_ci: waitingForCi = false } = t;
   // A ticket its Dev reported waiting says so (what on is in its tooltip).
   if (t.waiting && state !== "closed") return { text: "waiting", tone: "muted" };
@@ -92,18 +164,18 @@ export function ticketState(t: { state: string; waiting?: string | null; waiting
 
 /* ---------- the board's tickets ---------- */
 
-export type BoardTicket = { key: string; number: number | null; title: string; state: string; taskId: string | null; verdicts: Record<string, string>; current: boolean; agentId: string | null; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_lead?: boolean };
+export type BoardTicket = { key: string; number: number | null; title: string; state: string; skipped?: string; taskId: string | null; verdicts: Record<string, string>; current: boolean; agentId: string | null; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_lead?: boolean; priority?: Task["priority"]; step?: string | null };
 
 /** A spec's tickets: its Delivery's when it has them, else its sub-issues in Loft. Each knows its own issue, to open it. */
 export function ticketsOf(spec: Task, d: DeliverySummary | null, tasks: Task[]): BoardTicket[] {
   if (d?.tickets.length)
     return d.tickets.map((t) => {
       const own = t.id ? tasks.find((x) => x.id === t.id) : tasks.find((x) => !!spec.github && x.github?.repo === spec.github.repo && x.github.number === t.number);
-      return { key: `${t.number}`, number: own?.github?.number ?? t.number, title: t.title, state: t.state, taskId: own?.id ?? null, verdicts: t.verdicts ?? {}, current: !!t.agent_id, agentId: t.agent_id ?? null, waiting: t.waiting, waiting_on: t.waiting_on, waiting_for_ci: !!t.waiting_for_ci, waiting_for_lead: !!d.waiting_for_lead?.includes(t.number) };
+      return { key: `${t.number}`, number: own?.github?.number ?? t.number, title: t.title, state: t.state, skipped: t.skipped, taskId: own?.id ?? null, verdicts: t.verdicts ?? {}, current: !!t.agent_id, agentId: t.agent_id ?? null, waiting: t.waiting, waiting_on: t.waiting_on, waiting_for_ci: !!t.waiting_for_ci, waiting_for_lead: !!d.waiting_for_lead?.includes(t.number), priority: own?.priority, step: t.step };
     });
   return tasks
     .filter((x) => x.parent_id === spec.id && x.status !== "cancelled")
-    .map((x) => ({ key: x.id, number: x.github?.number ?? null, title: x.title, state: x.status === "done" ? "closed" : x.status === "in_progress" ? "started" : ["blocked", "failed", "waiting_approval"].includes(x.status) ? "needs_human" : "open", taskId: x.id, verdicts: {}, current: false, agentId: null }));
+    .map((x) => ({ key: x.id, number: x.github?.number ?? null, title: x.title, state: x.status === "done" ? "closed" : x.status === "in_progress" ? "started" : ["blocked", "failed", "waiting_approval"].includes(x.status) ? "needs_human" : "open", taskId: x.id, verdicts: {}, current: false, agentId: null, priority: x.priority }));
 }
 
 /* ---------- the board's options, kept in the URL ---------- */

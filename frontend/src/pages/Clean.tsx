@@ -1,18 +1,20 @@
 import { Fragment, useEffect, useRef, useState } from "react";
-import { Link } from "react-router";
-import { ArrowDown, ArrowUp, ChevronRight, Loader2, TriangleAlert } from "lucide-react";
-import { api, type CleanAnyway, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type WorkspaceSizes } from "../lib/api";
+import { useLocation } from "react-router";
+import { ArrowDown, ArrowUp, ChevronRight, TriangleAlert } from "lucide-react";
+import { api, type CleanAnyway, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type MeasuredSizes, type WorkspaceSizes } from "../lib/api";
 import { fmtDuration } from "../lib/time";
-import { afterCheck, anywayFiles, statusTone, unticksAfter, canCheck, cleanState, unlockToCheck, cleanType, cx, filterClean, fmtBytes, chosenRows, gitCheckText, inBatches, initialTicks, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/format";
+import { cx, fmtBytes } from "../lib/format";
+import { afterSafeCheck, userClean, anywayFiles, cleanProgress, sizesAge, withSizes, statusTone, unticksAfter, canCheck, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, filterClean, chosenRows, gitCheckText, inBatches, initialFilter, initialTicks, notesHighlight, notesOver, notesWarnText, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { ConfirmDialog } from "../components/Dialog";
 import { errorText, useAction } from "../lib/useAction";
 import { relTime } from "../lib/time";
-import { CleanLogView, CopyCommands, EQUIVALENT } from "./Settings";
+import { CleanLogView, CopyCommands, EQUIVALENT } from "../components/CleanLog";
 import { usePoll } from "../hooks/usePoll";
+import { Count, PageHeader } from "../components/PageHeader";
 
-/** Clean: every agent's workspace items in a full-screen table at `/settings/clean`, to filter, tick and delete. */
+/** Clean: every agent's workspace items in a full-screen table at `/settings/mac/clean` (the old `/settings/clean` too), to filter, tick and delete. */
 export default function CleanPage() {
   const [s, setS] = useState<WorkspaceSizes | null>(null);
   const [left, setLeft] = useState<Record<string, LeftProcess[]>>({});
@@ -23,16 +25,26 @@ export default function CleanPage() {
   const [shown, setShown] = useState<CleanLog | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [checking, setChecking] = useState(true);
-  const name = (id: string) => s?.agents.find((a) => a.id === id)?.name ?? `Deleted agent ${id.slice(0, 8)}`;
+  // The git checks running on the table's clones, for the status line.
+  const [git, setGit] = useState<Round | null>(null);
+  // How old the table's sizes are, and whether old ones are being measured again.
+  const [sizes, setSizes] = useState<MeasuredSizes | null>(null);
+  const name = (id: string) => cleanOwner(s?.agents, id);
+  // Needs you links here with `?agent=<id>` for an agent whose notes/ + scratch/ passed the warning.
+  const search = useLocation().search;
   const checkSpace = async () => {
     setChecking(true);
+    // The old table's round may still run: the status line blanks only until the new items arrive and their round
+    // reports through onProgress.
+    setGit(null);
     setErr(null);
     try {
-      const [{ items }, l, sizes] = await Promise.all([api.cleanPreview(), api.leftRunning(), api.workspaces()]);
+      // The sizes come first: the status line counts the workspaces while the preview measures them.
+      const [{ items, ...m }, l] = await Promise.all([api.cleanPreview(), api.leftRunning(), api.workspaces().then(setS)]);
       setLeft(l);
-      setS(sizes);
+      setSizes(m);
       const open = unlockToCheck(items);
-      setTable({ items: open, ticked: initialTicks(open) });
+      setTable({ items: open, ticked: initialTicks(open), listed: Date.now() });
     } catch (e) {
       setErr(errorText(e));
     } finally {
@@ -52,7 +64,8 @@ export default function CleanPage() {
   };
   const confirm = async (paths: string[], anyway: CleanAnyway[] = []) => {
     if (!table) return;
-    setShown({ at: null, what: "", title: "Cleaning…", running: true, lines: [], skipped: [], freed_bytes: 0, removed: 0, failed: 0 });
+    setFails(0);
+    setShown({ at: new Date().toISOString(), what: "Clean", title: "Cleaning…", running: true, lines: [], skipped: [], freed_bytes: 0, removed: 0, failed: 0 });
     try {
       const l = await api.clean(undefined, paths, anyway);
       setShown(l);
@@ -64,8 +77,18 @@ export default function CleanPage() {
       setErr(errorText(e));
     }
   };
-  // The log fills in as Loft removes each folder; an answer that lands after the clean ends is dropped.
-  usePoll(shown?.running ? () => api.cleanLog().then((l) => setShown((cur) => (cur?.running && l.running ? l : cur))).catch(() => {}) : null, 500);
+  // Old sizes are measured again in the background: once done, the rows show the new ones, ticks and checks kept.
+  usePoll(sizes?.measuring && table ? () => api.workspaces().then(async (w) => {
+    if (w.measuring) return;
+    const { items, ...m } = await api.cleanPreview();
+    setTable((t) => t && { ...t, items: withSizes(t.items, items) });
+    setSizes(m);
+  }).catch(() => {}) : null, 3000);
+  // The log fills in as Loft removes each folder; an answer that lands after the clean ends is dropped, and so is a
+  // daily sweep's, running alongside, before this clean's first step.
+  // Six failed polls in a row (3 s): the log says it lost touch instead of spinning on.
+  const [fails, setFails] = useState(0);
+  usePoll(shown?.running ? () => api.cleanLog(false).then((l) => { setFails(0); setShown((cur) => (cur?.running && l.running && userClean(l) ? l : cur)); }).catch(() => setFails((n) => n + 1)) : null, 500);
   const tick = (paths: string[], on: boolean) =>
     setTable((t) => {
       if (!t) return t;
@@ -76,35 +99,82 @@ export default function CleanPage() {
   const busy = checking || shown?.running === true;
   return (
     <div className="flex h-full flex-col">
-      <div className="mx-auto flex min-h-0 w-full max-w-[1400px] flex-1 flex-col gap-3 px-4 py-5 sm:px-5">
-        <div className="flex items-center gap-3">
-          <Link to="/settings#workspaces" className="btn-ghost shrink-0 text-[12.5px]">← Settings</Link>
-          <h1 className="text-[20px] font-medium tracking-tight">Clean</h1>
-          {checking && <Loader2 className="size-4 animate-spin text-fg-3" aria-label="Measuring workspaces" />}
+      <div className="mx-auto flex min-h-0 w-full max-w-[1400px] flex-1 flex-col gap-3 px-4 pb-5 sm:px-5">
+        {/* The header keeps its own space under it: no gap after it. */}
+        <div className="-mb-3">
+          <PageHeader
+            back={{ to: "/settings/mac#workspaces", label: "Settings · This Mac" }}
+            title="Clean up"
+            counts={s && <Count>{s.agents.length} workspaces · {fmtBytes(s.agents.reduce((n, a) => n + a.bytes, 0))}</Count>}
+            subtitle="What each agent keeps on disk and what can go. Loft never deletes work that isn't pushed."
+            actions={<span role="status" className="min-w-0 text-[12.5px] text-fg-3">{[cleanProgress(checking, s ? s.agents.length : null, git), sizesAge(sizes)].filter(Boolean).join(" · ")}</span>}
+          />
         </div>
-        {err && <Callout tone="bad" icon={<TriangleAlert />}>{err}</Callout>}
-        {table && <CleanTable table={table} name={name} left={left} stop={{ agent: stopping, busy: stop.busy, error: stop.error }} busy={busy} onTick={tick} onStop={stopThem} onConfirm={confirm} />}
+        {err && (table ? <Callout tone="bad" icon={<TriangleAlert />}>{err}</Callout> : <ErrorLine error={`Couldn't measure the workspaces: ${err}`} onRetry={checkSpace} />)}
+        {!table && checking && <CleanSkeleton />}
+        {table && <CleanTable onProgress={setGit} table={table} name={name} left={left} notes={{ over: notesOver(s), warn: s?.notes_warn_bytes ?? 0 }} search={search} stop={{ agent: stopping, busy: stop.busy, error: stop.error }} busy={busy} onTick={tick} onStop={stopThem} onConfirm={confirm} />}
       </div>
-      {shown && <CleanLogView log={shown} name={name} onClose={() => setShown(null)} />}
+      {shown && <CleanLogView log={shown} name={name} lost={fails >= 6} onClose={() => setShown(null)} />}
     </div>
   );
 }
 
-/** The Clean table: the items listed and the paths ticked. */
-type Picker = { items: CleanItem[]; ticked: Set<string> };
+/** The Clean table: the items listed, the paths ticked, and when they were listed (new sizes keep it). */
+type Picker = { items: CleanItem[]; ticked: Set<string>; listed: number };
+
+/** A round of git checks: how many are done of how many, and whether it's Check git on all (which holds the filters). */
+type Round = { done: number; total: number; all?: boolean };
+
+/** A bar where a value will appear. */
+const Bar = ({ w }: { w: string }) => <span aria-hidden className={cx("skeleton block h-3 max-w-full rounded-md", w)} />;
+
+/** The rows' widths of the skeleton table: agent, item, size, status. */
+const SKELETON = [["w-24", "w-28", "w-14", "w-16"], ["w-20", "w-44", "w-12", "w-16"], ["w-24", "w-36", "w-14", "w-16"], ["w-16", "w-48", "w-12", "w-16"], ["w-24", "w-32", "w-14", "w-16"]];
+
+/** Clean while it measures: the filters, held, over a table of skeleton rows. */
+function CleanSkeleton() {
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-2" aria-busy>
+      <div className="flex flex-wrap items-center gap-2 text-[12.5px] text-fg-2">
+        <select className="input min-w-0 flex-1 sm:w-48 sm:flex-none" aria-label="Agent" disabled><option>All agents</option></select>
+        <select className="input min-w-0 flex-1 sm:w-48 sm:flex-none" aria-label="Type" disabled><option>All types</option></select>
+        <label className="flex items-center gap-1.5 opacity-40"><input type="checkbox" disabled />Deletable only</label>
+      </div>
+      <div className="overflow-hidden rounded-xl border border-line">
+        <table className="w-full table-fixed text-left text-[12.5px]">
+          <thead className="text-[11.5px] uppercase tracking-wide text-fg-3">
+            <tr>{["Agent", "Item", "Size", "Status"].map((h, k) => <th key={h} className={cx("px-2 py-1.5 font-medium", k === 0 && "hidden sm:table-cell", k === 1 && "w-1/2")}>{h}</th>)}</tr>
+          </thead>
+          <tbody>
+            {SKELETON.map((row, n) => (
+              // The agent column shows from sm up, as in the table itself.
+              <tr key={n} className="border-t border-line">{row.map((w, k) => <td key={k} className={cx("px-2 py-2.5", k === 0 && "hidden sm:table-cell")}><Bar w={w} /></td>)}</tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
 
 /** Every agent's top-level items in one table: agent, item, type, size, last change and status. Sort by size, agent or
  * last change; tick what to delete. A main clone opens up to its folders, loaded one level at a time. */
-function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }: {
+function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onStop, onConfirm, onProgress }: {
   table: Picker;
   name: (id: string) => string;
   left: Record<string, LeftProcess[]>;
+  /** The agents whose notes/ + scratch/ are past the warning, with what they take, and the warning in bytes. */
+  notes: { over: Map<string, number>; warn: number };
+  /** The page's query: `?agent=<id>` starts the Agent filter on that agent. */
+  search: string;
   /** Stop them: the agent last stopped, whether it is going and its error. */
   stop: { agent: string | null; busy: boolean; error: string | null };
   busy: boolean;
   onTick: (paths: string[], on: boolean) => void;
   onStop: (agent: string) => void;
   onConfirm: (paths: string[], anyway?: CleanAnyway[]) => void;
+  /** The git checks running, for the page's status line; null when none. */
+  onProgress: (r: Round | null) => void;
 }) {
   // Folders listed inside opened items, by path; null while loading.
   const [inside, setInside] = useState<Map<string, CleanItem[] | null>>(new Map());
@@ -112,15 +182,18 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
   // Check results by path; null while checking. Git runs after the table is shown, and a clone is ticked only once it is found safe.
   const [checks, setChecks] = useState<Map<string, GitCheck | null>>(new Map());
   const [sort, setSort] = useState<CleanSort>({ by: "size", desc: true });
-  const [filter, setFilter] = useState<CleanFilter>({ agent: "", type: "", deletable: false });
+  const [filter, setFilter] = useState<CleanFilter>(() => initialFilter(search));
   // Locked reasons opened to their full list, by path.
   const [more, setMore] = useState<Set<string>>(new Set());
   // The clone Delete anyway asks about, and the ignored files that go with it.
   const [anyway, setAnyway] = useState<{ item: CleanItem; files: string[] } | null>(null);
+  // Delete selected asks first, like every other destructive action.
+  const [asking, setAsking] = useState(false);
   const { items, ticked } = table;
   const toggle = (path: string, on: boolean) => onTick([path], on);
-  // Progress of Check git on all: done of total, null when idle.
-  const [batch, setBatch] = useState<{ done: number; total: number } | null>(null);
+  // The git checks running: the first round on the table's clones, or Check git on all. Null when idle.
+  const [round, setRound] = useState<Round | null>(null);
+  useEffect(() => onProgress(round), [round]);
   const allBox = useRef<HTMLInputElement>(null);
   const open = async (i: CleanItem) => {
     const m = new Map(inside);
@@ -149,20 +222,23 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
     // A safe result leaves the tick as it is; any other unticks the row.
     if (unticksAfter(c)) onTick([i.path], false);
   };
-  // The table comes first, without any git: each clone then shows "Checking git…" until its result arrives.
+  // The table comes first, without any git: each clone's Status then shows its result when it arrives, and the page's
+  // status line counts them. A new listing starts the round; new sizes for the same rows don't.
   useEffect(() => {
     let live = true;
     const todo = items.filter((i) => canCheck(i, 0) && !cleanState(i, 0).locked);
     setChecks(new Map(todo.map((i) => [i.path, null])));
-    inBatches(todo, 4, async (i) => { if (live) await check(i); });
+    setRound(todo.length ? { done: 0, total: todo.length } : null);
+    inBatches(todo, 4, async (i) => { if (live) await check(i); }, (done) => live && setRound(done < todo.length ? { done, total: todo.length } : null));
     return () => { live = false; };
-  }, [items]);
+  }, [table.listed]);
   const checkAll = async () => {
     const todo = shown.filter((i) => canCheck(i, 0) && !cleanState(i, 0).locked && checks.get(i.path)?.state !== "safe");
-    setBatch({ done: 0, total: todo.length });
-    await inBatches(todo, 3, check, (done) => setBatch({ done, total: todo.length }));
-    setBatch(null);
+    setRound({ done: 0, total: todo.length, all: true });
+    await inBatches(todo, 3, check, (done) => setRound({ done, total: todo.length, all: true }));
+    setRound(null);
   };
+  const holding = round?.all === true;
   // Changing a filter drops the ticks on rows it hides.
   const changeFilter = (f: CleanFilter) => {
     setFilter(f);
@@ -184,9 +260,10 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
     const on = ticked.has(i.path);
     const status = cleanState(i, depth, checked);
     const ignored = anywayFiles(i, depth, checked);
+    const big = notesHighlight(i, depth, notes.over);
     return (
       <Fragment key={i.path}>
-        <tr className="border-t border-line align-top max-sm:mx-2 max-sm:my-2 max-sm:block max-sm:rounded-xl max-sm:border max-sm:p-1">
+        <tr className={cx("border-t border-line align-top max-sm:mx-2 max-sm:my-2 max-sm:block max-sm:rounded-xl max-sm:border max-sm:p-1", big && "bg-warn/[0.06] max-sm:border-warn/30")} data-notes-over={big || undefined}>
           <td className="hidden px-2 py-1.5 text-fg-2 sm:table-cell">{depth === 0 ? name(i.agent) : ""}</td>
           <td className="px-2 py-1.5 max-sm:block">
             <div className="flex items-start gap-2" style={{ paddingLeft: depth * 18 }}>
@@ -221,13 +298,13 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
           <td className="whitespace-nowrap px-2 py-1.5 text-right tabular-nums max-sm:block max-sm:pl-[2.25rem] max-sm:text-left">{fmtBytes(i.bytes)}</td>
           <td className="hidden whitespace-nowrap px-2 py-1.5 text-fg-3 sm:table-cell">{relTime(i.changed)}</td>
           <td className={cx("px-2 py-1.5 max-sm:block max-sm:pl-[2.25rem]", { warn: "text-warn", neutral: "text-fg-3", good: "text-good" }[statusTone(i, status.locked, checked)])}>
-            <Reason status={status} blocked={i.blocked} open={more.has(i.path)} onToggle={() => setMore((m) => { const n = new Set(m); if (!n.delete(i.path)) n.add(i.path); return n; })} />
+            {checked === null && !status.locked ? <span className="block py-0.5" title={status.text}><Bar w="w-16" /></span> : <Reason status={status} blocked={i.blocked} open={more.has(i.path)} onToggle={() => setMore((m) => { const n = new Set(m); if (!n.delete(i.path)) n.add(i.path); return n; })} />}
             {!status.locked && i.label && <span className="block text-[11.5px] text-fg-3">{i.label}</span>}
           </td>
         </tr>
-        {sub === null && (
-          <tr className="max-sm:block"><td colSpan={6} className="px-2 py-1 text-[12px] text-fg-3 max-sm:block" style={{ paddingLeft: (depth + 1) * 18 + 40 }}><Loader2 className="mr-2 inline size-3.5 animate-spin" />Measuring…</td></tr>
-        )}
+        {sub === null && [0, 1].map((n) => (
+          <tr key={n} className="max-sm:block" aria-busy><td colSpan={6} className="px-2 py-2 max-sm:block" style={{ paddingLeft: (depth + 1) * 18 + 40 }}><Bar w={n ? "w-28" : "w-40"} /></td></tr>
+        ))}
         {sub && sub.length === 0 && (
           <tr className="max-sm:block"><td colSpan={6} className="px-2 py-1 text-[12px] text-fg-3 max-sm:block" style={{ paddingLeft: (depth + 1) * 18 + 40 }}>No folders inside.</td></tr>
         )}
@@ -235,10 +312,24 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
       </Fragment>
     );
   };
-  // An idle agent's leftover processes sit in the table before its first row.
+  // An idle agent's leftover processes sit in the table before its first row, and so does the warning of one whose
+  // notes/ + scratch/ passed Settings → Disk's.
   const shownAgents = new Set<string>();
+  const warnedAgents = new Set<string>();
+  const notesWarning = (agent: string): React.ReactNode => {
+    const bytes = notes.over.get(agent);
+    if (bytes === undefined || warnedAgents.has(agent)) return null;
+    warnedAgents.add(agent);
+    return (
+      <tr key={`notes-${agent}`} className="border-t border-warn/30 bg-warn/10 max-sm:block" role="note">
+        <td colSpan={6} className="px-2 py-1.5 text-[12.5px] text-warn max-sm:block">
+          <span className="flex items-start gap-2"><TriangleAlert className="mt-0.5 size-3.5 shrink-0" />{notesWarnText(name(agent), bytes, notes.warn)}</span>
+        </td>
+      </tr>
+    );
+  };
   // A main clone found safe is deletable, as the API leaves it without `defer`.
-  const rows = items.map((i) => afterCheck(i, checks.get(i.path)));
+  const rows = items.map((i) => afterSafeCheck(i, checks.get(i.path)));
   const shown = filterClean(rows, filter);
   const sorted = sortClean(shown, sort, name);
   const chosen = chosenRows(shown, inside, ticked);
@@ -289,26 +380,26 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
       ) : (
         <>
         <div className="flex flex-wrap items-center gap-2 text-[12.5px] text-fg-2">
-          <select className="input min-w-0 flex-1 sm:w-48 sm:flex-none" aria-label="Agent" disabled={batch !== null} value={filter.agent} onChange={(e) => changeFilter({ ...filter, agent: e.target.value })}>
+          <select className="input min-w-0 flex-1 sm:w-48 sm:flex-none" aria-label="Agent" disabled={holding} value={filter.agent} onChange={(e) => changeFilter({ ...filter, agent: e.target.value })}>
             <option value="">All agents</option>
-            {agents.map((a) => <option key={a} value={a}>{name(a)}</option>)}
+            {agents.map((a) => <option key={a} value={cleanFilterAgent(a)}>{name(a)}</option>)}
           </select>
-          <select className="input min-w-0 flex-1 sm:w-48 sm:flex-none" aria-label="Type" disabled={batch !== null} value={filter.type} onChange={(e) => changeFilter({ ...filter, type: e.target.value })}>
+          <select className="input min-w-0 flex-1 sm:w-48 sm:flex-none" aria-label="Type" disabled={holding} value={filter.type} onChange={(e) => changeFilter({ ...filter, type: e.target.value })}>
             <option value="">All types</option>
             {types.map((x) => <option key={x} value={x}>{x}</option>)}
           </select>
           <label className="flex w-full items-center gap-1.5 sm:w-auto">
-            <input type="checkbox" disabled={batch !== null} checked={filter.deletable} onChange={(e) => changeFilter({ ...filter, deletable: e.target.checked })} />
+            <input type="checkbox" disabled={holding} checked={filter.deletable} onChange={(e) => changeFilter({ ...filter, deletable: e.target.checked })} />
             Deletable only
           </label>
           <label className="flex items-center gap-1.5">
             <input ref={allBox} type="checkbox" aria-label="Select all shown" checked={all} disabled={busy || pickable.length === 0} onChange={(e) => onTick(pickable.map((i) => i.path), e.target.checked)} />
             Select all
           </label>
-          <button type="button" className="btn px-2.5 py-1 text-[12px]" disabled={busy || batch !== null || !shown.some((i) => canCheck(i, 0) && !cleanState(i, 0).locked)} onClick={checkAll}>
+          {/* One round at a time: Check git on all waits for the first round, so the status line counts one. */}
+          <button type="button" className="btn px-2.5 py-1 text-[12px]" disabled={busy || round !== null || !shown.some((i) => canCheck(i, 0) && !cleanState(i, 0).locked)} onClick={checkAll}>
             Check git on all
           </button>
-          {batch && <span className="text-fg-3" role="status">Checking {Math.min(batch.done + 1, batch.total)} of {batch.total}…</span>}
           <label className="flex w-full items-center gap-2 sm:hidden">
             Sort by
             <select className="input flex-1" aria-label="Sort by" value={sort.by} onChange={(e) => setSort({ by: e.target.value as CleanSort["by"], desc: e.target.value !== "agent" })}>
@@ -333,6 +424,7 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
             <tbody className="max-sm:block">
               {sorted.map((i) => (
                 <Fragment key={i.path}>
+                  {notesWarning(i.agent)}
                   {processes(i.agent)}
                   {row(i, 0)}
                 </Fragment>
@@ -365,12 +457,25 @@ function CleanTable({ table, name, left, stop, busy, onTick, onStop, onConfirm }
           }}
         />
       )}
+      {asking && chosen.length > 0 && (
+        <ConfirmDialog
+          title={`Delete ${chosen.length === 1 ? chosen[0].name : `${chosen.length} items`}?`}
+          danger
+          confirmLabel="Delete"
+          body={<p>This frees {fmtBytes(total)} and can't be undone.</p>}
+          onClose={() => setAsking(false)}
+          onConfirm={() => {
+            setAsking(false);
+            onConfirm(chosen.map((i) => i.path));
+          }}
+        />
+      )}
       <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line pt-2">
         <span className="w-full min-w-0 text-[13px] text-fg-2 sm:w-auto sm:flex-1">
           {chosen.length === 0 ? "Nothing selected" : `${chosen.length} selected · ${fmtBytes(total)}`}
         </span>
         <CopyCommands items={chosen} name={name} />
-        <button className="btn-primary" disabled={chosen.length === 0 || busy} onClick={() => onConfirm(chosen.map((i) => i.path))}>
+        <button className="btn-primary" disabled={chosen.length === 0 || busy} onClick={() => setAsking(true)}>
           Delete selected
         </button>
       </div>

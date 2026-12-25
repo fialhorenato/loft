@@ -37,6 +37,28 @@ final class DeliveryCardTests: XCTestCase {
         XCTAssertEqual(SpecViews.waitingLine(d.waitingForLead), "Waiting for the Lead to assign #343")
     }
 
+    /// #562: while the spec's UI grill runs, Start delivery waits and says on whom; with none, or once started, nothing holds it.
+    func testWhileTheSpecsUIGrillRunsStartDeliveryWaits() throws {
+        let held = try delivery(#"""
+        {"state":"planned","started":false,"agent_id":null,"agent_name":null,"pr":null,"spec":true,"current":null,"tickets":[],
+         "ui_grill":{"agent_id":"d1","agent_name":"Iris"}}
+        """#)
+        XCTAssertEqual(held.uiGrillHold, .init(agentId: "d1", agentName: "Iris"))
+        XCTAssertEqual(held.uiGrillHold?.label, "UI grill in progress · open Iris's chat")
+        XCTAssertEqual(held.uiGrillHold?.why, "Start delivery waits for Iris's UI grill: it starts once that grill ends or is stopped.")
+        XCTAssertNil(try delivery(#"{"state":"planned","started":false,"agent_id":null,"agent_name":null,"pr":null}"#).uiGrillHold, "no UI grill, or an older backend")
+        XCTAssertNil(IssueDelivery.UIGrillRunning.hold(held.uiGrill, started: true))
+
+        let summary = try JSONCoding.decoder.decode(DeliverySummary.self, from: Data(#"""
+        {"state":"planned","agent_name":null,"repo":"octo/app","spec":40,"spec_id":"s40","local":false,"current":null,"tickets":[],
+         "ui_grill":{"agent_id":"d1","agent_name":"Iris"}}
+        """#.utf8))
+        XCTAssertEqual(summary.uiGrillHold?.agentId, "d1")
+        var started = summary
+        started.state = "running"
+        XCTAssertNil(started.uiGrillHold)
+    }
+
     /// #434: a spec whose tickets wait on tickets in another spec: what they wait on, and which spec to start first.
     func testDecodesWhatItsTicketsWaitOnAndWhichSpecToStartFirst() throws {
         let d = try delivery(#"""

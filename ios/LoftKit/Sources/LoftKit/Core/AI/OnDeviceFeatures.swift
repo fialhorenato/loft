@@ -79,6 +79,7 @@ public enum OnDeviceFeatures {
 
     /// A one-line summary and up to three suggested replies for a "Needs you" item, or nil (then its reason, no chips).
     public static func needsYouAssist(_ item: NeedsYouItem) async -> NeedsYouAssist? {
+        if let s = needsYouSummaryFixture { return NeedsYouAssist(summary: s, replies: []) }
         #if canImport(FoundationModels)
         guard UserDefaults.standard.bool(forKey: Prefs.aiNeedsYou), OnDeviceModel.status.isAvailable, #available(iOS 26.0, macOS 26.0, *) else { return nil }
         let language = VoiceText.dominantLanguage(item.text)
@@ -95,9 +96,22 @@ public enum OnDeviceFeatures {
         #endif
     }
 
-    /// Two or three one-tap replies to an agent's message that ends on a question, or none. Measured on 40 chat
+    /// `-fixture-needs-you-summary "text"`: this summary on every item instead of the model's (UI tests, screenshots).
+    public static var needsYouSummaryFixture: String? {
+        #if DEBUG
+        FixtureAPI.launchText("fixture-needs-you-summary")
+        #else
+        nil
+        #endif
+    }
+
+    /// The options the agent listed before its question, or two or three one-tap replies to a message that ends on a
+    /// question, or none. Measured on 40 chat
     /// messages (ios/Evaluations/cases/chat_replies.json): 82%, and the misses show no replies rather than wrong ones.
     public static func chatReplies(to text: String) async -> [String] {
+        // The options the agent listed itself, with or without the model.
+        let listed = ChatReplies.asksSomething(text) ? ChatReplies.listedReplies(text) : []
+        if !listed.isEmpty { return listed }
         #if DEBUG
         // `-fixture-chat-replies "Merge it now|Wait for QA"`: these instead of the model (UI tests, screenshots).
         if let f = FixtureAPI.launchText("fixture-chat-replies") {

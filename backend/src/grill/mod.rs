@@ -31,7 +31,7 @@ const MAX_TEXT: usize = 500;
 const MAX_SPEAK: usize = 300;
 const MAX_RECOMMENDATION: usize = 500;
 const MAX_OPTIONS: usize = 6;
-const MAX_OPTION: usize = 60;
+const MAX_OPTION: usize = 80;
 const MAX_ANSWER: usize = 4000;
 /// Context size, in tokens, near the end of the smart zone (about 100k, past which models get noticeably
 /// worse): a round sent beyond it, before the tickets are published, has the agent suggest `/compact`.
@@ -85,9 +85,94 @@ pub struct Session {
     /// from the later of this and `updated_at`, so it only runs while the agent has no run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_seen_at: Option<String>,
-    /// The new Project this grill was started for from Repos (`new_project`), for the chat's project strip.
+    /// The new Project this grill was started for from Projects (`new_project`), for the chat's project strip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<NewProject>,
+    /// `normal` (a planning grill, `/grill`) or `ui` (a UI grill: Loft started it on a Designer for `spec`, or the user
+    /// typed `/grill-ui` on a free topic).
+    #[serde(default = "normal_kind")]
+    pub kind: String,
+    /// The spec a UI grill is about, with its UI tickets. None for a UI grill on a free topic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<GrillSpec>,
+    /// The project a UI grill on a free topic is for: the one `/grill-ui` was typed in, which may not be the main
+    /// project of the agent running it (a Designer working in several). Its ticket is published there (`scope`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_project: Option<String>,
+}
+
+/// A planning grill: `/grill`, or a grill started for a new Project.
+pub const NORMAL: &str = "normal";
+/// A UI grill: the Designer grills the user on the screens of a published spec, or an agent on a free topic (`/grill-ui`).
+pub const UI: &str = "ui";
+/// The brief a context got for a UI grill on a free topic: it ends in a standalone UI ticket, not on a spec.
+pub const UI_TOPIC: &str = "ui-topic";
+/// The brief a context got for a UI grill on one published ticket (`/grill-ui #N`): it ends on that ticket only.
+pub const UI_TICKET: &str = "ui-ticket";
+
+fn normal_kind() -> String {
+    NORMAL.into()
+}
+
+impl Session {
+    pub fn is_ui(&self) -> bool {
+        self.kind == UI
+    }
+
+    /// A UI grill on a free topic (`/grill-ui <topic>`): no spec yet; it ends in a standalone UI ticket.
+    pub fn is_topic(&self) -> bool {
+        self.is_ui() && self.spec.is_none()
+    }
+}
+
+/// The spec a UI grill is about: where it was published and the UI tickets it has.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GrillSpec {
+    /// `owner/repo`; empty for a plan kept in Loft.
+    pub repo: String,
+    /// The GitHub issue number; 0 for a plan kept in Loft.
+    pub number: i64,
+    pub title: String,
+    /// Its Loft issue, for a plan kept in Loft.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub url: String,
+    /// Its UI tickets.
+    #[serde(default)]
+    pub tickets: Vec<GrillTicket>,
+    /// `/grill-ui #N` on one ticket: its number, and `tickets` holds just it. Only that ticket gets a UI section, never
+    /// the spec. On a standalone ticket it is `number` too: this is then the ticket itself, with its own Delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<i64>,
+}
+
+impl GrillSpec {
+    /// The spec's Delivery: kept in Loft for a plan kept in Loft, else the one of its GitHub issue.
+    pub fn delivery(&self, state: &AppState) -> Option<crate::db::Delivery> {
+        if self.repo.is_empty() { crate::delivery::local_of_issue(state, &self.id) } else { state.db.get_delivery(&self.repo, self.number).ok().flatten() }
+    }
+
+    /// A UI grill on a standalone ticket (`/grill-ui #N`): the ticket stands in for a spec.
+    pub fn standalone(&self) -> bool {
+        self.ticket == Some(self.number)
+    }
+
+    /// What its UI grill is about, as a refusal names it: `ticket #42 of spec #40`, `spec #40`, `spec “Offline”`.
+    fn subject(&self) -> String {
+        match self.ticket {
+            Some(t) if self.standalone() => format!("ticket #{t}"),
+            Some(t) => format!("ticket #{t} of spec #{}", self.number),
+            None if self.repo.is_empty() => format!("spec “{}”", self.title),
+            None => format!("spec #{}", self.number),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GrillTicket {
+    pub number: i64,
+    pub title: String,
+    pub url: String,
 }
 
 /// A Project created from Loft: its folder name and where it is, as shown (`~/projects/<name>`).
@@ -128,6 +213,9 @@ pub struct IssueLink {
     /// The GitHub repo of a ticket filed in another repo than its spec's; empty in the plan's own repo.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub repo: String,
+    /// A UI ticket (published with `ui: true`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ui: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +251,12 @@ pub struct Question {
     pub kind: String,
     #[serde(default)]
     pub options: Vec<String>,
+    /// An image per option, in `options`' order: an upload's name, or null. Empty when no option has one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub option_previews: Vec<Option<String>>,
+    /// An image shown with the question (an upload's name): a mockup or a diagram the agent made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
     /// The agent's proposed answer; "yes" accepts it.
     #[serde(default)]
     pub recommendation: String,
@@ -208,12 +302,19 @@ pub fn active(state: &AppState, agent_id: &str) -> Option<Session> {
 }
 
 /// `a` as the grill `s` sees it. A grill started for a new Project plans for that project alone, as if it
-/// were the agent's only one; the agent's own main project and projects stay as they are.
+/// were the agent's only one; the agent's own main project and projects stay as they are. A UI grill on a free topic
+/// plans for the project it is for first, as if that were the agent's main one.
 pub fn scope(a: &Agent, s: &Session) -> Agent {
     let mut a = a.clone();
     if let Some(p) = &s.project {
         a.project = p.name.clone();
         a.projects = vec![p.name.clone()];
+    } else if let Some(p) = s.topic_project.as_ref().filter(|p| a.has_project(p)) {
+        a.project = p.clone();
+        if !a.projects.is_empty() {
+            a.projects.retain(|o| o != p);
+            a.projects.insert(0, p.clone());
+        }
     }
     a
 }
@@ -258,8 +359,10 @@ fn record_published_locked(state: &AppState, agent_id: &str, repo: &str, spec: O
         *old = new;
     }
     for t in tickets {
-        if !p.tickets.iter().any(|o| o.number == t.number && o.repo == t.repo) {
-            p.tickets.push(t);
+        match p.tickets.iter_mut().find(|o| o.number == t.number && o.repo == t.repo) {
+            // Published again with `ui`: it becomes a UI ticket, and never stops being one.
+            Some(o) => o.ui |= t.ui,
+            None => p.tickets.push(t),
         }
     }
     let _ = save(state, &mut s);
@@ -325,8 +428,12 @@ fn which_project(a: &Agent) -> String {
 
 /// The end-of-planning card for a grill that published something: links to the spec and tickets, the
 /// spec's Delivery for Start delivery (or, for a plan without one, the suggested next message for the
-/// composer after clearing context), and the roles the team lacks.
+/// composer after clearing context), the UI grill of a spec with UI tickets when the team has a Designer,
+/// and the roles the team lacks (the Designer too, when a spec has UI tickets).
 fn end_card(state: &AppState, me: &Agent, s: &Session) -> Option<Value> {
+    if s.is_ui() {
+        return ui_end_card(state, s);
+    }
     let groups: Vec<&Published> = s.published.iter().filter(|p| p.spec.is_some() || !p.tickets.is_empty()).collect();
     if groups.is_empty() {
         return None;
@@ -336,7 +443,16 @@ fn end_card(state: &AppState, me: &Agent, s: &Session) -> Option<Value> {
         ("", _) => format!("/issues/{}", i.id),
         (repo, "") | (_, repo) => format!("https://github.com/{repo}/issues/{}", i.number),
     };
-    let link = |p: &Published, i: &IssueLink| json!({ "number": i.number, "title": i.title, "url": url(p, i) });
+    let link = |p: &Published, i: &IssueLink| {
+        let mut l = json!({ "number": i.number, "title": i.title, "url": url(p, i) });
+        if i.ui {
+            l["ui"] = json!(true);
+        }
+        l
+    };
+    // A spec with UI tickets gets a UI grill on the team's Designer (`planning::start_ui_grill`).
+    let has_ui = |p: &Published| p.spec.is_some() && p.tickets.iter().any(|t| t.ui);
+    let designer = crate::planning::designer(state, me.team());
     // A spec's Delivery, or a single standalone ticket's.
     let has = |p: &Published, n: i64| matches!(state.db.get_delivery(&p.repo, n), Ok(Some(_)));
     let delivery_of = |p: &Published| match (&p.spec, p.tickets.as_slice()) {
@@ -369,12 +485,20 @@ fn end_card(state: &AppState, me: &Agent, s: &Session) -> Option<Value> {
             if let Some(w) = workflows {
                 entry["workflows"] = json!(w);
             }
+            if let (Some(d), Some(sp)) = (designer.as_ref().filter(|_| has_ui(p)), &p.spec) {
+                let message = if p.repo.is_empty() {
+                    say(s, &format!("Grill me on the UI of the spec “{}”", sp.title), &format!("Me grilla sobre a UI da spec “{}”", sp.title))
+                } else {
+                    say(s, &format!("Grill me on the UI of spec #{}: {}", sp.number, sp.title), &format!("Me grilla sobre a UI da spec #{}: {}", sp.number, sp.title))
+                };
+                entry["ui_grill"] = json!({ "agent_id": d.id, "agent_name": d.name, "message": message });
+            }
             (entry, delivery)
         })
         .collect();
     // Left in the composer: for the first spec without a Delivery.
     let next = groups.iter().zip(&entries).find(|(_, (_, d))| d.is_none()).map(|(p, _)| next_of(p)).unwrap_or_default();
-    let missing = crate::planning::missing_roles(state, me.team());
+    let missing = crate::planning::missing_roles(state, me.team(), groups.iter().any(|p| has_ui(p)));
     let setup = (!missing.is_empty()).then(|| {
         let labels: Vec<&str> = missing.iter().map(|r| crate::planning::role_label(r)).collect();
         let roles = match labels.split_last() {
@@ -406,6 +530,76 @@ fn end_card(state: &AppState, me: &Agent, s: &Session) -> Option<Value> {
         card["more"] = json!(entries[1..].iter().map(|(e, _)| e).collect::<Vec<_>>());
     }
     Some(card)
+}
+
+/// The end of a UI grill: its spec with the UI tickets and the spec's Delivery, for Start delivery from the Designer's
+/// chat; on a free topic, the standalone UI ticket it published, with that ticket's Delivery. Marked `kind: ui`; it has
+/// no team check and no UI grill of its own.
+fn ui_end_card(state: &AppState, s: &Session) -> Option<Value> {
+    let Some(sp) = s.spec.as_ref() else { return topic_end_card(state, s) };
+    let d = sp.delivery(state);
+    // `/grill-ui #N` on a standalone ticket: its own Start delivery, as a free topic's card offers.
+    if sp.standalone() {
+        return Some(json!({
+            "kind": UI,
+            "repo": sp.repo,
+            "spec": null,
+            "tickets": [{ "number": sp.number, "title": sp.title, "url": sp.url, "ui": true }],
+            "delivery": d.map(|_| json!({ "repo": sp.repo, "spec": sp.number, "standalone": true })),
+            "next_message": "",
+            "missing_roles": [],
+            "setup": null,
+        }));
+    }
+    let (delivery, workflows) = if sp.repo.is_empty() {
+        (d.map(|d| json!({ "repo": d.repo, "spec": d.spec, "local": true })), None)
+    } else {
+        (d.as_ref().map(|_| json!({ "repo": sp.repo, "spec": sp.number })), d.and_then(|d| d.workflows))
+    };
+    let mut card = json!({
+        "kind": UI,
+        "repo": sp.repo,
+        "spec": { "number": sp.number, "title": sp.title, "url": sp.url },
+        "tickets": sp.tickets.iter().map(|t| json!({ "number": t.number, "title": t.title, "url": t.url, "ui": true })).collect::<Vec<_>>(),
+        "delivery": delivery,
+        "next_message": "",
+        "missing_roles": [],
+        "setup": null,
+    });
+    // What the workflow check of a private repo found, when it warns, as on the Lead's card.
+    if let Some(w) = workflows {
+        card["workflows"] = json!(w);
+    }
+    Some(card)
+}
+
+/// The standalone UI ticket a UI grill on a free topic published (`publish_tickets` with no spec and `ui: true`): its repo
+/// (empty for a Loft issue) and its link. The newest one when it published several.
+pub fn topic_ticket(s: &Session) -> Option<(String, IssueLink)> {
+    s.published.iter().filter(|p| p.spec.is_none()).flat_map(|p| p.tickets.iter().filter(|t| t.ui).map(|t| (p.repo.clone(), t.clone()))).last()
+}
+
+/// The end of a UI grill on a free topic: the standalone UI ticket it published, with its Start delivery. None when it
+/// published none (the user said no, or stopped it first).
+fn topic_end_card(state: &AppState, s: &Session) -> Option<Value> {
+    let (repo, t) = topic_ticket(s)?;
+    let (url, delivery) = if repo.is_empty() {
+        let d = crate::delivery::local_of_issue(state, &t.id);
+        (format!("/issues/{}", t.id), d.map(|d| json!({ "repo": d.repo, "spec": d.spec, "local": true, "standalone": true })))
+    } else {
+        let has = matches!(state.db.get_delivery(&repo, t.number), Ok(Some(_)));
+        (format!("https://github.com/{repo}/issues/{}", t.number), has.then(|| json!({ "repo": repo, "spec": t.number, "standalone": true })))
+    };
+    Some(json!({
+        "kind": UI,
+        "repo": repo,
+        "spec": null,
+        "tickets": [{ "number": t.number, "title": t.title, "url": url, "ui": true }],
+        "delivery": delivery,
+        "next_message": "",
+        "missing_roles": [],
+        "setup": null,
+    }))
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -449,6 +643,8 @@ pub fn view(s: &Session) -> Value {
         "state": s.status,
         "end_reason": s.end_reason,
         "topic": s.topic,
+        "kind": s.kind,
+        "spec": s.spec,
         "round": last.map(|r| r.index),
         "total": last.map(|r| r.questions.len()),
         "answered": last.map(|r| r.questions.iter().filter(|q| q.state != "open").count()),
@@ -466,9 +662,66 @@ pub fn view(s: &Session) -> Value {
 
 fn save(state: &AppState, s: &mut Session) -> Result<(), String> {
     s.updated_at = now();
+    // A UI grill that starts or ends blocks or frees its spec's Start delivery: the cards showing it reload.
+    let was_open = s.is_ui() && state.db.get_grill(&s.id).ok().flatten().is_some_and(|o| o.status != "ended");
     state.db.save_grill(s).map_err(|e| e.to_string())?;
     state.emit(Event::Grill { session: view(s) });
+    if s.is_ui() && was_open != (s.status != "ended") {
+        delivery_changed(state, s);
+        if s.status == "ended" {
+            design_settled(state, s);
+        }
+    }
     Ok(())
+}
+
+/// UI grill `s` ended: its spec's running Delivery starts the UI tickets that waited for the design (the LoftFlow's
+/// Design step), once `attach_design` gave it one.
+fn design_settled(state: &AppState, s: &Session) {
+    let Some(d) = s.spec.as_ref().and_then(|sp| sp.delivery(state)).filter(|d| d.state == "running") else { return };
+    let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+    let state = state.clone();
+    rt.spawn(async move { crate::delivery::design_settled(&state, &d.repo, d.spec).await });
+}
+
+/// Tells the clients showing the Delivery of UI grill `s`'s spec that it changed.
+fn delivery_changed(state: &AppState, s: &Session) {
+    let Some(sp) = &s.spec else { return };
+    if let Some(d) = sp.delivery(state) {
+        state.emit(Event::Delivery { repo: d.repo, spec: d.spec });
+    }
+}
+
+/// The UI grill running (preparing, active or paused) on spec #`number` of `repo` (or on one of its tickets), or on
+/// standalone ticket #`number`, or for a plan kept in Loft (no `repo`) on the spec whose Loft issue is `id`. That
+/// Delivery's Start delivery waits until it ends or is stopped.
+/// One whose Designer was deleted doesn't count: nobody is left to run it, or to stop it from their chat.
+pub fn ui_grill_on(state: &AppState, repo: &str, number: i64, id: &str) -> Option<Session> {
+    let about = |sp: &GrillSpec| if repo.is_empty() { sp.repo.is_empty() && !id.is_empty() && sp.id == id } else { sp.repo.eq_ignore_ascii_case(repo) && sp.number == number };
+    let there = |s: &Session| state.db.get_agent(&s.agent_id).ok().flatten().is_some();
+    state.db.open_grills().ok()?.into_iter().find(|s| s.is_ui() && s.spec.as_ref().is_some_and(about) && there(s))
+}
+
+/// Ends the open grills of an agent being deleted, with no row: its chat goes with it. A UI grill frees its spec's
+/// Start delivery.
+pub fn agent_deleted(state: &AppState, agent_id: &str) {
+    locked(state, agent_id, || {
+        for mut s in state.db.list_grills(agent_id).unwrap_or_default().into_iter().filter(|s| s.status != "ended") {
+            s.status = "ended".into();
+            (s.end_reason, s.ended_at, s.summarized) = (Some("agent_deleted".into()), Some(now()), true);
+            let _ = save(state, &mut s);
+        }
+    })
+}
+
+/// The agent's newest grill when the user stopped it before its first round, while the agent's current run was
+/// already preparing it: that run's round has no grill to go to.
+fn stopped_while_preparing(state: &AppState, agent_id: &str) -> Option<Session> {
+    let s = state.db.list_grills(agent_id).ok()?.into_iter().next()?;
+    let at = |t: Option<&str>| t.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+    let ended = at(s.ended_at.as_deref())?;
+    let run = at(state.db.get_agent(agent_id).ok().flatten()?.last_run_at.as_deref())?;
+    (s.status == "ended" && s.end_reason.as_deref() == Some("stopped") && s.rounds.is_empty() && run <= ended).then_some(s)
 }
 
 /// en or pt, by counting common words of each.
@@ -507,7 +760,16 @@ fn post_round(state: &AppState, s: &Session, r: &Round) {
     let questions: Vec<Value> = r
         .questions
         .iter()
-        .map(|q| json!({ "id": q.id, "text": q.text, "speak": q.speak, "kind": q.kind, "options": q.options, "recommendation": q.recommendation, "from_round": q.from_round }))
+        .map(|q| {
+            let mut v = json!({ "id": q.id, "text": q.text, "speak": q.speak, "kind": q.kind, "options": q.options, "recommendation": q.recommendation, "from_round": q.from_round });
+            if let Some(p) = &q.preview {
+                v["preview"] = json!(p);
+            }
+            if !q.option_previews.is_empty() {
+                v["option_previews"] = json!(q.option_previews);
+            }
+            v
+        })
         .collect();
     let g = json!({ "session_id": s.id, "role": "round", "round": r.index, "topic": s.topic, "questions": questions });
     add_msg(state, &s.agent_id, None, "assistant", "text", text.trim_end(), json!({ "grill": g }));
@@ -592,10 +854,30 @@ fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
             if !KINDS.contains(&kind.as_str()) {
                 return Err(format!("kind must be one of {}", KINDS.join(" | ")));
             }
-            let options: Vec<String> = q["options"]
+            // An option is its label, or `{ label, preview }`.
+            if q["options"].as_array().is_some_and(|o| o.iter().any(|x| x.is_object() && x["label"].as_str().unwrap_or("").trim().is_empty())) {
+                return Err("every option needs a `label`: it's shown and read aloud without its preview".to_string());
+            }
+            // A label clipped mid-word would no longer say what the option is, nor match a recommendation that repeats it.
+            if let Some(long) = q["options"].as_array().into_iter().flatten().filter_map(|x| x.as_str().or(x["label"].as_str())).find(|l| l.trim().chars().count() > MAX_OPTION) {
+                return Err(format!("an option's label is limited to {MAX_OPTION} characters; shorten \"{}\"", long.trim()));
+            }
+            let (options, option_previews): (Vec<String>, Vec<Option<String>>) = q["options"]
                 .as_array()
-                .map(|o| o.iter().filter_map(|x| x.as_str()).map(|x| clip(x, MAX_OPTION)).filter(|x| !x.is_empty()).collect())
+                .map(|o| {
+                    o.iter()
+                        .filter_map(|x| match x {
+                            Value::String(label) => Some((label.as_str(), None)),
+                            Value::Object(_) => Some((x["label"].as_str().unwrap_or(""), x["preview"].as_str().map(str::trim).filter(|p| !p.is_empty()).map(String::from))),
+                            _ => None,
+                        })
+                        .map(|(label, preview)| (clip(label, MAX_OPTION), preview))
+                        .filter(|(label, _)| !label.is_empty())
+                        .unzip()
+                })
                 .unwrap_or_default();
+            let option_previews = if option_previews.iter().any(Option::is_some) { option_previews } else { vec![] };
+            let preview = Some(s("preview")).filter(|p| !p.is_empty());
             if options.len() > MAX_OPTIONS {
                 return Err(format!("at most {MAX_OPTIONS} options per question"));
             }
@@ -608,6 +890,8 @@ fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
                 speak: clip(&s("speak"), MAX_SPEAK),
                 kind,
                 options,
+                option_previews,
+                preview,
                 recommendation,
                 state: "open".into(),
                 answer: None,
@@ -618,6 +902,38 @@ fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
             })
         })
         .collect()
+}
+
+/// Copies each question's and option's preview, a local image path the agent gave, into its uploads and puts the
+/// upload's name in its place. A refused one fails the round, with what was already copied removed.
+fn import_previews(state: &AppState, agent_id: &str, qs: &mut [Question]) -> Result<(), String> {
+    let mut copied: Vec<String> = vec![];
+    let mut import = |path: &mut Option<String>, what: String| -> Result<(), String> {
+        if let Some(p) = path.take() {
+            let f = crate::uploads::import_image(state, agent_id, &p).map_err(|e| format!("{what}'s preview: {e}"))?;
+            copied.push(f.clone());
+            *path = Some(f);
+        }
+        Ok(())
+    };
+    let mut result = Ok(());
+    'all: for (i, q) in qs.iter_mut().enumerate() {
+        if let Err(e) = import(&mut q.preview, format!("question {}", i + 1)) {
+            result = Err(e);
+            break;
+        }
+        for (k, p) in q.option_previews.iter_mut().enumerate() {
+            let label = q.options.get(k).map(String::as_str).unwrap_or("");
+            if let Err(e) = import(p, format!("question {}, option \"{label}\"", i + 1)) {
+                result = Err(e);
+                break 'all;
+            }
+        }
+    }
+    if result.is_err() {
+        crate::uploads::remove(state, agent_id, &copied);
+    }
+    result
 }
 
 fn new_session(agent_id: &str, topic: &str, status: &str) -> Session {
@@ -641,6 +957,9 @@ fn new_session(agent_id: &str, topic: &str, status: &str) -> Session {
         project: None,
         private_repos: vec![],
         run_seen_at: None,
+        kind: NORMAL.into(),
+        spec: None,
+        topic_project: None,
     }
 }
 
@@ -658,6 +977,8 @@ fn finish_with(state: &AppState, s: &mut Session, reason: &str, extra: Value) ->
     }
     let text = if reason == "superseded" {
         say(s, "Grill ended: a new one was requested", "Entrevista encerrada: uma nova foi pedida")
+    } else if reason == "stopped" && s.rounds.is_empty() {
+        say(s, "Grill stopped before the first round", "Entrevista encerrada antes da primeira rodada")
     } else if reason == "timeout" && s.rounds.is_empty() {
         say(
             s,
@@ -681,7 +1002,16 @@ fn transcript(s: &Session) -> String {
     for r in &s.rounds {
         let mut block = format!("Round {}{}:", r.index, if r.sent_at.is_none() { " (waiting for the user)" } else { "" });
         for q in &r.questions {
-            block += &format!("\n- [{}] {}\n  Recommendation: {}\n  Answer: {}", q.id, q.text, q.recommendation, answer_line(q));
+            block += &format!("\n- [{}] {}", q.id, q.text);
+            if let Some(p) = &q.preview {
+                block += &format!("\n  Preview: uploads/{p}");
+            }
+            for (o, p) in q.options.iter().zip(&q.option_previews) {
+                if let Some(p) = p {
+                    block += &format!("\n  Option \"{o}\" preview: uploads/{p}");
+                }
+            }
+            block += &format!("\n  Recommendation: {}\n  Answer: {}", q.recommendation, answer_line(q));
         }
         if let Some(n) = &r.note {
             block += &format!("\n- Round note (the user's own ideas or questions, beyond this round's questions): {}", note_line(n));
@@ -708,6 +1038,23 @@ fn round_prompt(s: &Session, r: &Round, context: Option<u64>) -> String {
     } else {
         String::new()
     };
+    if s.is_ui() {
+        let end = if s.spec.as_ref().is_some_and(|sp| sp.ticket.is_some()) {
+            "When every screen is settled, attach the design with `mcp__loft__attach_design` (no `spec`: the ticket's UI section in `tickets`, the final mockups and the DESIGN.md if the grill created or changed it), then finish with `mcp__loft__grill_end` and a summary per screen in the user's language (see Planning: UI grill). Don't offer a spec or tickets"
+        } else if s.is_topic() {
+            "When every screen is settled, ask in a last round whether to publish it as a UI ticket; once the user said yes in a round, publish it with `mcp__loft__publish_tickets` (one standalone ticket: no `spec`, `ui: true`), attach the design to it with `mcp__loft__attach_design` (no `spec`: the ticket's UI section in `tickets`, the final mockups and the DESIGN.md if the grill created or changed it), then finish with `mcp__loft__grill_end` and a summary per screen in the user's language (see Planning: UI grill). Don't offer a spec"
+        } else {
+            "When every screen is settled, attach the design with `mcp__loft__attach_design` (the UI sections, the final mockups and the DESIGN.md if the grill created or changed it), then finish with `mcp__loft__grill_end` and a summary per screen in the user's language (see Planning: UI grill). Don't offer a spec or tickets"
+        };
+        return format!(
+            "[UI grill {} on \"{}\": the user sent round {}]\n\n{}\n\nUpdate the screens with these answers. Questions left to you are decided: your recommendation stands. For each question the user wants to discuss, answer their comment in the new question's text and ask again.{note} Unanswered questions are carried into the next round unchanged by Loft: don't ask them again (pass their ids in `drop` if one no longer matters). If flows, states or copy are still open, render the mockups they need as previews and post every question whose prerequisites are now settled as round {} with `mcp__loft__grill_round`. {end}, and don't write a reply: the round or the summary is what the user sees.",
+            s.id,
+            s.topic,
+            r.index,
+            transcript(s),
+            r.index + 1
+        );
+    }
     format!(
         "[Grill {} on \"{}\": the user sent round {}]\n\n{}\n\n{compact}Update your design tree with these answers, and record the terms and decisions they resolved in your docs branch (see Planning: docs). Questions left to you are decided: your recommendation stands. For each question the user wants to discuss, answer their comment in the new question's text and ask again, split into smaller questions if that helps.{note} Unanswered questions are carried into the next round unchanged by Loft: don't ask them again (pass their ids in `drop` if one no longer matters). If decisions are still open, look up any facts they need with your sub-agents first (in the foreground, or wait for their reports: a text-only reply ends the run), then post every question whose prerequisites are now settled as round {} with `mcp__loft__grill_round`. When every branch is resolved, with a project repo, the last round asks whether to turn this into a spec and tickets; if the user said yes, write and publish the spec (see Planning: spec; push your docs branch first and pass it as `docs_branch`{ci}), then post the ticket breakdown as a round (\"Publish these N tickets?\") and publish the tickets once the user says yes (see Planning: tickets). Then {DOCS_PR_STEP}finish with `mcp__loft__grill_end` and a summary in the user's language. Don't write a reply: the round or the summary is what the user sees.",
         s.id,
@@ -752,6 +1099,240 @@ pub fn start_for_project(state: &AppState, agent: &Agent, text: &str, project: N
     })
 }
 
+/// Starts a UI grill on the Designer `agent` about `spec`, for the end-of-planning card's "UI grill": the start
+/// message `text` goes in its chat as the user's, tagged as a UI grill's, and any grill it was running is superseded.
+/// Returns the prompt to wake it with (trigger `grill`, so `with_brief` puts the UI grill instructions in front).
+pub fn start_ui(state: &AppState, agent: &Agent, text: &str, spec: GrillSpec) -> Result<String, ApiError> {
+    start_ui_on(state, agent, text, guess_lang(text), spec, "from the Lead's end-of-planning card", json!({}), true).map(|(_, wake)| wake)
+}
+
+/// Starts a UI grill on `agent` about `spec` (all of it, or the one ticket `spec.ticket` names): the start message
+/// `text`, in `lang`, goes in its chat as the user's, tagged as a UI grill's, with `meta`. `how` says how the user
+/// started it. Any grill it was running is superseded, unless `replace` is false: then it starts nothing and fails with
+/// `BUSY` (409). Returns the start message and the prompt to wake it with (trigger `grill`).
+#[allow(clippy::too_many_arguments)]
+fn start_ui_on(state: &AppState, agent: &Agent, text: &str, lang: &str, spec: GrillSpec, how: &str, meta: Value, replace: bool) -> Result<(Option<Message>, String), ApiError> {
+    // One UI grill per spec (with its tickets) or standalone ticket at a time: a second one's design would replace the
+    // first's (`design::attach`). The agent's own is superseded below, as any grill it runs. The spec's lock, held until
+    // this one is saved, keeps two agents from both finding none and both starting.
+    let lock = state.grill_locks.of(&format!("ui:{}#{}:{}", spec.repo.to_lowercase(), spec.number, spec.id));
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(o) = ui_grill_on(state, &spec.repo, spec.number, &spec.id).filter(|o| o.agent_id != agent.id) {
+        let name = state.db.get_agent(&o.agent_id).ok().flatten().map(|a| a.name).unwrap_or_default();
+        let about = o.spec.as_ref().map_or_else(|| spec.subject(), GrillSpec::subject);
+        return Err(ApiError(StatusCode::BAD_REQUEST, format!("The UI grill of {about} is already running with {name}, so this one didn't start: send it again once that one ends, or stop it first.")));
+    }
+    locked(state, &agent.id, || {
+        if let Some(mut old) = active(state, &agent.id) {
+            if !replace {
+                return Err(ApiError(StatusCode::CONFLICT, BUSY.into()));
+            }
+            finish(state, &mut old, "superseded").map_err(internal)?;
+        }
+        let mut s = new_session(&agent.id, text, "preparing");
+        s.kind = UI.into();
+        s.lang = lang.into();
+        let design_md = design_md_note(state, &spec);
+        let then = "Then look at the project's DESIGN.md, or its existing UI when it has none, with your sub-agents (in the foreground, or wait for their reports: a text-only reply ends the run), render the mockups the first questions need, and call `mcp__loft__grill_round` with the topic and the first round, in the language of this message.";
+        let wake = match (spec.ticket, spec.tickets.first()) {
+            (Some(_), Some(t)) if spec.standalone() => format!(
+                "{text}\n\n[UI grill: the user started it {how}, to decide the screens of the standalone ticket #{} “{}” ({}) before the Delivery builds it. Follow Planning: UI grill in your instructions. Read the ticket first (`gh issue view`).\n{design_md}\n{then}]",
+                t.number, t.title, t.url
+            ),
+            (Some(_), Some(t)) => {
+                // Its mockups join the spec's: the names those use are taken.
+                let taken = crate::design::taken_mockups(spec.delivery(state).and_then(|d| d.design).as_ref(), &s.id);
+                let taken = if taken.is_empty() { String::new() } else { format!(" The spec's mockups already use {}: give this ticket's mockups other names.", taken.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")) };
+                format!(
+                    "{text}\n\n[UI grill: the user started it {how}, to decide the screens of ticket #{} “{}” ({}), a ticket of spec #{} “{}” ({}), before the Delivery builds it. Follow Planning: UI grill in your instructions. Its UI section goes on this ticket only: leave the spec as it is.{taken} Read the ticket and its spec first (`gh issue view`).\n{design_md}\n{then}]",
+                    t.number, t.title, t.url, spec.number, spec.title, spec.url
+                )
+            }
+            _ => {
+                let shown = if spec.repo.is_empty() { format!("the spec “{}”", spec.title) } else { format!("spec #{} “{}”", spec.number, spec.title) };
+                let read = if spec.repo.is_empty() { "`mcp__loft__get_issue` with each one's Loft issue id" } else { "`gh issue view`" };
+                let tickets = spec.tickets.iter().map(|t| format!("\n- {}{}: {}", if t.number > 0 && !spec.repo.is_empty() { format!("#{} ", t.number) } else { String::new() }, t.title, t.url)).collect::<String>();
+                format!(
+                    "{text}\n\n[UI grill: the user started it {how}, to decide the screens of {shown} ({}) before the Delivery builds them. Follow Planning: UI grill in your instructions. Read the spec and its UI tickets first ({read}):{tickets}\n{design_md}\n{then}]",
+                    spec.url
+                )
+            }
+        };
+        s.spec = Some(spec);
+        // `save` tells the Delivery's clients: the session opens.
+        save(state, &mut s).map_err(internal)?;
+        let wake = wake + &crate::uploads::meta_markers(state, &agent.id, &meta);
+        let mut meta = meta;
+        meta["grill"] = json!({ "session_id": s.id, "role": "start_request", "kind": UI });
+        let message = add_msg(state, &agent.id, None, "user", "text", text, meta);
+        Ok((message, wake))
+    })
+}
+
+/// What `/grill-ui #N` is about on `repo`: spec #N with its UI tickets (as the end-of-planning card's button starts
+/// it), one ticket of a spec, or a standalone ticket, as Loft planned their Delivery. Refused once its build has
+/// started, with a nudge to a free topic. Also the start message's language, guessed from the issue.
+async fn ui_issue(state: &AppState, repo: &str, n: i64) -> Result<(GrillSpec, &'static str), ApiError> {
+    let bad = |e: String| ApiError(StatusCode::BAD_REQUEST, e);
+    let started = |what: String| bad(format!("{what} is already being built, and a UI grill only goes before that. To change its UI now, start one on a free topic: /grill-ui <what to change>."));
+    let read = |n: i64| async move { crate::github::get(state, &format!("/repos/{repo}/issues/{n}")).await.map_err(|e| bad(format!("Couldn't read #{n} on {repo}: {e}"))) };
+    let link = |i: &Value, n: i64| (i["title"].as_str().unwrap_or("").to_string(), i["html_url"].as_str().map_or_else(|| format!("https://github.com/{repo}/issues/{n}"), String::from));
+    let lang = |i: &Value| guess_lang(&format!("{} {}", i["title"].as_str().unwrap_or(""), i["body"].as_str().unwrap_or("")));
+    // Labelled `in-progress`: someone builds it, in this Delivery or outside it.
+    let building = |i: &Value| crate::delivery::issue_has_label(i, "in-progress");
+    let closed = |what: &str| bad(format!("{what} is closed, so there is nothing left to design. For a new UI change, start one on a free topic: /grill-ui <what to change>."));
+    if let Some(d) = state.db.get_delivery(repo, n)? {
+        let what = if d.standalone { format!("Ticket #{n}") } else { format!("Spec #{n}") };
+        if d.state != "planned" && !crate::delivery::designable(state, &d, None) {
+            return Err(started(what));
+        }
+        let i = read(n).await?;
+        if i["state"] != "open" {
+            return Err(closed(&what));
+        }
+        if d.standalone && building(&i) {
+            return Err(started(what));
+        }
+        let (title, url) = link(&i, n);
+        let tickets = if d.standalone {
+            vec![GrillTicket { number: n, title: title.clone(), url: url.clone() }]
+        } else {
+            // A ticket in another repo (a sub-issue there) lives in its own.
+            let url = |t: &crate::db::DeliveryTicket| format!("https://github.com/{}/issues/{}", if t.repo.is_empty() { repo } else { &t.repo }, t.number);
+            d.tickets.iter().filter(|t| crate::delivery::is_ui(state, &d, t)).map(|t| GrillTicket { number: t.number, title: t.title.clone(), url: url(t) }).collect()
+        };
+        let spec = GrillSpec { repo: repo.into(), number: n, title, id: String::new(), url, tickets, ticket: d.standalone.then_some(n) };
+        return Ok((spec, lang(&i)));
+    }
+    let Some(d) = crate::delivery::of_ticket(state, repo, n) else {
+        return Err(bad(format!("#{n} on {repo} isn't a spec or a ticket Loft planned, so it has no Delivery to design for. Start a UI grill on a free topic instead: /grill-ui <what to change>.")));
+    };
+    let what = format!("Ticket #{n}");
+    let ticket_state = d.ticket(n).map(|t| (t.state.clone(), t.agent.is_empty())).unwrap_or_default();
+    if ticket_state.0 == "closed" {
+        return Err(closed(&what));
+    }
+    // Its spec's Delivery started: the spec branch is being built, and the ticket may be handed out at any moment.
+    if (d.state != "planned" && !crate::delivery::designable(state, &d, Some(n))) || ticket_state != ("open".to_string(), true) {
+        return Err(started(format!("{what}, of spec #{},", d.spec)));
+    }
+    let i = read(n).await?;
+    if i["state"] != "open" {
+        return Err(closed(&what));
+    }
+    if building(&i) {
+        return Err(started(format!("{what}, of spec #{},", d.spec)));
+    }
+    let (title, url) = link(&i, n);
+    let s = read(d.spec).await?;
+    let (spec_title, spec_url) = link(&s, d.spec);
+    let ticket = GrillTicket { number: n, title, url };
+    Ok((GrillSpec { repo: repo.into(), number: d.spec, title: spec_title, id: String::new(), url: spec_url, tickets: vec![ticket], ticket: Some(n) }, lang(&i)))
+}
+
+/// `#N` typed after `/grill-ui`: the issue number, for a UI grill on a published spec or ticket.
+fn issue_number(topic: &str) -> Option<i64> {
+    topic.trim().strip_prefix('#').and_then(|n| n.parse().ok()).filter(|n| *n > 0)
+}
+
+/// Starts the UI grill `/grill-ui` asked for on `agent`: on the published spec or ticket `about` when given (`#N`),
+/// else on the free `topic`. `repo`: the agent's project's GitHub repo, for a free topic.
+fn start_ui_about(state: &AppState, agent: &Agent, topic: &str, about: Option<&(GrillSpec, &'static str)>, repo: Option<&str>, meta: Value, replace: bool) -> Result<(Option<Message>, String), ApiError> {
+    let Some((spec, lang)) = about else { return start_ui_topic(state, agent, topic, repo, meta, replace) };
+    let pt = *lang == "pt";
+    let text = match spec.tickets.first().filter(|_| spec.ticket.is_some()) {
+        Some(t) if pt => format!("Me grilla sobre a UI do ticket #{}: {}", t.number, t.title),
+        Some(t) => format!("Grill me on the UI of ticket #{}: {}", t.number, t.title),
+        None if pt => format!("Me grilla sobre a UI da spec #{}: {}", spec.number, spec.title),
+        None => format!("Grill me on the UI of spec #{}: {}", spec.number, spec.title),
+    };
+    start_ui_on(state, agent, &text, lang, spec.clone(), &format!("with /grill-ui {}", topic.trim()), meta, replace)
+}
+
+/// What a UI grill's start tells the Designer about the project's DESIGN.md (docs/adr/0007-design-md-is-the-norm-for-the-look.md):
+/// where to look for it, or that the project turned it off, or that a plan kept in Loft goes without one.
+fn design_md_note(state: &AppState, spec: &GrillSpec) -> String {
+    if spec.repo.is_empty() {
+        return "DESIGN.md: this plan is kept in Loft, with no repo, so this grill goes without one.".into();
+    }
+    let d = spec.delivery(state);
+    let project = d.as_ref().map(|d| d.project.trim().to_string()).unwrap_or_default();
+    // A standalone ticket's branch is made when its Delivery starts, or when a UI grill's attach commits a DESIGN.md:
+    // until then, its base.
+    let branch = match d {
+        Some(d) if d.standalone && d.pr.is_none() && !d.design.as_ref().is_some_and(|g| g.branch_made) => "the project's base branch (its `base_branch` Project setting, else the default branch)".into(),
+        Some(d) if d.standalone && !d.branch.is_empty() => format!("the ticket branch `{}`", d.branch),
+        d => d.map(|d| d.branch).filter(|b| !b.is_empty()).map(|b| format!("the spec branch `{b}`")).unwrap_or_else(|| "the spec branch".into()),
+    };
+    if crate::project_settings::design_md_on(state, &project) {
+        format!("DESIGN.md: on for {}. Look for it at the root of {branch}, and follow DESIGN.md in your instructions, with the file or without it.", if project.is_empty() { &spec.repo } else { &project })
+    } else {
+        format!("DESIGN.md: off. {project} turned DESIGN.md off in its Project settings: don't create, propose or change the file, offer no visual directions, and don't pass `design_md` to `mcp__loft__attach_design`. A DESIGN.md already at the root of {branch} is still a fact: read it.")
+    }
+}
+
+/// Starts a UI grill on `agent` about a free `topic`, for `/grill-ui <topic>`: its own way in, never a planning grill's
+/// start. The start message goes in its chat as the user's, tagged as a UI grill's, and any grill it was running is
+/// superseded, unless `replace` is false: then it starts nothing and fails with `BUSY` (409). `repo`: the agent's
+/// project's GitHub repo, None when its plan is kept in Loft. Returns the start message and the prompt to wake it with
+/// (trigger `grill`, so `with_brief` puts the UI grill instructions in front).
+pub fn start_ui_topic(state: &AppState, agent: &Agent, topic: &str, repo: Option<&str>, meta: Value, replace: bool) -> Result<(Option<Message>, String), ApiError> {
+    let topic = ui_topic(topic)?;
+    locked(state, &agent.id, || {
+        if let Some(mut old) = active(state, &agent.id) {
+            if !replace {
+                return Err(ApiError(StatusCode::CONFLICT, BUSY.into()));
+            }
+            finish(state, &mut old, "superseded").map_err(internal)?;
+        }
+        let mut s = new_session(&agent.id, &topic, "preparing");
+        s.kind = UI.into();
+        s.lang = guess_lang(&topic).into();
+        s.topic_project = Some(agent.project.trim().to_string()).filter(|p| !p.is_empty());
+        let text = say(&s, &format!("Grill me on the UI: {topic}"), &format!("Me grilla sobre a UI: {topic}"));
+        let design_md = topic_design_md_note(state, agent, repo);
+        let ticket = match repo {
+            Some(r) => format!("a standalone UI ticket on {r}"),
+            None => "a standalone UI ticket, saved as a Loft issue (the project has no GitHub repo)".into(),
+        };
+        let wake = format!(
+            "{text}\n\n[UI grill: the user started it with /grill-ui on a free topic: “{topic}”. No spec or ticket exists for it yet: the grill ends in {ticket} that you publish once the screens are settled. Follow Planning: UI grill in your instructions.\n{design_md}\nThen look at the project's DESIGN.md, or its existing UI when it has none, and the screens this topic touches, with your sub-agents (in the foreground, or wait for their reports: a text-only reply ends the run), render the mockups the first questions need, and call `mcp__loft__grill_round` with the topic and the first round, in the language of this message.]"
+        );
+        save(state, &mut s).map_err(internal)?;
+        let wake = wake + &crate::uploads::meta_markers(state, &agent.id, &meta);
+        let mut meta = meta;
+        meta["grill"] = json!({ "session_id": s.id, "role": "start_request", "kind": UI });
+        let message = add_msg(state, &agent.id, None, "user", "text", &text, meta);
+        Ok((message, wake))
+    })
+}
+
+/// `start_ui_topic`'s refusal when the agent is in another grill and it may not replace it.
+const BUSY: &str = "in another grill";
+
+/// What the user typed after `/grill-ui`, clipped; refused when there is nothing.
+fn ui_topic(topic: &str) -> Result<String, ApiError> {
+    let topic = clip(topic, 120);
+    if topic.is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "Add what to design after /grill-ui, like /grill-ui the PR card.".into()));
+    }
+    Ok(topic)
+}
+
+/// What a UI grill on a free topic tells the agent about its project's DESIGN.md: where to look for it, or that the
+/// project turned it off, or that a project with no GitHub repo goes without one.
+fn topic_design_md_note(state: &AppState, agent: &Agent, repo: Option<&str>) -> String {
+    let project = agent.project.trim();
+    if repo.is_none() {
+        return "DESIGN.md: this project has no GitHub repo, so this grill goes without one.".into();
+    }
+    if crate::project_settings::design_md_on(state, project) {
+        format!("DESIGN.md: on for {project}. Look for it at the root of the project's base branch (its `base_branch` Project setting, else the default branch), and follow DESIGN.md in your instructions, with the file or without it.")
+    } else {
+        format!("DESIGN.md: off. {project} turned DESIGN.md off in its Project settings: don't create, propose or change the file, offer no visual directions, and don't pass `design_md` to `mcp__loft__attach_design`. A DESIGN.md already at the root of the base branch is still a fact: read it.")
+    }
+}
+
 /// Routes a message the user sent to `agent`. Only the user's own messages reach this; messages from
 /// other agents, task briefs and wake-ups never count as answers. `private`: the agent's projects whose repo is
 /// private (`private_projects`), which the caller reads from GitHub when the message starts a grill.
@@ -772,7 +1353,8 @@ fn route_user_message(state: &AppState, agent: &Agent, text: &str, grill: Option
 
     if starts_grill(text, grill) {
         let mut s = match active(state, &agent.id) {
-            Some(s) if s.status == "preparing" => s,
+            // Prepared for this start (a new Project's grill). A UI grill never is: `/grill` starts a planning one.
+            Some(s) if s.status == "preparing" && !s.is_ui() => s,
             Some(mut old) => {
                 finish(state, &mut old, "superseded").map_err(internal)?;
                 new_session(&agent.id, text, "preparing")
@@ -782,6 +1364,8 @@ fn route_user_message(state: &AppState, agent: &Agent, text: &str, grill: Option
         s.private_repos = private.to_vec();
         save(state, &mut s).map_err(internal)?;
         meta["grill"] = json!({ "session_id": s.id, "role": "start_request" });
+        // Images sent with `/grill` go to the agent with its start.
+        let images = crate::uploads::meta_markers(state, &agent.id, &meta);
         let message = add_msg(state, &agent.id, None, "user", "text", text, meta);
         // A grill for a new Project plans for that folder, not the agent's main project.
         let agent = &scope(agent, &s);
@@ -801,7 +1385,7 @@ fn route_user_message(state: &AppState, agent: &Agent, text: &str, grill: Option
         let which = which_project(agent);
         let ci = ci_mode_note(private, agent.projects.len() > 1);
         let wake = format!(
-            "{text}\n\n[Grill mode: the user wants to be grilled. Follow the grilling discipline in your instructions: read the project's existing documents as facts, look up the other facts you need with your sub-agents (in the foreground, or wait for their reports: a text-only reply ends the run), then call `mcp__loft__grill_round` with the topic and the first round (every question whose prerequisites are already settled, each with a recommendation), in the language the user wrote in.{for_new}{new_project}{foundation}{which}{ci}]"
+            "{text}\n\n[Grill mode: the user wants to be grilled. Follow the grilling discipline in your instructions: read the project's existing documents as facts, look up the other facts you need with your sub-agents (in the foreground, or wait for their reports: a text-only reply ends the run), then call `mcp__loft__grill_round` with the topic and the first round (every question whose prerequisites are already settled, each with a recommendation), in the language the user wrote in.{for_new}{new_project}{foundation}{which}{ci}]{images}"
         );
         return Ok(Routed::Handled { message, wake: Some(wake) });
     }
@@ -817,8 +1401,8 @@ fn route_user_message(state: &AppState, agent: &Agent, text: &str, grill: Option
     if tagged && grill.and_then(|g| g["session_id"].as_str()).is_some_and(|id| id != s.id) {
         return Err(conflict("grill_closed"));
     }
-    if s.status == "preparing" {
-        // No round yet: tagged answers can't belong anywhere, and plain text is context for the agent.
+    // No round yet: tagged answers can't belong anywhere, and plain text is context for the agent. Only a stop applies.
+    if s.status == "preparing" && !(!tagged && matches!(commands::parse(text), commands::Parsed::Command("end"))) {
         return if tagged { Err(conflict("question_closed")) } else { Ok(Routed::Normal(meta)) };
     }
 
@@ -978,9 +1562,20 @@ fn apply_command(state: &AppState, s: &mut Session, cmd: &str, question_id: Opti
             if let Some(id) = tagged_message_id {
                 extra["tagged_message_id"] = json!(id);
             }
+            // Stopped before its first round: nothing to sum up, and the round being prepared is refused (`grill_round`).
+            let preparing = s.status == "preparing";
+            if preparing {
+                // No round has set the language yet: go by the user's request.
+                s.lang = guess_lang(&s.topic).into();
+                s.summarized = true;
+            }
             finish_with(state, s, "stopped", extra).map_err(internal)?;
+            if preparing {
+                return Ok(None);
+            }
+            let docs = if s.is_ui() { "" } else { DOCS_PR_STEP };
             return Ok(Some(format!(
-                "[Grill {} on \"{}\": the user stopped it]\n\n{}\n\n{DOCS_PR_STEP}call `mcp__loft__grill_end` with a summary of what was covered (the user's language), then reply with nothing.",
+                "[Grill {} on \"{}\": the user stopped it]\n\n{}\n\n{docs}call `mcp__loft__grill_end` with a summary of what was covered (the user's language), then reply with nothing.",
                 s.id,
                 s.topic,
                 transcript(s)
@@ -1036,7 +1631,8 @@ pub async fn command(State(state): State<AppState>, Path(id): Path<String>, Json
         if client_id.as_ref().is_some_and(|c| s.seen_commands.contains(c)) {
             return Ok((s, None, true));
         }
-        if s.status == "ended" || s.status == "preparing" {
+        // A grill still preparing its first round can only be stopped.
+        if s.status == "ended" || (s.status == "preparing" && b.command != "end") {
             return Err(ApiError(StatusCode::CONFLICT, "grill_closed".into()));
         }
         let cmd = commands::COMMANDS.iter().find(|c| **c == b.command).copied().ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, format!("unknown command {}", b.command)))?;
@@ -1058,6 +1654,107 @@ pub async fn command(State(state): State<AppState>, Path(id): Path<String>, Json
         crate::agents::wake(&state, &s.agent_id, p, "grill");
     }
     Ok(Json(json!({ "ok": true, "session": view(&s) })))
+}
+
+#[derive(Deserialize)]
+pub struct UiGrillBody {
+    /// What the user typed after `/grill-ui`.
+    topic: String,
+    /// Chosen by the client; a resend with the same id starts nothing new.
+    client_id: Option<String>,
+    /// Uploads (from `POST /agents/{id}/uploads`) sent with it: they go to whoever runs the grill, with its start.
+    #[serde(default)]
+    images: Vec<String>,
+}
+
+/// `POST /api/agents/{id}/ui-grill`: `/grill-ui <topic>` typed in the agent's chat starts a UI grill on that free topic
+/// (`start_ui_topic`). Typed in a Designer's chat it runs there, replacing a grill open there, as `/grill` does. Typed in
+/// another agent's chat it starts on the team's Designer, and this chat gets a line linking to it; when that Designer is
+/// in another grill, nothing starts or is replaced and the line says so, with the same link. A team with no Designer
+/// runs it here, with a line saying so and a button asking loft for one (`planning::send_team_setup`).
+/// `/grill-ui #N` goes the same way, on spec or ticket #N of the project it was typed in (`ui_issue`): refused, with
+/// nothing started, once that issue's build has started.
+pub async fn start_ui_grill(State(state): State<AppState>, Path(id): Path<String>, Json(b): Json<UiGrillBody>) -> Result<Json<Value>, ApiError> {
+    let agent = state.db.get_agent(&id)?.ok_or_else(not_found)?;
+    let client_id = b.client_id.map(|c| c.trim().chars().take(64).collect::<String>()).filter(|c| !c.is_empty());
+    if let Some(c) = &client_id
+        && let Some(prev) = state.db.find_client_message(&id, c)? {
+            return Ok(Json(json!({ "ok": true, "duplicate": true, "message": prev })));
+        }
+    let topic = ui_topic(&b.topic)?;
+    crate::uploads::validate(&state, &id, &b.images)?;
+    // `#N`: a spec or ticket published in the project it was typed in, before its build starts.
+    let about = match issue_number(&topic) {
+        None => None,
+        Some(n) => {
+            let repo = crate::planning::github_home(&state, &agent).await.map_err(|_| {
+                ApiError(StatusCode::BAD_REQUEST, format!("/grill-ui #{n} names an issue on the project's GitHub repo, and {} has none. Start a UI grill on a free topic instead: /grill-ui <what to change>.", if agent.project.trim().is_empty() { "this agent" } else { agent.project.trim() }))
+            })?;
+            Some(ui_issue(&state, &repo, n).await?)
+        }
+    };
+    let about = about.as_ref();
+    let meta = client_id.map(|c| json!({ "client_id": c })).unwrap_or(json!({}));
+    let designer = if agent.role == "designer" { None } else { crate::planning::designer(&state, agent.team()) };
+    let Some(mut designer) = designer else {
+        let repo = crate::planning::github_home(&state, &agent).await.ok();
+        let mut meta = meta;
+        if !b.images.is_empty() {
+            meta["images"] = json!(b.images);
+        }
+        let (message, wake) = start_ui_about(&state, &agent, &topic, about, repo.as_deref(), meta, true)?;
+        crate::agents::wake(&state, &id, wake, "grill");
+        let notice = (agent.role != "designer").then(|| no_designer_notice(&state, &agent, &topic)).flatten();
+        let session = active(&state, &id).map(|s| view(&s));
+        return Ok(Json(json!({ "ok": true, "message": message, "notice": notice, "session": session })));
+    };
+    // On the project it was typed in, when the Designer works in it too.
+    if designer.has_project(&agent.project) {
+        designer.project = agent.project.clone();
+    }
+    let repo = crate::planning::github_home(&state, &designer).await.ok();
+    let route = |outcome: &str, text: String, meta: Value| {
+        let mut meta = meta;
+        meta["ui_grill_route"] = json!({ "outcome": outcome, "agent_id": designer.id, "agent_name": designer.name, "topic": topic });
+        add_msg(&state, &id, None, "system", "notice", &text, meta)
+    };
+    // The images go to the Designer's uploads, so its chat shows them and its run reads them; taken back if it's busy.
+    let copied = crate::uploads::copy(&state, &id, &designer.id, &b.images).map_err(|e| internal(e.to_string()))?;
+    let started = if b.images.is_empty() { json!({}) } else { json!({ "images": b.images }) };
+    let started = start_ui_about(&state, &designer, &topic, about, repo.as_deref(), started, false);
+    if started.is_err() {
+        crate::uploads::remove(&state, &designer.id, &copied);
+    }
+    match started {
+        Ok((_, wake)) => {
+            crate::agents::wake(&state, &designer.id, wake, "grill");
+            let notice = route("started", format!("UI grill started with {}.", designer.name), meta);
+            Ok(Json(json!({ "ok": true, "notice": notice, "agent_id": designer.id })))
+        }
+        Err(ApiError(StatusCode::CONFLICT, _)) => {
+            let notice = route("busy", format!("{} is in another grill, so the UI grill on “{topic}” didn't start: send it again once that one ends.", designer.name), meta);
+            Ok(Json(json!({ "ok": false, "busy": true, "notice": notice, "agent_id": designer.id })))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The line under a UI grill that runs where `/grill-ui` was typed because `agent`'s team has no Designer, with the
+/// button asking loft to set one up, sent once like the end-of-planning card's team setup.
+fn no_designer_notice(state: &AppState, agent: &Agent, topic: &str) -> Option<Message> {
+    let team = agent.team();
+    let designer = crate::planning::role_label("designer");
+    let group = if team.is_empty() { format!("{}'s team", agent.name) } else { format!("the {team} group") };
+    let message = format!(
+        "Set up a {designer} for {group}: it has none yet, so {} is running the UI grill on “{topic}” itself. Propose the {designer} it needs and create it in {group} if I approve.",
+        agent.name
+    );
+    let meta = json!({ "ui_grill_route": {
+        "outcome": "no_designer",
+        "topic": topic,
+        "setup": { "agent_id": crate::setup::LOFT_ID, "message": message },
+    } });
+    add_msg(state, &agent.id, None, "system", "notice", &format!("The team has no {designer}, so this UI grill runs here."), meta)
 }
 
 /// `GET /api/grill/commands`: phrase lists for on-device matching. Clients cache by `version` / ETag.
@@ -1161,10 +1858,12 @@ fn sweep(state: &AppState, now: chrono::DateTime<chrono::Utc>) -> Vec<(String, S
                 let answered = s.rounds.iter().flat_map(|r| &r.questions).any(|q| q.state != "open" && q.state != "carried");
                 s.summarized = !answered;
                 if finish(state, &mut s, "timeout").is_ok() && answered {
+                    // A UI grill has no docs branch, so no Docs PR.
+                    let docs = if s.is_ui() { "" } else { DOCS_PR_STEP };
                     wakes.push((
                         s.agent_id.clone(),
                         format!(
-                            "[Grill {} on \"{}\" ended after a day without answers]\n\n{}\n\n{DOCS_PR_STEP}call `mcp__loft__grill_end` with a summary of what was covered (the user's language), then reply with nothing.",
+                            "[Grill {} on \"{}\" ended after a day without answers]\n\n{}\n\n{docs}call `mcp__loft__grill_end` with a summary of what was covered (the user's language), then reply with nothing.",
                             s.id,
                             s.topic,
                             transcript(&s)
@@ -1197,12 +1896,19 @@ pub fn mcp_tools() -> Vec<Value> {
         "recommendation": { "type": "string", "description": "Your proposed answer, grounded in what you looked up. The user accepts it with \"yes\"." },
         "speak": { "type": "string", "description": "A short plain version read aloud: no Markdown, links, ids or PR numbers; include the recommendation. Always give one." },
         "kind": { "type": "string", "enum": KINDS },
-        "options": { "type": "array", "items": { "type": "string" }, "description": "Suggested answers (at most 6). Required for single_choice / multi_choice." }
+        "options": { "type": "array", "items": { "anyOf": [
+            { "type": "string" },
+            { "type": "object", "properties": {
+                "label": { "type": "string", "description": "The answer, shown on the chip and read aloud: at most 80 characters." },
+                "preview": { "type": "string", "description": "The local path of an image of this option (e.g. variant A's mockup)." }
+            }, "required": ["label"] }
+        ] }, "description": "Suggested answers (at most 6, each label at most 80 characters): a label, or `{ label, preview }`. Required for single_choice / multi_choice." },
+        "preview": { "type": "string", "description": "The local path of an image shown with the question (a mockup, a diagram) that you made: PNG, JPEG, GIF or WebP, at most 3.75 MB. Loft copies it into your uploads." }
     }, "required": ["text", "recommendation", "speak"] });
     vec![
         json!({
             "name": "grill_round",
-            "description": "Post a round of the grill in this chat: every question whose prerequisites are settled, each with a recommendation. The first round starts the grill. Questions the user sent unanswered are carried into it unchanged by Loft, before yours. Loft holds the user's answers and wakes you once, with all of them, when the user sends the round.",
+            "description": "Post a round of the grill in this chat: every question whose prerequisites are settled, each with a recommendation. The first round starts the grill. Questions the user sent unanswered are carried into it unchanged by Loft, before yours. Loft holds the user's answers and wakes you once, with all of them, when the user sends the round. A question and each option can carry a preview image the user opens full screen; in voice mode nothing shows it, so the text, the `speak` and every option's label must make sense without the image.",
             "inputSchema": { "type": "object", "properties": {
                 "topic": { "type": "string", "description": "A few words, shown on the round bar. First round only." },
                 "goal": { "type": "string", "description": "What the grill should decide. First round only." },
@@ -1254,6 +1960,9 @@ pub fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) -> Optio
                         (s.end_reason, s.ended_at, s.run_seen_at, s.summarized) = (None, None, None, false);
                         s
                     }
+                    None if stopped_while_preparing(state, &me.id).is_some() => {
+                        return Err("The user stopped this grill before its first round: don't post it. End your turn with no reply text.".into());
+                    }
                     None => new_session(&me.id, topic, "preparing"),
                 },
             };
@@ -1286,6 +1995,7 @@ pub fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) -> Optio
                     format!("a round holds at most {MAX_ROUND} questions and {} carry over unanswered: post at most {} new ones, or `drop` carried ones that no longer matter", carried.len(), MAX_ROUND.saturating_sub(carried.len()))
                 });
             }
+            import_previews(state, &me.id, &mut qs)?;
             let n_carried = carried.len();
             qs.splice(0..0, carried);
             let first = s.status == "preparing";
@@ -1373,7 +2083,12 @@ pub fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) -> Optio
             Ok(format!(
                 "Grill ended; the summary is in the chat{}{}. End your turn now without any reply text.",
                 s.notes_path.as_deref().map(|p| format!(" and the full record is in `{p}` in your workspace")).unwrap_or_default(),
-                if card.is_some() { ", with the end-of-planning card (spec and ticket links, Clear context, and the team check)" } else { "" }
+                match &card {
+                    None => "",
+                    Some(_) if s.is_topic() => ", with the card that offers the ticket's Start delivery",
+                    Some(_) if s.is_ui() => ", with the card that offers the spec's Start delivery",
+                    Some(_) => ", with the end-of-planning card (spec and ticket links, Clear context, and the team check)",
+                }
             ))
         }
         _ => Err(format!("unknown tool {name}")),
@@ -1394,7 +2109,7 @@ When the user asks for an issue or a plan without a grill ("create an issue for 
 - Never start a grill unasked. Ask at most one short question in normal chat when something essential is missing; otherwise go ahead with sensible choices.
 - Before writing a spec or tickets, call `mcp__loft__planning_guide` for their templates and rules, and follow it.
 - One slice (a color, a copy change, one small behaviour): publish it as a single standalone ticket with `mcp__loft__publish_tickets` and no `spec`, then reply with its link.
-- Several slices: write a spec from the conversation and show the tickets in chat (titles, what each delivers, blockers), asking "Publish these N tickets?". Only after the user's yes, publish the spec with `mcp__loft__publish_spec`, then the tickets.
+- Several slices: write a spec from the conversation and show the tickets in chat (titles, what each delivers, blockers), then ask "Publish these N tickets?" with `mcp__loft__ask_user`, offering Publish (recommended) and Change something. Only after the user's yes, publish the spec with `mcp__loft__publish_spec`, then the tickets.
 - When the request looks big (many decisions still open), suggest a grill in one line ("This has a lot of open decisions: type `/grill <topic>` and I'll grill you on it."). Only the user starts a grill: Loft then sends you its instructions.
 - Work the user sends you as a task stays a task: don't open issues for it."###
 }
@@ -1480,7 +2195,7 @@ When the project folder is not a git repo at all (Loft says "it is a new project
 {TICKETS}
 
 # Planning: the end
-- When a grill published a spec or tickets, `mcp__loft__grill_end` posts the end-of-planning card with your summary: the links, a Start delivery button for a spec or a standalone ticket on GitHub (Loft starts its first ready ticket on the team's Dev, or on you when there's no Dev), a Clear context button (for a plan without a Delivery it leaves the next message, like "Implement ticket #N", in the user's composer), and, when your project has no Dev, Code reviewer, QA or Security, a button that asks `loft` to set up the team. Don't repeat the links or the next step in the summary.
+- When a grill published a spec or tickets, `mcp__loft__grill_end` posts the end-of-planning card with your summary: the links, a Start delivery button for a spec or a standalone ticket on GitHub (Loft starts its first ready ticket on the team's Dev, or on you when there's no Dev), a Clear context button (for a plan without a Delivery it leaves the next message, like "Implement ticket #N", in the user's composer), a UI grill button for a spec with UI tickets when your team has a Designer (it starts the Designer's grill on that spec's screens: don't grill the user on them yourself), and, when your project has no Dev, Code reviewer, QA or Security (or no Designer, for a spec with UI tickets), a button that asks `loft` to set up the team. Don't repeat the links or the next step in the summary.
 - Never create agents yourself, not even when the team is missing a role: agent creation stays with `loft`, through that button.
 - When Loft tells you your context is near the end of the smart zone before the tickets are published, suggest `/compact` to the user in one line."#;
 
@@ -1528,7 +2243,8 @@ Once the spec is published, split it into tickets the team can pick up.
 - Repos: each ticket goes to one repo, one of your projects; propose it from what the slice touches. A slice that spans repos (an API plus a UI) becomes one ticket per repo, the UI one blocked by the API one, or names the primary repo it's mostly in.
 - New Project only (a folder with no git repo when its grill started: Loft says "it is a new project"): the first ticket is a walking skeleton. The project builds, runs one end-to-end test and has a CI workflow that passes, with only as much of the product as that takes. Every other ticket of the spec is blocked by it, so the Delivery builds the skeleton first and every later ticket lands on a working base. The breakdown round lists it first. Every other project keeps the rules above unchanged, with no skeleton ticket.
 - Other specs: when the grill makes several specs (one per repo, say), a ticket can need a ticket of another spec. Decide each such blocker from what that ticket needs, never from the repos' names or a fixed order, and name it in `blocked_by` as `owner/repo#n`. In the breakdown round list every blocker that crosses specs ("<ticket> waits on <repo>#<n>") so the user can confirm or drop it, and publish the specs in dependency order (the one that blocks first, its tickets included) so you have the real numbers. Blockers can't form a loop.
-- Approve first: put the breakdown to the user as one round question, "Publish these N tickets?" (recommendation: yes), listing every ticket's title, its repo, what it delivers and what blocks it. Publish nothing before their yes; if they want changes, change the breakdown and ask again.
+- UI tickets: a ticket is a UI ticket when it changes what users see (screens, components, their states or copy). Mark each one with `ui: true` when you publish it, so Loft labels it `ui`: only UI tickets get the Designer's UI grill and review.
+- Approve first: put the breakdown to the user, listing every ticket's title, its repo, what it delivers, what blocks it and whether it's a UI ticket, and ask "Publish these N tickets?": in a grill as one round question (recommendation: yes), outside one with `mcp__loft__ask_user`, offering Publish (recommended) and Change something. Publish nothing before their yes; if they want changes, change the breakdown and ask again.
 - Write each ticket in the glossary's terms, in the user's language, with this template (no Parent for a standalone ticket; don't list blockers, Loft links them):
 
   ```md
@@ -1547,7 +2263,7 @@ Once the spec is published, split it into tickets the team can pick up.
   - [ ] <A behaviour someone can check.>
   ```
 
-- Publish them with `mcp__loft__publish_tickets`: the spec's number as `spec` (or the Loft issue id `publish_spec` gave, for a plan kept in Loft), and every ticket with `blocked_by` naming the titles of the tickets that block it (or `owner/repo#n` for one outside this list, which Loft links and the Delivery waits for) and, when it isn't the spec's repo, its `project`. A ticket in another repo is created there, still a sub-issue of the spec and linked to its blockers across repos. Loft creates them blockers first as sub-issues of the spec, labelled `ready-for-agent` and assigned to the user, and links the blockers as GitHub dependencies. Under a spec with a spec PR it adds a `## Branch` section to each ticket naming the spec branch and PR, so don't write one yourself. Without a GitHub repo they become Loft issues under the spec, with the blockers as their dependencies. After a failure, tell the user what went wrong and call it again with the same tickets: what's published is skipped. Never create issues with `gh`."#;
+- Publish them with `mcp__loft__publish_tickets`: the spec's number as `spec` (or the Loft issue id `publish_spec` gave, for a plan kept in Loft), and every ticket with `blocked_by` naming the titles of the tickets that block it (or `owner/repo#n` for one outside this list, which Loft links and the Delivery waits for) and, when it isn't the spec's repo, its `project`; a UI ticket also gets `ui: true`. A ticket in another repo is created there, still a sub-issue of the spec and linked to its blockers across repos. Loft creates them blockers first as sub-issues of the spec, labelled `ready-for-agent` (plus `ui` for a UI ticket) and assigned to the user, and links the blockers as GitHub dependencies. Under a spec with a spec PR it adds a `## Branch` section to each ticket naming the spec branch and PR, so don't write one yourself. Without a GitHub repo they become Loft issues under the spec, with the blockers as their dependencies. After a failure, tell the user what went wrong and call it again with the same tickets: what's published is skipped. Never create issues with `gh`."#;
 
 /// The CI mode question, only in the instructions of a grill on a private repo, where GitHub bills every Actions
 /// minute: `{WHICH}` names the repo.
@@ -1578,19 +2294,85 @@ pub fn brief_for(private: &[String], several: bool) -> String {
 
 /// `prompt` for a grill run, with the brief in front unless this context already has it. A new
 /// session, `/clear` and a compaction (`grill_briefed` cleared) each lose it.
+/// A UI grill has its own instructions (`UI_BRIEF`): a context briefed for the other kind gets the right ones.
 pub fn with_brief(state: &AppState, agent_id: &str, prompt: String) -> String {
+    let s = active(state, agent_id).or_else(|| resumable(state, agent_id));
+    let ui = s.as_ref().is_some_and(|s| s.is_ui());
+    let kind = match &s {
+        Some(s) if s.is_topic() => UI_TOPIC,
+        Some(s) if s.spec.as_ref().is_some_and(|sp| sp.ticket.is_some()) => UI_TICKET,
+        _ if ui => UI,
+        _ => "",
+    };
     let (mut fresh, mut several) = (false, false);
     let _ = state.db.update_agent(agent_id, |a| {
-        fresh = !a.grill_briefed;
+        fresh = !a.grill_briefed || a.grill_brief != kind;
         a.grill_briefed = true;
+        a.grill_brief = kind.into();
         several = a.projects.len() > 1;
     });
     if !fresh {
         return prompt;
     }
-    let private = active(state, agent_id).or_else(|| resumable(state, agent_id)).map(|s| s.private_repos).unwrap_or_default();
+    if ui {
+        return format!("{}\n\n{prompt}", ui_brief(kind));
+    }
+    let private = s.map(|s| s.private_repos).unwrap_or_default();
     format!("{}\n\n{prompt}", brief_for(&private, several))
 }
+
+/// The UI grill instructions of a `kind`: `UI` on a spec (the Lead's card, or `/grill-ui #N`), `UI_TICKET` on one
+/// published ticket (`/grill-ui #N`), or `UI_TOPIC` on a free topic (`/grill-ui <topic>`).
+pub fn ui_brief(kind: &str) -> String {
+    let (origin, read, plan, end) = match kind {
+        UI_TOPIC => (UI_TOPIC_ORIGIN, UI_TOPIC_READ, UI_TOPIC_PLAN, UI_TOPIC_END),
+        UI_TICKET => (UI_TICKET_ORIGIN, UI_TICKET_READ, UI_SPEC_PLAN, UI_TICKET_END),
+        _ => (UI_SPEC_ORIGIN, UI_SPEC_READ, UI_SPEC_PLAN, UI_SPEC_END),
+    };
+    UI_BRIEF.replace("{ORIGIN}", origin).replace("{READ}", read).replace("{PLAN}", plan).replace("{END}", end)
+}
+
+const UI_SPEC_ORIGIN: &str = "How it started: the user started this grill from the Lead's end-of-planning card, or typed `/grill-ui #N` on the spec (Loft's start message says which). The spec and its tickets are published, and the user wants to decide the screens of its UI tickets with you before the Delivery builds them.";
+const UI_SPEC_READ: &str = "the spec and every UI ticket Loft named";
+const UI_SPEC_PLAN: &str = "- No new plan: don't offer a spec or tickets, and never call `mcp__loft__publish_spec` or `mcp__loft__publish_tickets`: the plan is already published. No docs branch or Docs PR either.";
+const UI_SPEC_END: &str = "- The end: when every screen is settled, attach the design with `mcp__loft__attach_design`: the spec's UI section and each UI ticket's (per screen: its flow, its states, its copy, the components to reuse and the names of its mockups), with the final mockups as local image files named as the sections name them, and the DESIGN.md as `design_md` when the grill created or changed it. Each section names the tokens and components it uses as the DESIGN.md names them (`{colors.primary}`, `button-primary`), and ends with an **Open** list (“Em aberto” in Portuguese): what the grill didn't decide, or \"nothing\". Loft writes the sections on the spec and its tickets (calling it again replaces them), keeps the mockups outside the repo for the Dev and the reviewers, and commits the DESIGN.md on the spec branch. Then finish with `mcp__loft__grill_end` and a summary per screen; its card offers the user Start delivery.";
+const UI_TICKET_ORIGIN: &str = "How it started: the user typed `/grill-ui #N` on one published ticket (Loft's start message names it, and its spec when it has one). Nobody is building it yet, and the user wants to decide its screens with you before the Delivery builds it.";
+const UI_TICKET_READ: &str = "the ticket, and its spec when it has one (only for context: the spec isn't changed)";
+const UI_TICKET_END: &str = "- The end: when every screen is settled, attach the design with `mcp__loft__attach_design`: leave out `spec`, and give the ticket's UI section in `tickets` (per screen: its flow, its states, its copy, the components to reuse and the names of its mockups), with the final mockups as local image files named as the section names them, and the DESIGN.md as `design_md` when the grill created or changed it. The section names the tokens and components it uses as the DESIGN.md names them (`{colors.primary}`, `button-primary`), and ends with an **Open** list (“Em aberto” in Portuguese): what the grill didn't decide, or \"nothing\". Loft writes the section on the ticket only, never on its spec (calling it again replaces it), keeps the mockups outside the repo (beside its spec's mockups, so it refuses a name those already use: Loft's start message lists them; or in the ticket's own folder for a standalone ticket) for the Dev and the reviewers, and commits the DESIGN.md on the spec branch (on a standalone ticket's branch, which it creates for it and the ticket's Delivery builds on). Then finish with `mcp__loft__grill_end` and a summary per screen; its card offers the user Start delivery.";
+const UI_TOPIC_ORIGIN: &str = "How it started: the user typed `/grill-ui` on a free topic (Loft's start message names it): a UI change small enough to skip a planning grill, so there is no spec or ticket yet. You decide its screens with the user, and the grill ends in one standalone UI ticket that the Delivery builds.";
+const UI_TOPIC_READ: &str = "the code of the screens the topic touches";
+const UI_TOPIC_PLAN: &str = "- One ticket, no spec: never call `mcp__loft__publish_spec`, and publish nothing before the screens are settled and the user said yes. No docs branch or Docs PR either.";
+const UI_TOPIC_END: &str = "- The end: when every screen is settled, the last round asks \"Publish this as a UI ticket?\", with the ticket's title and what it builds (recommendation: yes). After the user's yes, publish it with `mcp__loft__publish_tickets` as one standalone ticket: no `spec`, `ui: true`, and a body in the user's language with `Repo: <project>`, a `## What to build` section (the change end to end, from the user's side) and a `## Acceptance criteria` checklist of behaviours someone can check. Then attach the design to it with `mcp__loft__attach_design`: leave out `spec`, and give the ticket's UI section in `tickets` (per screen: its flow, its states, its copy, the components to reuse and the names of its mockups), with the final mockups as local image files named as the section names them, and the DESIGN.md as `design_md` when the grill created or changed it. The section names the tokens and components it uses as the DESIGN.md names them (`{colors.primary}`, `button-primary`), and ends with an **Open** list (“Em aberto” in Portuguese): what the grill didn't decide, or \"nothing\". Loft writes the section on the ticket (calling it again replaces it), keeps the mockups outside the repo in the ticket's own folder for the Dev and the reviewers, and commits the DESIGN.md on the ticket's branch, which it creates for it and the ticket's Delivery builds on. Then finish with `mcp__loft__grill_end` and a summary per screen; its card offers the user the ticket's Start delivery. If the user says no to the ticket, finish with `mcp__loft__grill_end` and the summary, publishing nothing.";
+
+/// What a UI grill needs its agent to know, sent with its first run in a context instead of the planning brief: all of
+/// it, so any agent can run one, not only a Designer. `{ORIGIN}`, `{READ}`, `{PLAN}` and `{END}` say how it started and
+/// how it ends (`ui_brief`): on a spec from the Lead's card, or on a free topic with `/grill-ui`.
+pub const UI_BRIEF: &str = r#"[Loft: UI grill instructions. Follow them until the grill ends; for this grill they replace any planning grill instructions earlier in this conversation. They are all you need to run it, whatever your role.]
+
+# Planning: UI grill
+{ORIGIN} Interview them until every screen is settled, instead of replying normally.
+- Start from what's written: before the first round, read {READ}, the project's DESIGN.md when it has one (else its existing UI: screens, components, styles) and its docs (`GLOSSARY.md`, `docs/adr/`, `CLAUDE.md`), and take them as facts. Never ask what they already answer, and never ask the user for a fact you can look up.
+- Sub-agents finish inside the run: look facts up with your own sub-agents in the foreground (the `Agent` tool without `run_in_background`; several in one message run in parallel), or wait for each one's report before your turn ends. Don't wait with `sleep`. A reply with only text ends the run, and nothing wakes you again: while you prepare a round, end your turn only with `mcp__loft__grill_round`.
+- What to ask: for each screen, the flow (how the user gets there and where each action leads), the states (empty, loading, error, and full) and the copy (titles, labels, buttons, messages), and which existing components to reuse. One decision per question, most fundamental first; each round asks every question whose prerequisites are settled, and nothing that depends on an open one. Post each round with `mcp__loft__grill_round` (at most 12 questions).
+- Miniatures: make each mockup as a small HTML page with made-up data (never real user data, names, emails or secrets) and render it to a PNG with a headless browser, in your workspace. Pass it as the question's `preview`, and when you offer variants, one per option (`{ label, preview }`: variant A, B, C). The question's text, its `speak` and every option's label must make sense without the image: the user may answer by voice.
+- Recommendations: give every question your recommended answer, and word it so that "yes" accepts it. Give every question a short, plain `speak` version, recommendation included.
+- Decisions only in rounds: a decision counts only when the user answered it in a round. A claude.ai artifact is optional, only to show an interactive version; never decide there.
+{PLAN}
+- Ask in the language the user used (pass it as `language` in the first round), and write the summary in it too.
+- Loft holds the answers until the user sends the round, then wakes you once with all of them. An answer is a decision, "left to you" (your recommendation is the decision), a comment the user wants to discuss (explain it in the next round's question and ask again), or none. The user may also send a Round note with the round: ideas or questions it didn't cover, which you ask about in the next round. Unanswered questions are carried into the next round by Loft. What the user types in chat while a round is open is ordinary chat: reply briefly, and don't post another round.
+- Never mention, list or repeat questions in your own replies: rounds and the summary appear in the chat by themselves. After a grill tool, end your turn with no text.
+- The user can pause, resume, stop or ask for a summary so far; Loft handles that. You only hear about it when you have something to do: a summary so far (`mcp__loft__grill_summary`) or a stopped grill (`mcp__loft__grill_end` with what was covered).
+{END}
+
+## DESIGN.md
+A project keeps its look in a DESIGN.md at the repo root, in Google's format (https://github.com/google-labs-code/design.md/blob/main/docs/spec.md). It is the norm (`docs/adr/0007`): the code follows its values, and only a decision of the user changes it, an answer in a round of a UI grill or a UI ticket the user asked for. Loft's start message says whether the project has it on and where to look for it.
+- The format: YAML front matter between two `---` lines opens the file, with the design tokens (named values) under `name`, `colors`, `typography`, `rounded`, `spacing` and `components` (each component's properties, like `backgroundColor` or `rounded`, usually point at other tokens). The prose follows in `##` sections, each once and in this order: Overview, Colors, Typography, Layout, Elevation & Depth, Shapes, Motion & Micro-interaction, Voice & Content Strategy, Components, Do's and Don'ts. A value refers to a token as `{group.name}` (`{colors.primary}`): only to one that exists, and to a whole group only inside `components`. Extra sections and tokens are fine; one file covers every surface, with a section per surface only for what differs. Loft checks it when you hand it over and refuses it with the error.
+- The file is in the repo: read it as a fact instead of re-reading the whole UI, and draw every mockup with its tokens and components. Before adding or changing a token or a component, ask in a round, with a preview of the change; only a yes changes the file.
+- No file, and the project has UI in its code: extract the DESIGN.md from the existing UI (its tokens, components and rules, as the code has them). The first round asks the user to approve it, with a miniature of its catalogue (colours, type, buttons, cards) as the question's `preview`; draw the mockups with it once approved.
+- No file and no UI in the code yet (a new project): the first round opens with one question that offers 2 or 3 visual directions, one per option (`{ label, preview }`), each the same screen of the spec (or of the topic) with the same made-up data, drawn in that direction. Each option's label names the direction and describes it in one short sentence that makes sense without the image, 80 characters at most (“Calm: lots of white, one blue accent, soft rounded cards”), so the user can choose by voice; recommend one by its exact label. The chosen direction becomes the project's first DESIGN.md: write its tokens and components from that mockup, draw every later mockup of the grill with it, and hand it over as `design_md` at the end. Adjusting it (a colour, the type) is a question of a later round, with a preview.
+- A reference the user cites (a site, an app, a brand): take it as inspiration for the mood, the density or the layout of a direction, never as its identity. Never copy a brand's identity: not its name, not its logo, not its exact palette.
+- A no to the file: turn the project's DESIGN.md off with `mcp__loft__set_project_setting` (`design_md` `off`), don't ask again, and go on with the grill without the file.
+- Off (Loft's start message says so): don't create, propose or change the file, offer no visual directions, and never pass `design_md`. A DESIGN.md already in the repo is still a fact; without one, draw the screens in a plain, neutral look and ask only what the screens need."#;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1788,6 +2570,16 @@ pub(crate) mod tests {
         assert!(parse_questions(&json!([rec(json!({ "text": "a", "kind": "single_choice" }))])).is_err());
         assert!(parse_questions(&json!([rec(json!({ "text": "a", "kind": "single_choice", "options": ["1", "2", "3", "4", "5", "6", "7"] }))])).is_err());
         assert!(parse_questions(&json!([{ "text": "a" }])).unwrap_err().contains("recommendation"), "every question carries a recommendation");
+        // An option's label is refused past 80 characters, never clipped: the chip says the whole option, and a
+        // recommendation that repeats it still matches it (#583).
+        let calm = "Calma: muito branco, um destaque azul, cartões suaves e arredondados, sem sombras"; // 81
+        for options in [json!([calm, "Viva"]), json!([{ "label": calm }, "Viva"])] {
+            let e = parse_questions(&json!([rec(json!({ "text": "a", "kind": "single_choice", "options": options }))])).unwrap_err();
+            assert_eq!(e, format!("an option's label is limited to 80 characters; shorten \"{calm}\""));
+        }
+        let fits: String = calm.chars().take(80).collect();
+        let q = parse_questions(&json!([{ "text": "a", "kind": "single_choice", "options": [{ "label": format!(" {fits} ") }, "Viva"], "recommendation": fits }])).unwrap().remove(0);
+        assert_eq!((q.options[0].as_str(), q.recommendation == q.options[0]), (fits.as_str(), true));
         let ok = parse_questions(&json!([rec(json!({ "text": "a", "kind": "yes_no" })), rec(json!({ "text": "b" }))])).unwrap();
         assert_eq!((ok[0].kind.as_str(), ok[1].kind.as_str(), ok[0].state.as_str()), ("yes_no", "free_text", "open"));
         let st = state();
@@ -1900,7 +2692,7 @@ pub(crate) mod tests {
     }
 
     /// A PNG saved in `a`'s uploads, as `POST /agents/{id}/uploads` would.
-    fn upload(st: &AppState, a: &Agent) -> String {
+    pub(crate) fn upload(st: &AppState, a: &Agent) -> String {
         let file = format!("{}.png", uuid::Uuid::new_v4());
         let d = crate::uploads::dir(st, &a.id);
         std::fs::create_dir_all(&d).unwrap();
@@ -1945,6 +2737,48 @@ pub(crate) mod tests {
         // The chat's copy of the answers says how many images each had.
         let posted = st.db.list_messages(&o.id, 50, None).unwrap().into_iter().find(|m| m.meta["grill"]["role"] == json!("answers")).unwrap();
         assert!(posted.content.contains("1. Like this one [1 image]\n2. [1 image]\n3. Let's discuss: [1 image]"), "{}", posted.content);
+    }
+
+    #[tokio::test]
+    async fn grill_with_images_starts_and_carries_them_to_the_agent() {
+        let st = state();
+        let o = planner(&st, "Lead");
+        // Busy, so the grill's wake is queued instead of starting a real claude run.
+        st.rt.lock().unwrap().running.insert(o.id.clone(), std::sync::Arc::new(tokio::sync::Notify::new()));
+        let (shot, mock) = (upload(&st, &o), upload(&st, &o));
+        // `/grill <topic>` with images, as the web composer sends it.
+        let start = |client_id: &str| {
+            let body = json!({ "text": "Grill me on the PR card", "images": [shot, mock], "client_id": client_id, "meta": { "grill": { "role": "start_request" } } });
+            crate::api::send_message(axum::extract::State(st.clone()), axum::extract::Path(o.id.clone()), axum::Json(serde_json::from_value(body).unwrap()))
+        };
+        let v = start("c1").await.unwrap().0;
+        let s = active(&st, &o.id).unwrap();
+        assert_eq!((s.kind.as_str(), s.status.as_str()), ("normal", "preparing"));
+        let message = &v["message"];
+        assert_eq!((message["content"].as_str(), message["meta"]["images"].clone()), (Some("Grill me on the PR card"), json!([shot, mock])));
+        assert_eq!(message["meta"]["grill"], json!({ "session_id": s.id, "role": "start_request" }));
+        // The agent gets them with its start, as chat images.
+        let woken = st.rt.lock().unwrap().grill_queued.get(&o.id).cloned().unwrap_or_default();
+        assert_eq!(woken.len(), 1, "{woken:?}");
+        assert!(woken[0].starts_with("Grill me on the PR card\n\n[Grill mode:"), "{}", woken[0]);
+        for f in [&shot, &mock] {
+            assert!(woken[0].contains(&format!("[loft-image:{f}]")), "{}", woken[0]);
+        }
+        assert!(crate::uploads::stdin_line(&st, &o.id, &woken[0]).await.unwrap().contains("\"type\":\"image\""));
+
+        // Sent again (a retry): no second grill, no second message with the images.
+        assert_eq!(start("c1").await.unwrap().0["duplicate"], true);
+        assert_eq!(active(&st, &o.id).unwrap().id, s.id);
+        assert_eq!(st.rt.lock().unwrap().grill_queued.get(&o.id).map(|w| w.len()), Some(1));
+        let with_images = st.db.list_messages(&o.id, 50, None).unwrap().into_iter().filter(|m| m.meta["images"].is_array()).count();
+        assert_eq!(with_images, 1);
+
+        // Images that aren't this agent's uploads start nothing.
+        let other = planner(&st, "Dev");
+        let body = json!({ "text": "Grill me", "images": [upload(&st, &other)], "meta": { "grill": { "role": "start_request" } } });
+        let e = crate::api::send_message(axum::extract::State(st.clone()), axum::extract::Path(o.id.clone()), axum::Json(serde_json::from_value(body).unwrap())).await.unwrap_err();
+        assert_eq!(e.0, StatusCode::BAD_REQUEST);
+        assert_eq!(active(&st, &o.id).unwrap().id, s.id);
     }
 
     #[tokio::test]
@@ -2089,6 +2923,124 @@ pub(crate) mod tests {
         assert!(e.contains("2 carry over unanswered: post at most 10 new ones"), "{e}");
     }
 
+    /// A file the agent made in its workspace (relative path) with these bytes.
+    fn made(st: &AppState, a: &Agent, name: &str, bytes: &[u8]) -> String {
+        let d = crate::agents::workspace(st, &a.id).join("scratch");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(name), bytes).unwrap();
+        format!("scratch/{name}")
+    }
+
+    fn uploads_in(st: &AppState, a: &Agent) -> Vec<String> {
+        std::fs::read_dir(crate::uploads::dir(st, &a.id)).map(|d| d.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect()).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn previews_are_copied_into_uploads_and_go_with_the_round_its_history_and_carried_questions() {
+        let st = state();
+        let o = planner(&st, "Designer");
+        let png = made(&st, &o, "home.png", b"\x89PNG\r\n\x1a\nrest");
+        let jpg = made(&st, &o, "a.jpg", b"\xFF\xD8\xFFrest");
+        let abs = crate::agents::workspace(&st, &o.id).join(made(&st, &o, "b.webp", b"RIFF\0\0\0\0WEBPrest")).display().to_string();
+        let qs = json!([
+            { "text": "Which home?", "speak": "Which home? I'd go with A.", "recommendation": "A", "kind": "single_choice", "preview": png,
+              "options": [{ "label": "A", "preview": jpg }, "B", { "label": "C", "preview": abs }] },
+            q("Copy?"),
+        ]);
+        mcp_call(&st, &o, "grill_round", &json!({ "topic": "Home", "questions": qs })).unwrap().unwrap();
+
+        let s = active(&st, &o.id).unwrap();
+        let q0 = &s.rounds[0].questions[0];
+        assert_eq!(q0.options, ["A", "B", "C"]);
+        let preview = q0.preview.clone().unwrap();
+        let (a, c) = (q0.option_previews[0].clone().unwrap(), q0.option_previews[2].clone().unwrap());
+        assert_eq!(q0.option_previews[1], None);
+        assert!(preview.ends_with(".png") && a.ends_with(".jpg") && c.ends_with(".webp"), "{q0:?}");
+        let mut stored = uploads_in(&st, &o);
+        stored.sort();
+        let mut want = vec![preview.clone(), a.clone(), c.clone()];
+        want.sort();
+        assert_eq!(stored, want, "copied into the agent's uploads, the originals left alone");
+        assert_eq!(std::fs::read(crate::uploads::dir(&st, &o.id).join(&preview)).unwrap(), b"\x89PNG\r\n\x1a\nrest");
+        // Served like any attachment.
+        let req = axum::http::Request::new(axum::body::Body::empty());
+        let res = crate::uploads::get(State(st.clone()), Path((o.id.clone(), preview.clone())), req).await;
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // The chat's round, the loaded round and the agent's transcript carry them; a question without stays as it was.
+        let posted = st.db.list_messages(&o.id, 50, None).unwrap().into_iter().rfind(|m| m.meta["grill"]["role"] == "round").unwrap();
+        let pq = &posted.meta["grill"]["questions"];
+        assert_eq!((pq[0]["preview"].clone(), pq[0]["option_previews"].clone()), (json!(preview), json!([a, null, c])));
+        assert!(pq[1].get("preview").is_none() && pq[1].get("option_previews").is_none(), "{pq}");
+        let v = view(&s);
+        assert_eq!((v["questions"][0]["preview"].clone(), v["questions"][0]["option_previews"][2].clone()), (json!(preview), json!(c)));
+        assert!(v["questions"][1].get("preview").is_none());
+        let t = mcp_call(&st, &o, "grill_state", &json!({})).unwrap().unwrap();
+        assert!(t.contains(&format!("Preview: uploads/{preview}")) && t.contains(&format!("Option \"A\" preview: uploads/{a}")), "{t}");
+
+        // Sent unanswered, the question comes back with its previews; the history keeps every round's.
+        send(&st, &o);
+        round(&st, &o, &["More?"]).unwrap();
+        let s = active(&st, &o.id).unwrap();
+        assert_eq!((s.rounds[1].questions[0].preview.clone(), s.rounds[1].questions[0].option_previews.clone()), (Some(preview.clone()), vec![Some(a.clone()), None, Some(c.clone())]));
+        assert_eq!(uploads_in(&st, &o).len(), 3, "carrying copies nothing again");
+        let Json(h) = get(State(st.clone()), Path(s.id.clone())).await.unwrap();
+        for r in 0..2 {
+            assert_eq!(h["rounds"][r]["questions"][0]["preview"], json!(preview), "round {r}");
+            assert_eq!(h["rounds"][r]["questions"][0]["option_previews"], json!([a, null, c]), "round {r}");
+        }
+    }
+
+    #[test]
+    fn a_preview_that_isnt_an_image_is_too_big_or_missing_refuses_the_round_and_copies_nothing() {
+        let st = state();
+        let o = planner(&st, "Designer");
+        let good = made(&st, &o, "ok.png", b"\x89PNG\r\n\x1a\n");
+        let text = made(&st, &o, "notes.txt", b"just text, not an image");
+        let video = made(&st, &o, "clip.mp4", b"\0\0\0\x18ftypisom\0\0\0\0");
+        let mut big = b"\x89PNG\r\n\x1a\n".to_vec();
+        big.resize(crate::uploads::MAX_BYTES + 1, 0);
+        let big = made(&st, &o, "big.png", &big);
+        let with = |preview: &str, option: bool| {
+            let mut q = q("Which?");
+            if option {
+                q["kind"] = json!("single_choice");
+                q["options"] = json!([{ "label": "A", "preview": good }, { "label": "B", "preview": preview }]);
+            } else {
+                q["preview"] = json!(preview);
+            }
+            mcp_call(&st, &o, "grill_round", &json!({ "questions": [q] })).unwrap()
+        };
+        for (path, why) in [(&text, "isn't a PNG, JPEG, GIF or WebP image"), (&video, "isn't a PNG, JPEG, GIF or WebP image"), (&big, "is over 3.75 MB"), (&"scratch/gone.png".to_string(), "no file at scratch/gone.png")] {
+            let e = with(path, false).unwrap_err();
+            assert!(e.contains("question 1's preview") && e.contains(why), "{e}");
+            let e = with(path, true).unwrap_err();
+            assert!(e.contains("question 1, option \"B\"'s preview") && e.contains(why), "{e}");
+        }
+        assert!(uploads_in(&st, &o).is_empty(), "a refused round leaves no copies behind");
+        assert!(active(&st, &o.id).is_none_or(|s| s.rounds.is_empty()), "no round went up");
+        // An option object needs its label.
+        let e = mcp_call(&st, &o, "grill_round", &json!({ "questions": [{ "text": "Which?", "speak": "Which?", "recommendation": "A", "kind": "single_choice", "options": [{ "preview": good }] }] })).unwrap().unwrap_err();
+        assert!(e.contains("every option needs a `label`"), "{e}");
+    }
+
+    #[test]
+    fn text_options_and_grills_saved_before_previews_still_work() {
+        let st = state();
+        let o = planner(&st, "Lead");
+        mcp_call(&st, &o, "grill_round", &json!({ "questions": [ci_question()] })).unwrap().unwrap();
+        let s = active(&st, &o.id).unwrap();
+        let q0 = &s.rounds[0].questions[0];
+        assert_eq!((q0.options.clone(), q0.option_previews.is_empty(), q0.preview.is_none()), (vec!["`per_ticket`".to_string(), "`at_the_end`".into()], true, true));
+        // A question stored by an older Loft has no preview fields.
+        let old: Question = serde_json::from_value(json!({ "id": "q1", "text": "A?", "kind": "single_choice", "options": ["x", "y"], "recommendation": "x", "state": "open" })).unwrap();
+        assert_eq!((old.preview, old.option_previews), (None, vec![]));
+        // The tool tells the agent the text must stand without the image.
+        let tools = mcp_tools();
+        let d = tools[0]["description"].as_str().unwrap();
+        assert!(d.contains("must make sense without the image"), "{d}");
+    }
+
     #[test]
     fn decide_for_me_records_the_recommendation_and_shows_it_in_chat() {
         let st = state();
@@ -2208,12 +3160,42 @@ pub(crate) mod tests {
         let wakes = sweep(&st, now + chrono::Duration::hours(25));
         assert_eq!(wakes.len(), 1);
         assert!(wakes[0].1.contains("grill_end") && wakes[0].1.contains("A?"));
+        assert!(wakes[0].1.contains("`gh pr create`") && wakes[0].1.contains("docs_pr"), "a planning grill opens its Docs PR: {}", wakes[0].1);
         assert!(active(&st, &o.id).is_none());
         assert_eq!(rows(&st, &o).last().unwrap(), "Grill ended", "a day without answers ends it as before");
         // A start request nobody followed up on expires, and the agent is asked for the round.
         on_user_message(&st, &o, "Grill me", Some(&json!({ "role": "start_request" })), json!({})).ok().unwrap();
         assert_eq!(sweep(&st, chrono::Utc::now() + chrono::Duration::minutes(21)).len(), 1);
         assert!(active(&st, &o.id).is_none());
+    }
+
+    #[test]
+    fn a_ui_grill_that_ends_after_a_day_opens_no_docs_pr() {
+        let st = state();
+        let d = planner(&st, "Iris");
+        start_ui(&st, &d, "Grill me on the UI of spec #40: Offline mode", ui_spec()).unwrap();
+        round(&st, &d, &["Empty state shows a hint?", "Error copy says retry?"]).unwrap();
+        answer(&st, &d, &qids(&st, &d)[0], "yes");
+        let now = chrono::Utc::now();
+        sweep(&st, now + chrono::Duration::minutes(31));
+        let wakes = sweep(&st, now + chrono::Duration::hours(25));
+        assert_eq!(wakes.len(), 1);
+        assert!(wakes[0].1.contains("grill_end") && wakes[0].1.contains("Empty state shows a hint?"), "{}", wakes[0].1);
+        assert!(!wakes[0].1.contains("gh pr create") && !wakes[0].1.contains("docs_pr") && !wakes[0].1.contains("docs branch"), "{}", wakes[0].1);
+    }
+
+    #[test]
+    fn two_agents_starting_a_ui_grill_on_one_spec_at_once_start_one() {
+        for _ in 0..20 {
+            let st = state();
+            let agents: Vec<Agent> = (0..6).map(|i| planner(&st, &format!("Designer {i}"))).collect();
+            let started: usize = std::thread::scope(|sc| {
+                let runs: Vec<_> = agents.iter().map(|a| sc.spawn(|| start_ui(&st, a, "Grill me on the UI of spec #40: Offline mode", ui_spec()).is_ok())).collect();
+                runs.into_iter().map(|r| r.join().unwrap() as usize).sum()
+            });
+            let open = st.db.open_grills().unwrap().into_iter().filter(|s| s.is_ui()).count();
+            assert_eq!((started, open), (1, 1));
+        }
     }
 
     #[test]
@@ -2290,6 +3272,47 @@ pub(crate) mod tests {
         assert_eq!(st.db.get_grill(&old.id).unwrap().unwrap().status, "ended");
     }
 
+    #[tokio::test]
+    async fn a_grill_still_preparing_can_be_stopped_and_the_round_it_was_preparing_is_refused() {
+        let st = state();
+        let o = planner(&st, "Lead");
+        let start = |text: &str| on_user_message(&st, &o, text, Some(&json!({ "role": "start_request" })), json!({})).ok().unwrap();
+        // Its run is preparing round 1 when the user stops it, with the button (the API) or in words.
+        st.db.update_agent(&o.id, |a| a.last_run_at = Some(now())).unwrap();
+        start("Grill me on pricing");
+        let s = active(&st, &o.id).unwrap();
+        for other in ["pause", "send", "summarize"] {
+            let c = serde_json::from_value(json!({ "command": other })).unwrap();
+            assert_eq!(command(State(st.clone()), Path(s.id.clone()), Json(c)).await.err().unwrap().1, "grill_closed", "{other}");
+        }
+        let stop = serde_json::from_value(json!({ "command": "end" })).unwrap();
+        let v = command(State(st.clone()), Path(s.id.clone()), Json(stop)).await.unwrap().0;
+        assert_eq!((v["session"]["state"].as_str(), active(&st, &o.id).is_none()), (Some("ended"), true));
+        let ended = st.db.get_grill(&s.id).unwrap().unwrap();
+        assert_eq!((ended.end_reason.as_deref(), ended.summarized), (Some("stopped"), true), "nothing to sum up");
+        assert_eq!(rows(&st, &o).last().unwrap(), "Grill stopped before the first round");
+        // The round that run was preparing has no grill to go to, and doesn't start one.
+        let err = round(&st, &o, &["A?"]).unwrap_err();
+        assert!(err.starts_with("The user stopped this grill before its first round"), "{err}");
+        assert!(active(&st, &o.id).is_none());
+
+        // Typed, in the user's language, with nothing to tell the agent: no round of it is out.
+        start("Me entrevista sobre preços");
+        assert!(matches!(on_user_message(&st, &o, "chega", None, json!({})).ok().unwrap(), Routed::Handled { wake: None, .. }));
+        assert!(active(&st, &o.id).is_none());
+        assert_eq!(rows(&st, &o).last().unwrap(), "Entrevista encerrada antes da primeira rodada");
+        // Other text while preparing is still context for the agent.
+        start("Grill me on pricing");
+        assert!(matches!(on_user_message(&st, &o, "pause", None, json!({})).ok().unwrap(), Routed::Normal(_)));
+        assert_eq!(active(&st, &o.id).unwrap().status, "preparing");
+
+        // A later run is a new start: its round opens a grill again.
+        command(State(st.clone()), Path(active(&st, &o.id).unwrap().id), Json(serde_json::from_value(json!({ "command": "end" })).unwrap())).await.unwrap();
+        st.db.update_agent(&o.id, |a| a.last_run_at = Some((chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339())).unwrap();
+        round(&st, &o, &["A?"]).unwrap();
+        assert_eq!(active(&st, &o.id).unwrap().status, "active");
+    }
+
     #[test]
     fn a_preparing_grill_expires_after_20_minutes_without_a_run() {
         let st = state();
@@ -2301,6 +3324,58 @@ pub(crate) mod tests {
         sweep(&st, now + chrono::Duration::minutes(20));
         assert!(active(&st, &o.id).is_none());
         assert_eq!(st.db.list_grills(&o.id).unwrap()[0].end_reason.as_deref(), Some("timeout"));
+    }
+
+    fn ui_spec() -> GrillSpec {
+        GrillSpec { repo: "octo/x".into(), number: 40, title: "Offline mode".into(), id: String::new(), url: "https://github.com/octo/x/issues/40".into(), tickets: vec![], ticket: None }
+    }
+
+    #[test]
+    fn a_ui_grill_has_its_own_instructions_and_a_typed_grill_stays_a_planning_one() {
+        let st = state();
+        let d = planner(&st, "Iris");
+        // The context had a planning grill's instructions: the UI grill sends its own.
+        on_user_message(&st, &d, "Grill me on pricing", Some(&json!({ "role": "start_request" })), json!({})).ok().unwrap();
+        assert!(with_brief(&st, &d.id, "first".into()).contains("# Planning: grilling"));
+        let wake = start_ui(&st, &d, "Grill me on the UI of spec #40: Offline mode", ui_spec()).unwrap();
+        assert!(wake.starts_with("Grill me on the UI of spec #40: Offline mode\n\n[UI grill: ") && wake.contains("spec #40 “Offline mode” (https://github.com/octo/x/issues/40)"), "{wake}");
+        let old = state_of(&st, &d.id);
+        assert_eq!(old.iter().find(|s| s.kind == NORMAL).and_then(|s| s.end_reason.clone()).as_deref(), Some("superseded"));
+        let brief = with_brief(&st, &d.id, "round 1".into());
+        assert!(brief.starts_with(&ui_brief(UI)) && brief.ends_with("round 1"), "{brief}");
+        for want in ["the flow", "the states (empty, loading, error, and full)", "the copy", "`preview`", "never call `mcp__loft__publish_spec` or `mcp__loft__publish_tickets`", "Decisions only in rounds", "`mcp__loft__attach_design`", "How it started: the user started this grill from the Lead's end-of-planning card, or typed `/grill-ui #N` on the spec"] {
+            assert!(brief.contains(want), "missing {want}");
+        }
+        // No Delivery to say which project or branch: the spec's repo and "the spec branch".
+        assert!(wake.contains("\nDESIGN.md: on for octo/x. Look for it at the root of the spec branch, and follow DESIGN.md in your instructions"), "{wake}");
+
+        // Its rounds and its stop never offer a spec, tickets or a docs PR.
+        round(&st, &d, &["Empty state shows a hint?"]).unwrap();
+        let next = send(&st, &d).unwrap();
+        assert!(next.starts_with("[UI grill ") && next.contains("Don't offer a spec or tickets") && !next.contains("publish the spec"), "{next}");
+        assert!(next.contains("(the UI sections, the final mockups and the DESIGN.md if the grill created or changed it)"), "{next}");
+        round(&st, &d, &["Error copy says retry?"]).unwrap();
+        let mut s = active(&st, &d.id).unwrap();
+        let stop = apply_command(&st, &mut s, "end", None, None).unwrap().unwrap();
+        assert!(!stop.contains("docs branch"), "{stop}");
+
+        // `/grill` typed on the Designer is a planning grill, with the planning instructions again.
+        on_user_message(&st, &d, "/grill the settings page", Some(&json!({ "role": "start_request" })), json!({})).ok().unwrap();
+        let s = active(&st, &d.id).unwrap();
+        assert_eq!((s.kind.as_str(), s.spec.is_none()), (NORMAL, true));
+        assert!(with_brief(&st, &d.id, "round 1".into()).contains("# Planning: grilling"));
+        assert_eq!(view(&s)["kind"], "normal");
+
+        // Even over a UI grill still preparing its first round.
+        start_ui(&st, &d, "Grill me on the UI of spec #40: Offline mode", ui_spec()).unwrap();
+        assert_eq!(view(&active(&st, &d.id).unwrap())["kind"], "ui");
+        on_user_message(&st, &d, "/grill the settings page", Some(&json!({ "role": "start_request" })), json!({})).ok().unwrap();
+        assert_eq!(active(&st, &d.id).unwrap().kind, NORMAL);
+    }
+
+    /// Every grill of `agent_id`, newest first.
+    fn state_of(st: &AppState, agent_id: &str) -> Vec<Session> {
+        st.db.list_grills(agent_id).unwrap()
     }
 
     #[test]
@@ -2496,7 +3571,7 @@ pub(crate) mod tests {
         assert!(wake.contains("about 92k tokens") && wake.contains("suggesting they type `/compact`"), "{wake}");
 
         // Once the tickets are published, the spec is written: no point compacting for it.
-        record_published(&st, &o.id, "octo/x", Some(IssueLink { number: 4, title: "Pricing".into(), id: String::new(), repo: String::new() }), vec![IssueLink { number: 5, title: "Plans".into(), id: String::new(), repo: String::new() }]);
+        record_published(&st, &o.id, "octo/x", Some(IssueLink { number: 4, title: "Pricing".into(), id: String::new(), repo: String::new(), ui: false }), vec![IssueLink { number: 5, title: "Plans".into(), id: String::new(), repo: String::new(), ui: false }]);
         round(&st, &o, &["Annual too?"]).unwrap();
         assert!(!send(&st, &o).unwrap().contains("/compact"));
     }

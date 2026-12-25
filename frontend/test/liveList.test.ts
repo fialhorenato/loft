@@ -118,6 +118,16 @@ test("a failed load says so, and the next ask tries again", async () => {
   assert.deepEqual(l.store.get(), { items: [{ id: "a", v: 1 }], failed: null });
 });
 
+test("trying again after a failed load clears the error while it loads", async () => {
+  const l = list();
+  l.store.ensure();
+  await l.fail();
+  l.store.reload();
+  assert.deepEqual(l.store.get(), { items: null, failed: null }, "loading again: back to waiting, not the old error");
+  await l.fail();
+  assert.deepEqual(l.store.get(), { items: null, failed: "down" });
+});
+
 test("a first load that failed loads again when the stream opens", async () => {
   const l = list();
   l.store.ensure();

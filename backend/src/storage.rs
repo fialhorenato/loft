@@ -246,13 +246,13 @@ fn safe_destination(new: &Path, root: &Path, projects_dir: &Path) -> Result<(), 
     }
     // Links anywhere above count: the real path decides.
     let real = key.canonical().map_err(|e| format!("couldn't resolve {}: {e}", key.display()))?;
-    if real.starts_with(root.canonical().unwrap_or_else(|_| root.to_path_buf())) {
+    if crate::sys::within(&real, &root.canonical().unwrap_or_else(|_| root.to_path_buf())) {
         return Err(format!("{} is inside Loft's checkout", real.display()));
     }
     let real_of = |p: &Path| p.canonical().unwrap_or_else(|_| p.to_path_buf());
     let projects_dir = real_of(projects_dir);
     let home = dirs::home_dir().map(|h| real_of(&h));
-    if real.starts_with(&projects_dir) && !home.is_some_and(|h| h.starts_with(&projects_dir)) {
+    if crate::sys::within(&real, &projects_dir) && !home.is_some_and(|h| crate::sys::within(&h, &projects_dir)) {
         return Err(format!("{} is inside the projects folder", real.display()));
     }
     // A home folder kept in git (dotfiles) is fine: GIT_CEILING_DIRECTORIES stops agents' git below it.
@@ -266,7 +266,7 @@ fn safe_destination(new: &Path, root: &Path, projects_dir: &Path) -> Result<(), 
 /// Loft uses, and nowhere else, whatever its folders are named (the old `<checkout>/agent-local-storage` included).
 /// Nothing is when `storage` isn't a full path.
 pub fn holds_in(folder: &Path, storage: &Path) -> bool {
-    storage.is_absolute() && folder.starts_with(storage)
+    storage.is_absolute() && crate::sys::within(folder, storage)
 }
 
 /// Replaces `from` with `to` in `file` when it holds it. False when it couldn't.
@@ -566,7 +566,7 @@ mod tests {
             let changes = crate::kill_guard::checkout_changes(command, &missing, &[]);
             assert!(!changes.is_empty(), "{command}: the guard still sees the change");
             let storage = missing.parent().unwrap().parent().unwrap();
-            assert!(changes.iter().all(|c| crate::kill_guard::in_agent_storage(&c.folder, storage) && !c.folder.starts_with(&root)), "{command}: {changes:?}");
+            assert!(changes.iter().all(|c| crate::storage::holds_in(&c.folder, storage) && !c.folder.starts_with(&root)), "{command}: {changes:?}");
         }
         // Where the workspaces used to be, git there (with no ceiling, as through `sh -c`) changed the user's checkout.
         let old = root.join(NAME).join("agent-1/loft");
@@ -583,6 +583,22 @@ mod tests {
         // Once: the next start uses the new folder and changes nothing.
         assert_eq!(o.migrate(), o.new_dir());
         o.assert_moved();
+    }
+
+    /// A destination Windows keeps in its `\\?\` form (a part ends in a dot) inside a checkout or projects folder it
+    /// reads plain is still inside it.
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_destination_inside_the_checkout_or_the_projects_folder_is_refused() {
+        let t = crate::sys::canonical(crate::testdir::for_this_test("verbatim")).unwrap();
+        let (root, projects) = (t.join("checkout"), t.join("dev"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&projects).unwrap();
+        let under = |base: &Path| PathBuf::from(format!(r"\\?\{}\x.\loft\key\{NAME}", base.display()));
+        let e = safe_destination(&under(&root), &root, &projects).unwrap_err();
+        assert!(e.contains("inside Loft's checkout"), "{e}");
+        let e = safe_destination(&under(&projects), &root, &projects).unwrap_err();
+        assert!(e.contains("inside the projects folder"), "{e}");
     }
 
     #[cfg(unix)]

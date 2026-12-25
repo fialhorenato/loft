@@ -16,8 +16,29 @@ enum Target {
     Loft(String),
 }
 
-/// The tags `text` carries, as typed, in order and without repeats. A tag starts a word.
+/// `text` without what the user didn't write as their own: quoted lines (`> …`), code blocks and inline code are blanked.
+fn own_text(text: &str) -> String {
+    let mut fenced = false;
+    let lines = text.lines().map(|line| {
+        let t = line.trim_start();
+        // A fence opens on a line that starts with ``` (or ~~~) and doesn't close it on the same line.
+        if (t.starts_with("```") || t.starts_with("~~~")) && (fenced || !t[3..].contains(&t[..3])) {
+            fenced = !fenced;
+            return String::new();
+        }
+        if fenced || t.starts_with('>') {
+            return String::new();
+        }
+        let parts: Vec<&str> = line.split('`').collect();
+        // An odd part is inside a code span, unless it's the last one and its backtick is never closed.
+        parts.iter().enumerate().map(|(i, p)| if i % 2 == 1 && i + 1 < parts.len() { " " } else { p }).collect::<Vec<_>>().join(" ")
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// The tags `text` carries, as typed, in order and without repeats. A tag starts a word, outside quotes and code.
 fn parse(text: &str) -> Vec<(String, Target)> {
+    let text = &own_text(text);
     let mut out: Vec<(String, Target)> = vec![];
     for (i, _) in text.match_indices('#') {
         let before = &text[..i];
@@ -195,6 +216,14 @@ mod tests {
         assert!(nums("abc#12 #fff ## a/b/c#4 x#9 #12abc #12/x file.md#3 #3.5").is_empty(), "{:?}", nums("abc#12 #fff ## a/b/c#4 x#9 #12abc #12/x file.md#3 #3.5"));
     }
 
+    #[test]
+    fn quotes_and_code_are_not_tagged() {
+        assert!(nums("> do #1 and #2 in parallel\n  > #3").is_empty());
+        assert!(nums("run `git show #4` then\n```\nfix #5\n```\n~~~\n#6\n~~~").is_empty());
+        assert_eq!(nums("```x``` see #5\nand #6"), ["#5", "#6"], "a one-line ``` span closes on its line");
+        assert_eq!(nums("> #1 and #2\nok, start with #180 (`#7`), not #9`"), ["#180", "#9"], "an unclosed backtick isn't code");
+    }
+
     #[tokio::test]
     async fn known_tags_reach_the_agents_prompt_and_unknown_ones_stay_text() {
         use crate::tasks::tests::{agent, busy, state};
@@ -246,6 +275,24 @@ mod tests {
         let got = resolve(&st, &a, text);
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(got[0]["tag"], "#500");
+    }
+
+    #[test]
+    fn a_quoted_issue_is_not_tagged_but_the_users_own_is() {
+        use crate::tasks::tests::{agent, state};
+        let st = state();
+        let mut a = agent(&st, "Worker");
+        a.project = "loft".into();
+        st.db.save_agent(&a).unwrap();
+        for n in [1, 2, 180] {
+            let (mut t, _) = crate::tasks::create(&st, &json!({ "title": format!("Issue {n}"), "project": "loft" }), "user").unwrap();
+            t.github = Some(crate::db::GithubLink { repo: "octo/loft".into(), number: n, url: "u".into(), state: "closed".into(), ..Default::default() });
+            st.db.save_task(&t).unwrap();
+        }
+        let got = resolve(&st, &a, "> Then #1 and #2 in parallel.\nYes, but `#2` waits for #180.");
+        let tags: Vec<&str> = got.iter().map(|t| t["tag"].as_str().unwrap()).collect();
+        assert_eq!(tags, ["#180"]);
+        assert!(!block(&json!(got)).contains("#1 "), "no Tagged line for a quoted #1");
     }
 
     #[tokio::test]

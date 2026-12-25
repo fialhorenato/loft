@@ -109,11 +109,12 @@ struct VoiceStatusView: View {
         let failed = status == .failed && index == 0
         return VStack(spacing: 6) {
             ZStack {
-                Circle().fill(failed ? Theme.failure : done ? Theme.accent : active ? Theme.working.opacity(0.25) : Color.secondary.opacity(0.15))
+                Circle().fill(failed ? Theme.failure : done ? Theme.working : active ? Theme.working.opacity(0.25) : Color.secondary.opacity(0.15))
                 if failed {
                     Image(systemName: "xmark").font(.callout.weight(.bold)).foregroundStyle(.white)
                 } else if done {
-                    Image(systemName: "checkmark").font(.callout.weight(.bold)).foregroundStyle(Theme.onAccent)
+                    // Done is the mint `good`, not the accent (#945); a dark check reads on it in both modes.
+                    Image(systemName: "checkmark").font(.callout.weight(.bold)).foregroundStyle(.black)
                 } else if active && status == .speaking {
                     Image(systemName: "waveform").font(.callout.weight(.bold)).foregroundStyle(Theme.working)
                         .symbolEffect(.variableColor.iterative, isActive: !TestMode.noAnimations)

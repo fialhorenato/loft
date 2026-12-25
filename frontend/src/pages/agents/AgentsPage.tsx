@@ -7,17 +7,20 @@ import { useServerEvents, type ServerEvent } from "../../lib/events";
 import { cx, fmtNum } from "../../lib/format";
 import { relTime } from "../../lib/time";
 import { contextWarns, listedContext } from "../../lib/context";
-import { groupByTeam, projectsOf, teamOf } from "../../lib/team";
+import { groupByTeam, lastOfTeam, projectsOf, teamOf } from "../../lib/team";
 import { ProjectHeader, useCollapsed } from "../../components/ProjectGroup";
 import { Sticker } from "../../components/Sticker";
 import { RunTimer } from "../../components/RunTimer";
 import { Chat } from "./Chat";
+import { AgentCounts } from "./AgentCounts";
 import { Inspector } from "./Inspector";
 import { InterviewView } from "./InterviewView";
 import { NewAgentDialog } from "./NewAgentDialog";
+import { ImportAgentDialog } from "./ImportAgentDialog";
 import { statusOf } from "./Status";
 import { saveLastAgent, selectedAgent } from "../../lib/lastAgent";
 import { saveRecent } from "../../lib/shortcuts";
+import { interviewOpen } from "../../lib/interview";
 import { Tip } from "../../components/HoverTip";
 import { groupUnread, shouldMarkRead, showsUnreadDot } from "../../lib/unread";
 
@@ -37,8 +40,8 @@ const onVisibilityChange = (cb: () => void) => {
 export default function AgentsPage() {
   const { id: routeId } = useParams();
   const navigate = useNavigate();
-  // `/agents/:id/interview`: the open interview full screen, in place of the chat.
-  const interview = useLocation().pathname.endsWith("/interview");
+  // `?interview=1`: the open interview in a modal over the chat, which stays mounted behind it.
+  const interview = interviewOpen(useLocation().search);
   const { items: agents, failed: agentsFailed } = useAgents();
   const [messages, setMessages] = useState<Message[]>([]);
   const permList = usePermissions().items;
@@ -46,6 +49,7 @@ export default function AgentsPage() {
   const prList = usePullRequests().items;
   const prs = useMemo(() => prList ?? [], [prList]);
   const [creating, setCreating] = useState(false);
+  const [importing, setImporting] = useState(false);
   const [grill, setGrill] = useState<GrillSession | null>(null);
   // Groups folded away in the roster, remembered per browser.
   const folded = useCollapsed(COLLAPSED_KEY);
@@ -170,6 +174,13 @@ export default function AgentsPage() {
   const teams = useMemo(() => groups.map((g) => g.team).filter(Boolean), [groups]);
   const projects = useMemo(() => [...new Set((agents ?? []).flatMap(projectsOf))].sort((a, b) => a.localeCompare(b)), [agents]);
 
+  // A phone has no roster: its counts and the Live view link sit in a line under the chat header.
+  const phoneLine = (
+    <div className="border-b border-line bg-ink-950 px-4 py-[7px] md:hidden" data-testid="phone-agent-counts">
+      <AgentCounts total={agents?.length ?? 0} working={working} team={selected ? teamOf(selected) : undefined} phone />
+    </div>
+  );
+
   return (
     <div
       className={cx(
@@ -179,16 +190,16 @@ export default function AgentsPage() {
     >
       {/* roster */}
       <aside className="flex min-h-0 flex-col border-r border-line bg-ink-950 max-md:hidden">
-        <div className="flex items-center justify-between px-4 pb-3 pt-5">
-          <div>
-            <div className="eyebrow">Agents</div>
-            <div className="mt-1 font-mono text-[11px] text-fg-3">
-              {agents?.length ?? 0} total · <span className={working ? "text-accent" : ""}>{working} working</span>
-            </div>
+        <div className="px-4 pb-3 pt-5">
+          <div className="flex items-center justify-between">
+            <h1 className="text-[16px] font-medium tracking-[-0.01em] text-fg">Agents</h1>
+            <button className="btn-primary size-8 justify-center p-0" onClick={() => setCreating(true)} aria-label="New agent" title="New agent">
+              <Plus className="size-4" />
+            </button>
           </div>
-          <button className="btn-primary size-8 justify-center p-0" onClick={() => setCreating(true)} aria-label="New agent" title="New agent">
-            <Plus className="size-4" />
-          </button>
+          <div className="mt-1.5">
+            <AgentCounts total={agents?.length ?? 0} working={working} team={selected ? teamOf(selected) : undefined} />
+          </div>
         </div>
         <div className="min-h-0 flex-1 space-y-1 overflow-y-auto px-2 pb-4">
           {groups.map((g) => {
@@ -300,9 +311,12 @@ export default function AgentsPage() {
         {agentsFailed ? (
           <p className="p-6 text-[12.5px] text-bad">Couldn't load agents: {agentsFailed}</p>
         ) : agents && agents.length === 0 ? (
-          <Empty onCreate={() => setCreating(true)} />
-        ) : selected && interview ? (
-          <InterviewView agent={selected} session={grill} />
+          <div className="flex h-full flex-col">
+            {phoneLine}
+            <div className="min-h-0 flex-1">
+              <Empty onCreate={() => setCreating(true)} />
+            </div>
+          </div>
         ) : selected ? (
           <Chat
             agent={selected}
@@ -312,23 +326,33 @@ export default function AgentsPage() {
             perms={permMap}
             prs={prs}
             grill={grill}
+            belowHeader={phoneLine}
             headerActions={
-              <Tip name={inspectorOpen ? "Hide agent settings" : "Show agent settings"}>
-                <button
-                  className="btn-ghost"
-                  onClick={toggleInspector}
-                  aria-expanded={inspectorOpen}
-                  aria-controls="inspector"
-                  aria-label={inspectorOpen ? "Hide agent settings" : "Show agent settings"}
-                >
-                  {inspectorOpen ? <PanelRightClose className="size-3.5" /> : <PanelRightOpen className="size-3.5" />}
-                </button>
-              </Tip>
+              <>
+                {/* A phone has no roster, and with it no New agent: it lives here instead. */}
+                <Tip name="New agent" className="md:hidden">
+                  <button className="btn-primary hit-44 size-8 justify-center p-0" onClick={() => setCreating(true)} aria-label="New agent">
+                    <Plus className="size-4" />
+                  </button>
+                </Tip>
+                <Tip name={inspectorOpen ? "Hide agent settings" : "Show agent settings"}>
+                  <button
+                    className="btn-ghost hit-44"
+                    onClick={toggleInspector}
+                    aria-expanded={inspectorOpen}
+                    aria-controls="inspector"
+                    aria-label={inspectorOpen ? "Hide agent settings" : "Show agent settings"}
+                  >
+                    {inspectorOpen ? <PanelRightClose className="size-3.5" /> : <PanelRightOpen className="size-3.5" />}
+                  </button>
+                </Tip>
+              </>
             }
           />
         ) : (
           <div className="skeleton m-6 h-40 rounded-2xl" />
         )}
+        {selected && interview && <InterviewView agent={selected} session={grill} />}
       </section>
 
       {/* inspector; below xl a drawer over the chat, closed by the backdrop or Esc */}
@@ -351,15 +375,32 @@ export default function AgentsPage() {
       >
         {/* Fixed width so the content is clipped, not reflowed, while the column animates. */}
         <div className="h-full w-[380px] max-xl:w-full">
-          {selected && <Inspector key={selected.id} agent={selected} groups={teams} projects={projects} perms={agentPerms} onCleared={() => setMessages([])} />}
+          {selected && <Inspector key={selected.id} agent={selected} groups={teams} projects={projects} perms={agentPerms} lastOfTeam={lastOfTeam(selected, agents ?? [])} onCleared={() => setMessages([])} />}
         </div>
       </aside>
 
+      {importing && (
+        <ImportAgentDialog
+          agents={agents ?? []}
+          groups={teams}
+          projects={projects}
+          onClose={() => setImporting(false)}
+          onCreated={(a) => {
+            setImporting(false);
+            agentsList.set((as) => (as.some((x) => x.id === a.id) ? as : [...as, a]));
+            navigate(`/agents/${a.id}`);
+          }}
+        />
+      )}
       {creating && (
         <NewAgentDialog
           groups={teams}
           projects={projects}
           onClose={() => setCreating(false)}
+          onImport={() => {
+            setCreating(false);
+            setImporting(true);
+          }}
           onCreated={(a) => {
             setCreating(false);
             agentsList.set((as) => (as.some((x) => x.id === a.id) ? as : [...as, a]));

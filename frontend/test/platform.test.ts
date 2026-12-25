@@ -76,7 +76,7 @@ test("g m goes to the Simulator only where the server offers it", () => {
   const off = offered(linux, OTHER_BUILD).simulator;
   assert.deepEqual(shortcutAction(key("m"), { combos, typing: false, afterG: true, simulator: on }), { type: "go", path: "/simulator" });
   assert.equal(shortcutAction(key("m"), { combos, typing: false, afterG: true, simulator: off }), null);
-  assert.deepEqual(shortcutAction(key("r"), { combos, typing: false, afterG: true, simulator: off }), { type: "go", path: "/repos" });
+  assert.deepEqual(shortcutAction(key("r"), { combos, typing: false, afterG: true, simulator: off }), { type: "go", path: "/projects" });
 });
 
 test("the shortcut list names the Simulator only where it's offered", () => {
@@ -86,7 +86,6 @@ test("the shortcut list names the Simulator only where it's offered", () => {
 });
 
 test("the build tells the page whether it was built on a Mac", async () => {
-  const { readFile } = await import("node:fs/promises");
-  const config = await readFile(new URL("../vite.config.ts", import.meta.url), "utf8");
-  assert.match(config, /__LOFT_BUILT_ON_MAC__: JSON\.stringify\(process\.platform === "darwin"\)/);
+  const { default: config } = await import("../vite.config.ts");
+  assert.equal(config.define?.__LOFT_BUILT_ON_MAC__, JSON.stringify(process.platform === "darwin"));
 });

@@ -8,6 +8,7 @@ export type ServerEvent =
   | { type: "message"; message: Message }
   | { type: "permission"; request: PermissionRequest }
   | { type: "memory"; agent_id: string }
+  | { type: "heartbeat"; agent_id: string }
   | { type: "pull_request"; pr: PullRequest }
   | { type: "update"; status: UpdateStatus }
   | { type: "system"; system: SystemReading }

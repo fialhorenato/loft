@@ -375,33 +375,26 @@ fi
 set_voice() { # true|false
   awk -v v="$1" 'BEGIN{d=0} !d && sub(/\{/, "{ \"voice\": " v ",") {d=1} {print}' "$SETTINGS" > "$SETTINGS.new" && mv "$SETTINGS.new" "$SETTINGS"
 }
-# What the tools weigh, measured: Debian's cmake + build-essential + libclang-dev is about 850 MB installed; Fedora's
-# cmake + gcc-c++ + clang-devel a 287 MB download; on Windows CMake's installer is 38 MB and LLVM's official x64 package 860 MB.
-voice_size() {
-  if [ "${WINDOWS:-0}" = 1 ]; then echo "about 900 MB to download"
-  elif command -v apt-get >/dev/null; then echo "about 850 MB"
-  elif command -v dnf >/dev/null; then echo "about 290 MB to download"
-  else echo "a few hundred MB"; fi
-}
-# Runs what's missing, or only shows it: the install commands may ask for sudo, so the user says whether setup.sh runs them.
+# Runs the install command (scripts/voice-feature.sh has the packages) when a tool is missing, or only shows it: it may
+# ask for sudo, so the user says whether setup.sh runs it.
 install_voice_tools() {
-  local t cmds=() c; t=$(voice_tools)
-  [[ $t = *cmake=1* ]] || cmds+=("$(pkg cmake Kitware.CMake)")
-  [[ $t = *libclang=1* ]] || cmds+=("$(pkg libclang-dev LLVM.LLVM)")
+  local t c; t=$(voice_tools)
   # On Windows the C++ compiler is the Build Tools checked above.
-  if [ "${WINDOWS:-0}" != 1 ] && ! command -v c++ >/dev/null && ! command -v g++ >/dev/null && ! command -v clang++ >/dev/null; then cmds+=("$(pkg build-essential)"); fi
-  [ ${#cmds[@]} -gt 0 ] || return 0
-  for c in "${cmds[@]}"; do tip "$c"; done
-  if [[ $(ask "Run these now? (they may ask for your password) [Y/n]" y) =~ ^[Nn] ]]; then return 1; fi
-  for c in "${cmds[@]}"; do eval "$c" || return 1; done
+  if [[ $t = *cmake=1*libclang=1* ]] && { [ "${WINDOWS:-0}" = 1 ] || command -v c++ >/dev/null || command -v g++ >/dev/null || command -v clang++ >/dev/null; }; then return 0; fi
+  c=$(voice_install)
+  tip "$c"
+  # Only a command is offered to run; on another Linux it's a sentence for the user.
+  [[ $c = sudo* || $c = winget* ]] || return 1
+  if [[ $(ask "Run this now? (it may ask for your password) [Y/n]" y) =~ ^[Nn] ]]; then return 1; fi
+  eval "$c"
 }
 if [ "$MACOS" = 0 ]; then
   section "Voice"
-  if grep -Eq '"voice"[[:space:]]*:[[:space:]]*true' "$SETTINGS" 2>/dev/null; then ok "Voice is on"
+  if voice_wanted; then ok "Voice is on"
   elif grep -Eq '"voice"' "$SETTINGS" 2>/dev/null; then ok "Voice is off ${D}(Settings → Voice on this machine turns it on)${N}"
   elif [ -t 0 ] && [[ $(ask "Install voice? It lets you talk to your agents, on this machine. It needs CMake and LLVM ($(voice_size)) [y/N]" n) =~ ^[Yy] ]]; then
     if install_voice_tools; then set_voice true; ok "voice tools installed ${D}(Windows: open a new terminal if the build can't find them)${N}"
-    else set_voice false; warn "voice tools not installed"; tip "Run the commands above yourself, then turn voice on in Settings → Voice on this machine"; fi
+    else set_voice false; warn "voice tools not installed"; tip "Install them yourself, then turn voice on in Settings → Voice on this machine"; fi
   else
     set_voice false; ok "voice off ${D}(add it later: Settings → Voice on this machine)${N}"
   fi

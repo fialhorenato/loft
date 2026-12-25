@@ -22,6 +22,17 @@ final class WorkflowWarningTests: XCTestCase {
         XCTAssertEqual(NeedsYouSection.build([warn]).map(\.id), [warn.id], "the warning stays on its own")
     }
 
+    /// A push that changed workflows on a branch with no PR (#708) gets the same warning, on its own.
+    func testAPushWorkflowsItemWarnsAndOpensTheCommit() throws {
+        let i = try item(FixtureNeedsYou.pushWorkflows)
+        XCTAssertTrue(i.changesWorkflows)
+        XCTAssertFalse(i.isPullRequest)
+        XCTAssertEqual(i.workflowWarning, WorkflowWarning.pushText)
+        XCTAssertEqual(try item(FixtureNeedsYou.prWorkflows).workflowWarning, WorkflowWarning.text)
+        XCTAssertEqual(i.openAction?.target?.url, "https://github.com/octo/web/commit/9f1c2ab")
+        XCTAssertEqual(NeedsYouSection.build([i]).map(\.id), [i.id])
+    }
+
     func testThePRCardWarnsForAnOpenPRThatChangedWorkflows() throws {
         func pr(_ json: String) throws -> PullRequest {
             try JSONCoding.decoder.decode(PullRequest.self, from: Data("""

@@ -27,6 +27,18 @@ public enum GrillCommand: String, Codable, Hashable, CaseIterable {
     case send, skip, back, pause, resume, end, summarize, decide
 }
 
+/// An image on a grill question, shown as a thumbnail that opens full screen: an upload's name, and the label of the
+/// option it shows (nil for the question's own).
+public struct GrillPreview: Hashable {
+    public var file: String
+    public var option: String?
+
+    public init(file: String, option: String?) {
+        self.file = file
+        self.option = option
+    }
+}
+
 /// One question of a round. A round message carries the questions as posted; the session carries them with
 /// the user's answers so far.
 public struct GrillQuestion: Codable, Hashable, Identifiable {
@@ -42,6 +54,10 @@ public struct GrillQuestion: Codable, Hashable, Identifiable {
     public var speak: String?
     public var kind: GrillQuestionKind?
     public var options: [String]?
+    /// An image per option, in `options`' order: an upload's name, or nil. Older servers send none.
+    public var optionPreviews: [String?]?
+    /// An image shown with the question (an upload's name): a mockup or a diagram the agent made.
+    public var preview: String?
     /// The agent's proposed answer; "yes" accepts it.
     public var recommendation: String
     public var state: State
@@ -52,12 +68,15 @@ public struct GrillQuestion: Codable, Hashable, Identifiable {
     public var fromRound: Int?
 
     public init(id: String, text: String, speak: String? = nil, kind: GrillQuestionKind? = nil, options: [String]? = nil,
+         optionPreviews: [String?]? = nil, preview: String? = nil,
          recommendation: String, state: State = .open, answer: String? = nil, accepted: Bool = false, fromRound: Int? = nil) {
         self.id = id
         self.text = text
         self.speak = speak
         self.kind = kind
         self.options = options
+        self.optionPreviews = optionPreviews
+        self.preview = preview
         self.recommendation = recommendation
         self.state = state
         self.answer = answer
@@ -73,11 +92,26 @@ public struct GrillQuestion: Codable, Hashable, Identifiable {
         speak = try? c.decode(String.self, forKey: .speak)
         kind = (try? c.decode(String.self, forKey: .kind)).flatMap(GrillQuestionKind.init(rawValue:))
         options = try? c.decode([String].self, forKey: .options)
+        optionPreviews = try? c.decode([String?].self, forKey: .optionPreviews)
+        preview = (try? c.decode(String.self, forKey: .preview)).flatMap { $0.isEmpty ? nil : $0 }
         recommendation = (try? c.decode(String.self, forKey: .recommendation)) ?? ""
         state = (try? c.decode(String.self, forKey: .state)).flatMap(State.init(rawValue:)) ?? .open
         answer = try? c.decode(String.self, forKey: .answer)
         accepted = (try? c.decode(Bool.self, forKey: .accepted)) ?? false
         fromRound = try? c.decode(Int.self, forKey: .fromRound)
+    }
+
+    /// The preview of option `i`, if it has one.
+    public func optionPreview(_ i: Int) -> String? {
+        guard let p = optionPreviews, p.indices.contains(i), let f = p[i], !f.isEmpty else { return nil }
+        return f
+    }
+
+    /// Every preview of the question, the question's own first, then the options' in their order. `option` is the
+    /// option's label, nil for the question's own.
+    public var previews: [GrillPreview] {
+        (preview.map { [GrillPreview(file: $0, option: nil)] } ?? [])
+            + (options ?? []).enumerated().compactMap { i, o in optionPreview(i).map { GrillPreview(file: $0, option: o) } }
     }
 
     /// What is read aloud: the question in its short form, then the recommendation that "yes" accepts. The
@@ -98,6 +132,8 @@ public struct EndCard: Codable, Hashable {
         public var number: Int
         public var title: String
         public var url: URL
+        /// A UI ticket.
+        public var ui: Bool? = nil
 
         /// A plan kept in Loft links its issues as `/issues/<id>` (or the old `/tasks/<id>`): the Loft issue to open in the app. Nil for a GitHub link.
         public var loftTaskId: String? {
@@ -111,6 +147,14 @@ public struct EndCard: Codable, Hashable {
         /// When the server sent it to `loft` (RFC 3339), from this phone, another one or the web; nil until then.
         public var sentAt: String?
     }
+    /// A spec with UI tickets, when the team has a Designer: the Designer and the message that starts its UI grill.
+    public struct UIGrill: Codable, Hashable {
+        public var agentId: String
+        public var agentName: String
+        public var message: String
+        /// When the server started it (RFC 3339), from this phone, another one or the web; nil until then.
+        public var sentAt: String? = nil
+    }
     /// The spec's Delivery, for "Start delivery"; `started` once it started: who got which ticket.
     public struct Delivery: Codable, Hashable {
         public struct Started: Codable, Hashable {
@@ -120,6 +164,16 @@ public struct EndCard: Codable, Hashable {
             public var agentId: String
             public var agentName: String
             public var at: String
+            /// Started with only UI tickets waiting for the design (`ticket` is then 0); nil otherwise, or from an older backend.
+            public var design: [String]? = nil
+
+            /// The card's started line, like the web's EndCard: who waits for the design, the Lead handing out the
+            /// tickets, or the first ticket and its agent.
+            public func label(local: Bool) -> String {
+                if let design, !design.isEmpty { return "Delivery started · \(IssueDelivery.DesignWait.waiting(design, started: true))" }
+                if ticket == 0 { return "Delivery started · \(agentName) hands out the tickets" }
+                return "Delivery started · \(local ? "“\(title ?? "")”" : "#\(ticket)") with \(agentName)"
+            }
         }
         public var repo: String
         public var spec: Int
@@ -135,20 +189,30 @@ public struct EndCard: Codable, Hashable {
         public var spec: Issue?
         public var tickets: [Issue]
         public var delivery: Delivery? = nil
+        public var uiGrill: UIGrill? = nil
     }
     public var repo: String
     public var spec: Issue?
     public var tickets: [Issue]
     /// Left in the composer after Clear context; empty for a spec with a Delivery.
     public var nextMessage: String
-    /// "dev", "code_reviewer", "qa", "security".
+    /// "dev", "code_reviewer", "qa", "security", and "designer" for a spec with UI tickets.
     public var missingRoles: [String]
     public var setup: Setup?
     public var delivery: Delivery? = nil
     public var more: [Spec]? = nil
+    public var uiGrill: UIGrill? = nil
+    /// "ui" for the end of a UI grill: its spec, its UI tickets and the spec's Start delivery, with no team check.
+    public var kind: String? = nil
+
+    /// "UI grill done" or "Planning done", with the repo when the card has one spec.
+    public var heading: String {
+        let what = kind == "ui" ? "UI grill done" : "Planning done"
+        return specs.count == 1 ? "\(what) · \(repo.isEmpty ? "Loft" : repo)" : what
+    }
 
     /// Every spec the grill published, the top-level one first.
-    public var specs: [Spec] { [Spec(repo: repo, spec: spec, tickets: tickets, delivery: delivery)] + (more ?? []) }
+    public var specs: [Spec] { [Spec(repo: repo, spec: spec, tickets: tickets, delivery: delivery, uiGrill: uiGrill)] + (more ?? []) }
 
     /// The team check as a suggestion: a missing role never stops a Delivery (the planning agent builds when there
     /// is no Dev, and a missing reviewer is skipped), so say that, then which agents would help. Empty for a full team.
@@ -159,6 +223,7 @@ public struct EndCard: Codable, Hashable {
             has("dev") ? "a Dev to build them" : nil,
             reviewers.isEmpty ? nil : reviewers.joined(separator: " and ") + " agent to have each ticket reviewed",
             has("code_reviewer") ? "a Code reviewer for the spec PR" : nil,
+            has("designer") ? "a Designer to grill you on the screens of the UI tickets" : nil,
         ].compactMap { $0 }
         guard let last = parts.popLast() else { return "" }
         let works = has("dev") ? "Delivery works with this agent building the tickets." : "Delivery works with this team."

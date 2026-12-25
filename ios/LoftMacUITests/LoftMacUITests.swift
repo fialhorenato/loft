@@ -85,27 +85,6 @@ final class LoftMacUITests: MacUITestCase {
         shot("Multi-line sent")
     }
 
-    /// #668: a queued message shows Queued · Cancel; Cancel turns it into Cancelled · Copy to box, and Copy to box puts
-    /// it back in the composer.
-    func testCancelAQueuedMessageThenCopyItToTheBox() {
-        launch(["-ui-testing", "-no-ai", "-fixture-queued"])
-        let list = app.scrollViews["agentsList"]
-        XCTAssertTrue(list.waitForExistence(timeout: 10))
-        list.buttons["agentRow-Orchestrator"].click()
-        let cancel = app.buttons["cancelQueued"]
-        XCTAssertTrue(cancel.waitForExistence(timeout: 5), "the queued message offers Cancel")
-        let copies = app.buttons.matching(identifier: "copyToBox")
-        XCTAssertEqual(copies.count, 1, "only the already cancelled message offers Copy to box")
-        shot("Queued")
-        cancel.click()
-        XCTAssertTrue(cancel.waitForNonExistence(timeout: 5), "Cancel goes once it's cancelled")
-        XCTAssertEqual(copies.count, 2, "the cancelled message offers Copy to box")
-        shot("Cancelled")
-        copies.element(boundBy: 1).click()
-        let field = app.textFields["composerField"]
-        XCTAssertEqual(field.value as? String, "Also add a dark mode toggle to the settings screen.")
-    }
-
     /// #468: a click on each sidebar item shows its section, ⌘1–⌘6 go to each, and the arrow keys move between them.
     func testSidebarClicksOpenEachSection() {
         launch(["-ui-testing", "-no-ai"])
@@ -147,53 +126,6 @@ final class LoftMacUITests: MacUITestCase {
         let composer = app.textFields["composerField"]
         XCTAssertTrue(composer.waitForExistence(timeout: 5))
         XCTAssertEqual(composer.placeholderValue, "Message QA Agent", "the agent's chat opens")
-    }
-
-    /// #659: "Start focus" opens the length popover with the last length highlighted; ↓ moves, Esc closes. It never
-    /// starts a session, which would hide the apps on this Mac.
-    func testStartFocusOpensTheLengthPopover() {
-        launch(["-ui-testing", "-no-ai", "-focusMinutes", "50"])
-        let start = card("startFocus")
-        XCTAssertTrue(start.waitForExistence(timeout: 10))
-        start.click()
-        XCTAssertTrue(card("length-25").waitForExistence(timeout: 5), "the popover opens")
-        XCTAssertTrue(card("length-90").exists)
-        XCTAssertTrue(card("customLength").exists)
-        XCTAssertTrue(card("length-50").isSelected, "the last length is highlighted")
-        shot("Focus length popover")
-        app.typeKey(.downArrow, modifierFlags: [])
-        XCTAssertTrue(card("length-90").isSelected, "↓ moves the highlight")
-        app.typeKey(.escape, modifierFlags: [])
-        XCTAssertTrue(card("length-25").waitForNonExistence(timeout: 5), "Esc closes it")
-        XCTAssertFalse(card("focusCountdown").exists, "no session started")
-        // Focus for… (⌥⇧⌘F) with the sidebar collapsed shows the sidebar and the same popover.
-        app.toolbars.buttons["Hide Sidebar"].click()
-        XCTAssertTrue(start.waitForNonExistence(timeout: 5))
-        app.typeKey("f", modifierFlags: [.command, .shift, .option])
-        XCTAssertTrue(card("length-25").waitForExistence(timeout: 5), "Focus for… opens the popover")
-        XCTAssertTrue(start.exists, "under the sidebar, shown again")
-        app.typeKey(.escape, modifierFlags: [])
-    }
-
-    /// #659: a custom last length starts in the Custom field. Hovering a preset doesn't move the highlight (so Return
-    /// can't start it), and ↑ leaves the field.
-    func testTheCustomFieldKeepsTheKeyboardUntilUp() {
-        launch(["-ui-testing", "-no-ai", "-focusMinutes", "37"])
-        let start = card("startFocus")
-        XCTAssertTrue(start.waitForExistence(timeout: 10))
-        start.click()
-        let field = app.textFields["customLength"]
-        XCTAssertTrue(field.waitForExistence(timeout: 5))
-        XCTAssertEqual(field.value as? String, "37")
-        XCTAssertTrue(card("length-25").exists)
-        card("length-25").hover()
-        XCTAssertFalse(card("length-25").isSelected, "hover doesn't take the highlight")
-        XCTAssertTrue(field.hasKeyboardFocus, "the field keeps the keyboard")
-        app.typeKey(.upArrow, modifierFlags: [])
-        XCTAssertTrue(card("length-90").isSelected, "↑ leaves Custom for 90")
-        XCTAssertFalse(field.hasKeyboardFocus)
-        app.typeKey(.escape, modifierFlags: [])
-        XCTAssertTrue(card("length-25").waitForNonExistence(timeout: 5))
     }
 }
 

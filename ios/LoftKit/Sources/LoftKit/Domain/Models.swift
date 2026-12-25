@@ -10,6 +10,19 @@ public struct AgentLoop: Codable, Hashable {
     public var nextAt: Date
 }
 
+/// A wake the agent set itself with `schedule_wake`; `enabled` false when the user turned it off.
+public struct AgentWake: Codable, Hashable, Identifiable {
+    public var id: String
+    public var at: Date
+    public var enabled: Bool? = nil
+}
+
+/// The smart heartbeat's part the iPhone uses: the probe and watch commands the user allowed for the agent, which
+/// run again without asking.
+public struct AgentHeartbeat: Codable, Hashable {
+    public var approvedCommands: [String]? = nil
+}
+
 /// A prompt Loft sends once, or at each due time of a repeat (`every`: "day" or "weekday" at `time`).
 public struct AgentSchedule: Codable, Hashable, Identifiable {
     public var id: String
@@ -17,14 +30,6 @@ public struct AgentSchedule: Codable, Hashable, Identifiable {
     public var every: String? = nil
     public var time: String? = nil
     public var nextAt: Date
-
-    /// "Every weekday 8:00 AM" or "Once", the time in the user's locale; short enough for one line.
-    public var repeatLabel: String { repeatLabel() }
-
-    func repeatLabel(locale: Locale = .current) -> String {
-        guard let every else { return "Once" }
-        return ["Every", every, Self.clock(time ?? "", locale: locale)].filter { !$0.isEmpty }.joined(separator: " ")
-    }
 
     /// The schedule's row: "Every weekday · next Mon Nov 16 8:00 AM". The repeat's time is left out when it is the
     /// next run's time, which is the usual case, so the row fits on one line.
@@ -93,6 +98,8 @@ public struct Agent: Codable, Identifiable, Hashable {
     public var waitingSince: Date? = nil
     /// Typed messages waiting for its current run to end, which Cancel can take back (nil from older servers).
     public var queuedMessages: [Int64]? = nil
+    /// The queued messages held for Loft's restart into a built update: no run takes them before it (nil from older servers).
+    public var heldMessages: [Int64]? = nil
     /// The Claude Code Session its next run resumes; nil after Clear (and from older servers).
     public var sessionId: String? = nil
     /// Fresh context for each Delivery ticket: "off", "above_80k" … "above_200k" or "always" (nil from older servers).
@@ -110,6 +117,9 @@ public struct Agent: Codable, Identifiable, Hashable {
     /// Its running `/loop`, and its `/schedule` entries (older servers send neither).
     public var loop: AgentLoop? = nil
     public var schedules: [AgentSchedule]? = nil
+    /// Wakes it set itself, soonest first, and its heartbeat's allowed commands (older servers send neither).
+    public var wakes: [AgentWake]? = nil
+    public var heartbeat: AgentHeartbeat? = nil
 
     /// Leads its team; it wears a captain hat.
     public var isLead: Bool { role == "lead" }
@@ -251,13 +261,23 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
     public var source: String
     public var toolName: String
     public var input: JSONValue?
+    /// Loft's sentence for what's asked (set_group, create_agent, set_schedule), or all of a `request` in the agent's words.
     public var reason: String?
+    /// The agent's own words under Loft's sentence; missing or empty when it gave none.
+    public var said: String? = nil
+    /// Loft's title when the tool name wouldn't say what's asked ("Dev wants to watch a command"); nil otherwise.
+    public var title: String? = nil
     public var rule: String?
     /// pending | allowed_once | allowed_always | denied | expired
     public var status: String
     public var createdAt: Date
 
     public var isPending: Bool { status == "pending" }
+
+    /// The approval card's title: Loft's own when it has one (a watch, a heartbeat probe), else who asks and how.
+    public func cardTitle(agentName: String?) -> String {
+        title ?? "\(agentName ?? "An agent") \(isQuestions ? "has questions for you" : "needs approval")"
+    }
 
     /// An agent's multiple-choice questions: answered in the web chat, where the options show; here only skipped.
     public var isQuestions: Bool { source == "questions" }
@@ -268,8 +288,59 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
     /// Whether Always allow can save something. A Kill's rule is only ever one Loft made for a program it can
     /// name (the backend checks it), so an empty rule means none.
     public var canAlwaysAllow: Bool {
-        // A change to the user's checkout is only ever allowed once.
-        toolName != "Checkout" && (toolName != "Kill" || !(rule ?? "").isEmpty)
+        // A change to the user's checkout, and a new heartbeat probe or watch command, are only ever allowed once.
+        toolName != "Checkout" && toolName != "Probe" && (toolName != "Kill" || !(rule ?? "").isEmpty)
+    }
+
+    /// A new heartbeat probe or watch command: allowing it is remembered for the agent, so its button says Allow, not
+    /// Allow once (and it's no saved rule, so not Always allow either).
+    public var remembersAllow: Bool { toolName == "Probe" && source == "prompt" }
+
+    /// A probe or watch command the user allowed: its card stays in the chat as Allowed (not "Allowed once": it's
+    /// remembered for the agent until removed from its Allowed commands).
+    public var isRememberedAllow: Bool { remembersAllow && (status == "allowed_once" || status == "allowed_always") }
+
+    /// Whether an allowed probe or watch command still runs without asking: only while it's in the agent's Allowed
+    /// commands (the user can remove it, turning its probe or watch off drops it, and only the newest 50 are kept).
+    public func isStillAllowed(by agent: Agent) -> Bool {
+        guard isRememberedAllow, let cmd = input?["command"]?.stringValue else { return false }
+        return agent.heartbeat?.approvedCommands?.contains(cmd) == true
+    }
+
+    /// The card's title once decided: "Dev watches a command", not "wants to".
+    public func decidedTitle(agentName: String?) -> String {
+        cardTitle(agentName: agentName)
+            .replacingOccurrences(of: " wants to watch a command", with: " watches a command")
+            .replacingOccurrences(of: " wants to add a heartbeat probe", with: " runs a heartbeat probe")
+    }
+
+    /// A new heartbeat probe or watch command, shown in full as `$ command` so you see exactly what will run; nil for
+    /// anything else.
+    public var probeCommand: String? {
+        guard toolName == "Probe", let cmd = input?["command"]?.stringValue else { return nil }
+        return "$ \(cmd)"
+    }
+
+    /// What the approval card shows above Allow, whole and never cut, since what is approved is what can be seen: a
+    /// probe's `$ command`, a command, the whole file path or URL, the permission asked, or else all of the input as JSON.
+    public var approvalText: String {
+        if let probeCommand { return probeCommand }
+        if asksQuestions { return summary }
+        if let cmd = input?["command"]?.stringValue { return "\(toolName): \(cmd)" }
+        if let path = input?["file_path"]?.stringValue { return "\(toolName): \(path)" }
+        if let url = input?["url"]?.stringValue { return "\(toolName): \(url)" }
+        if let perm = input?["permission"]?.stringValue { return "Grant \(perm)" }
+        let e = JSONEncoder()
+        e.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        guard let input, input != .null, input != .object([:]), let d = try? e.encode(input), let s = String(data: d, encoding: .utf8) else { return toolName }
+        return "\(toolName): \(s)"
+    }
+
+    /// A kill's processes as Loft listed them ("4242 (Reviewer's: …), 77 (Loft: …)"), shown under its command; nil for
+    /// anything else.
+    public var killProcesses: String? {
+        guard toolName == "Kill", let p = input?["processes"]?.stringValue, !p.isEmpty else { return nil }
+        return p
     }
 
     /// The whole request as text, for the explainer: the command, the file, the URL, or the input as JSON.
@@ -419,6 +490,7 @@ public struct PullRequest: Codable, Identifiable, Hashable {
 /// The workflow-change warning (`pr_workflows` items, and PRs with `changes_workflows`).
 public enum WorkflowWarning {
     public static let text = "This PR changes CI workflows or actions, which run with your repo's secrets."
+    public static let pushText = "This push changes CI workflows or actions, which run with your repo's secrets."
 }
 
 public struct ServerInfo: Codable, Hashable {

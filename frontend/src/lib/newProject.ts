@@ -1,5 +1,5 @@
-// The New project dialog on Repos: its name rules (the backend's `new_project::fix_name` and `name_problem`),
-// which Lead plans it, what Create may do, and its Draft.
+// The New project dialog on Projects: its name rules (the backend's `new_project::fix_name` and `name_problem`),
+// who plans it, what Create may do, and its Draft.
 
 /** The name as typed, fixed as you type: lower case, and anything GitHub's repo names don't allow (spaces
  * included) becomes one `-`. While typing, a trailing `-` stays so `on ` can become `on-call`. */
@@ -40,10 +40,17 @@ type Lead = { id: string; name: string; group?: string; role?: string };
 /** The Leads, in team order (as the agent list comes). */
 export const leadsOf = <T extends Lead>(agents: T[]): T[] => agents.filter((a) => a.role === "lead");
 
-/** Who plans it by default: the Lead the user talked to last, otherwise the first Lead in team order. */
-export function defaultLead(leads: Lead[], lastAgent: string | null): string | null {
-  return leads.find((l) => l.id === lastAgent)?.id ?? leads[0]?.id ?? null;
+/** Loft's own agent (the backend's `setup::LOFT_ID`): the default planner, which sets up a new team for the project. */
+export const GUIDE_ID = "loft";
+
+/** "Who plans it", in order: Loft first (the default), then each Lead with its group. Loft alone with no Lead. */
+export function planners(agents: Lead[]): { id: string; label: string }[] {
+  const leads = leadsOf(agents).map((l) => ({ id: l.id, label: l.group?.trim() ? `${l.name} · ${l.group.trim()}` : l.name }));
+  return [{ id: GUIDE_ID, label: "Loft (sets up a new team)" }, ...leads];
 }
+
+/** Whether Create starts a grill after the folder is made: only for a Lead. Loft's agent gets a set-up message instead. */
+export const shouldGrill = (plannerId: string): boolean => plannerId !== GUIDE_ID;
 
 /** The server's answer for a name as you type (`GET /api/projects/check`). */
 export type NameCheck = { name: string; path: string; problem: { kind: "invalid" | "taken"; message: string } | null };
@@ -88,7 +95,9 @@ export function createError(path: string, reason: string): string {
   const lower = r.toLowerCase();
   const todo = lower.includes("already exists")
     ? "Pick another name."
-    : lower.includes("no lead")
+    : lower.includes("isn't set up")
+      ? "Restart Loft, then try again."
+      : lower.includes("no lead")
       ? "Create a Lead, then come back."
       : lower.includes("failed to fetch") || lower.includes("network")
         ? "Check that Loft is running, then try again."

@@ -1,15 +1,20 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
+import { cx } from "../lib/format";
 
 /** A Settings section: the title and description, an action on the right, one error line and a skeleton while it loads.
- *  Linking to `/settings#<id>` scrolls to it once it has loaded, and again while the cards above it grow for a few seconds. */
-export function SettingsCard({ id, title, description, action, error, loading, children }: {
+ *  Linking to `/settings#<id>` scrolls to it once it has loaded, and again while the cards above it grow for a few seconds.
+ *  `wide`: it may grow past its column at xl (`data-wide`, the column decides). */
+export function SettingsCard({ id, title, description, action, error, loading, wide, stackAction, children }: {
   id?: string;
   title: string;
   description?: ReactNode;
   action?: ReactNode;
   error?: string | null;
   loading?: boolean;
+  wide?: boolean;
+  /** Below `sm` the action drops to its own row under the title and description. */
+  stackAction?: boolean;
   children?: ReactNode;
 }) {
   const card = useRef<HTMLElement>(null);
@@ -26,10 +31,10 @@ export function SettingsCard({ id, title, description, action, error, loading, c
     };
   }, [id, loading]);
   return (
-    <section ref={card} id={id} className="panel scroll-mt-20 space-y-4 p-5">
-      <div className="flex items-start gap-3">
+    <section ref={card} id={id} data-wide={wide || undefined} className="panel scroll-mt-20 space-y-4 p-5">
+      <div className={cx("flex items-start gap-3", stackAction && "max-sm:flex-col")}>
         <div className="min-w-0 flex-1">
-          <h2 className="text-[15px] font-medium tracking-tight">{title}</h2>
+          <h3 className="text-[16px] font-medium tracking-[-0.01em]">{title}</h3>
           {description && <p className="mt-1 text-[12.5px] text-fg-3">{description}</p>}
         </div>
         {action}

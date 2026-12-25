@@ -45,6 +45,12 @@ struct GrillRoundCard: View {
                         if !q.recommendation.isEmpty {
                             Text("Recommended: \(q.recommendation)").font(.footnote).foregroundStyle(.secondary).padding(.leading, 14)
                         }
+                        if !q.previews.isEmpty {
+                            FlowLayout(spacing: 6) {
+                                ForEach(q.previews, id: \.self) { GrillPreviewThumb(agentId: agent.id, preview: $0, size: .small) }
+                            }
+                            .padding(.leading, 14)
+                        }
                     }
                 }
             }
@@ -145,6 +151,7 @@ struct GrillQuestionCard: View {
                 Text("Still open from round \(r)").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             }
             CollapsibleText(text: "\(number). \(q.text)").font(.body.weight(.medium))
+            if let p = q.preview { GrillPreviewThumb(agentId: agent.id, preview: GrillPreview(file: p, option: nil), size: compact ? .small : .question) }
             if !q.recommendation.isEmpty { recommendation }
             if let o = q.options, !o.isEmpty { chips(o) }
             answerField
@@ -199,25 +206,47 @@ struct GrillQuestionCard: View {
         }
     }
 
+    /// The Talk screen keeps the card short so the conversation stays in view: small thumbnails, beside the chips.
+    private var compact: Bool { choose != nil }
+
+    /// The options as chips; an option with a preview shows its thumbnail above its chip (beside it on the Talk
+    /// screen), and tapping the thumbnail opens it full screen while tapping the chip still answers with it.
     private func chips(_ options: [String]) -> some View {
         let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(FlowLayout(spacing: 8))
         return layout {
-            ForEach(options, id: \.self) { c in
-                Button { if let choose { choose(c) } else { draft = c } } label: {
-                    Text(c)
-                        .font(.subheadline)
-                        .multilineTextAlignment(.leading)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .frame(minHeight: 44)
-                        .frame(maxWidth: typeSize.isAccessibilitySize ? .infinity : nil, alignment: .leading)
-                        .background(Theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            ForEach(Array(options.enumerated()), id: \.offset) { i, c in
+                if let p = q.optionPreview(i), compact {
+                    HStack(spacing: 6) {
+                        GrillPreviewThumb(agentId: agent.id, preview: GrillPreview(file: p, option: c), size: .small)
+                        chip(c)
+                    }
+                } else if let p = q.optionPreview(i) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        GrillPreviewThumb(agentId: agent.id, preview: GrillPreview(file: p, option: c), size: .option)
+                        chip(c, width: typeSize.isAccessibilitySize ? nil : GrillPreviewThumb.Size.option.width)
+                    }
+                } else {
+                    chip(c)
                 }
-                .buttonStyle(.plain)
-                .accessibilityHint(choose == nil ? "Puts this answer in the field" : "Answers with this")
-                .accessibilityIdentifier("grillChoice-\(c)")
             }
         }
+    }
+
+    private func chip(_ c: String, width: CGFloat? = nil) -> some View {
+        Button { if let choose { choose(c) } else { draft = c } } label: {
+            Text(c)
+                .font(.subheadline)
+                .multilineTextAlignment(.leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(minHeight: 44)
+                .frame(width: width, alignment: .leading)
+                .frame(maxWidth: typeSize.isAccessibilitySize ? .infinity : nil, alignment: .leading)
+                .background(Theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(choose == nil ? "Puts this answer in the field" : "Answers with this")
+        .accessibilityIdentifier("grillChoice-\(c)")
     }
 
     /// Your own answer, saved as a decision (Return) or as a comment to discuss. At accessibility text sizes the icons
@@ -312,6 +341,48 @@ struct GrillQuestionCard: View {
         Task {
             do { try await f() } catch { self.error = APIError.from(error) }
             busy = false
+        }
+    }
+}
+
+/// A grill preview (a mockup or diagram the agent made) as a thumbnail, fitted whole; tapping it opens it full screen.
+struct GrillPreviewThumb: View {
+    enum Size {
+        /// The question's own, across the card; an option's, above its chip; a past round's, small.
+        case question, option, small
+
+        var width: CGFloat? { self == .question ? nil : self == .option ? 132 : 72 }
+        var height: CGFloat { self == .question ? 150 : self == .option ? 99 : 54 }
+    }
+
+    @Environment(LoftStore.self) private var store
+    let agentId: String
+    let preview: GrillPreview
+    let size: Size
+    @State private var full = false
+
+    var body: some View {
+        if let url = store.uploadURL(agentId: agentId, file: preview.file) {
+            Button { full = true } label: {
+                AsyncImage(url: url) { phase in
+                    switch phase {
+                    case .success(let image): image.resizable().scaledToFit()
+                    case .failure: Image(systemName: "photo").font(.title3).foregroundStyle(.secondary)
+                    default: ProgressView()
+                    }
+                }
+                .frame(width: size.width, height: size.height)
+                .frame(maxWidth: size == .question ? .infinity : nil)
+                .background(Theme.card)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay { RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Theme.accent.opacity(0.15), lineWidth: 1) }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(preview.option.map { "Preview of \($0)" } ?? "Preview")
+            .accessibilityHint("Opens it full screen")
+            .accessibilityIdentifier(preview.option.map { "grillOptionPreview-\($0)" } ?? "grillPreview")
+            .fullScreenCover(isPresented: $full) { FullScreenPhoto(url: url, title: preview.option) }
         }
     }
 }
@@ -534,11 +605,11 @@ struct EndCardView: View {
         let specs = card.specs
         let todo = specs.compactMap(\.delivery).filter { $0.started == nil }
         VStack(alignment: .leading, spacing: 10) {
-            Text(specs.count == 1 ? "Planning done · \(card.repo.isEmpty ? "Loft" : card.repo)" : "Planning done")
+            Text(card.heading)
                 .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             ForEach(Array(specs.enumerated()), id: \.offset) { i, spec in
                 if i > 0 { Divider() }
-                EndCardSpecView(message: message, spec: spec, showRepo: specs.count > 1, busy: startingAll || startingOne, startingOne: $startingOne,
+                EndCardSpecView(message: message, spec: spec, entry: i, showRepo: specs.count > 1, busy: startingAll || startingOne, startingOne: $startingOne,
                                 failure: spec.delivery.flatMap { failed[$0.key] }, teamNote: specs.count == 1 && card.setup != nil ? card.teamNote : nil)
             }
             // Several specs: what follows is for the whole card, so it doesn't read as part of the last spec, and
@@ -647,12 +718,15 @@ private struct EndCardTeamNote: View {
     }
 }
 
-/// One spec on the end card: its tickets and its own Start delivery, then who has it or why it didn't start.
+/// One spec on the end card: its tickets and its own Start delivery, then who has it or why it didn't start, and, with
+/// UI tickets and a Designer in the team, its UI grill.
 private struct EndCardSpecView: View {
     @Environment(LoftStore.self) private var store
     @Environment(Router.self) private var router
     let message: ChatMessage
     let spec: EndCard.Spec
+    /// Its place on the card: 0 the top one, then `more`'s.
+    let entry: Int
     /// Several specs: each names its repo.
     let showRepo: Bool
     /// Start all or another spec's Start delivery is running.
@@ -670,10 +744,22 @@ private struct EndCardSpecView: View {
     @State private var declinedGit = false
     /// Start delivery was tapped while its tickets wait on another spec: the warning shows in its place.
     @State private var warn = false
+    @State private var startingGrill = false
+    @State private var grillError: String?
+
+    /// While its Delivery hasn't started, the card follows the Deliveries list (a UI grill that starts or ends changes it).
+    @State private var watching = false
 
     /// What the spec's tickets wait on in another spec, from the Deliveries list.
     private var waits: [WaitsOn] {
         spec.delivery.flatMap { store.deliverySummaries["\($0.repo)#\($0.spec)"]?.waitsOn } ?? []
+    }
+
+    /// The spec's UI grill while it runs: Start delivery waits for it. A plan kept in Loft is listed by its issue, so
+    /// it's found by repo and number.
+    private var hold: IssueDelivery.UIGrillRunning? {
+        guard let d = spec.delivery, d.started == nil else { return nil }
+        return store.deliverySummaries.values.first { $0.repo == d.repo && $0.spec == d.spec }?.uiGrillHold
     }
 
     var body: some View {
@@ -686,9 +772,7 @@ private struct EndCardSpecView: View {
             if let teamNote { EndCardTeamNote(text: teamNote) }
             if let d = spec.delivery {
                 if let s = d.started {
-                    Label(s.ticket == 0 ? "Delivery started · \(s.agentName) hands out the tickets"
-                          : "Delivery started · \(d.local == true ? "“\(s.title ?? "")”" : "#\(s.ticket)") with \(s.agentName)",
-                          systemImage: "play.circle")
+                    Label(s.label(local: d.local == true), systemImage: "play.circle")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("endCardStarted")
@@ -705,8 +789,17 @@ private struct EndCardSpecView: View {
                     }
                     .buttonStyle(.accent)
                     .font(.footnote)
-                    .disabled(starting || busy)
+                    .disabled(starting || busy || hold != nil)
                     .accessibilityIdentifier("endCardStart")
+                    if let hold {
+                        Button { router.open(.chat(agentId: hold.agentId)) } label: {
+                            Label(hold.label, systemImage: "paintpalette")
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.footnote)
+                        .accessibilityHint(hold.why)
+                        .accessibilityIdentifier("endCardUIGrillHold")
+                    }
                     if let why = startError ?? failure {
                         Text("Not started: \(why)").font(.caption2).foregroundStyle(.red).accessibilityIdentifier("endCardNotStarted")
                     }
@@ -715,9 +808,43 @@ private struct EndCardSpecView: View {
                     }
                 }
             }
+            // While it runs, the line under Start delivery links to the Designer's chat already.
+            if let g = spec.uiGrill, hold == nil {
+                if g.sentAt != nil {
+                    Button { router.open(.chat(agentId: g.agentId)) } label: {
+                        Label("UI grill started · open \(g.agentName)'s chat", systemImage: "paintpalette")
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.footnote)
+                    .accessibilityIdentifier("endCardUIGrillStarted")
+                } else {
+                    Button { startGrill() } label: {
+                        Label {
+                            Text(startingGrill ? "Starting…" : "UI grill")
+                        } icon: {
+                            if startingGrill { ProgressView().controlSize(.mini) } else { Image(systemName: "paintpalette") }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .font(.footnote)
+                    .disabled(startingGrill || busy)
+                    .accessibilityIdentifier("endCardUIGrill")
+                    if let grillError {
+                        Text("Not started: \(grillError)").font(.caption2).foregroundStyle(.red)
+                    }
+                }
+            }
         }
-        // Reads what its tickets wait on before Start delivery is tapped.
-        .onAppear { if spec.delivery.map({ $0.started == nil }) == true { store.loadDeliveries() } }
+        // Reads what its tickets wait on, and whether its UI grill runs, before Start delivery is tapped, and follows it.
+        .onAppear {
+            guard spec.delivery.map({ $0.started == nil }) == true, !watching else { return }
+            watching = true
+            store.deliveryWatchers += 1
+            store.loadDeliveries()
+        }
+        .onDisappear {
+            if watching { watching = false; store.deliveryWatchers -= 1 }
+        }
         .confirmationDialog(
             "Set up git?",
             isPresented: Binding(get: { askGitDir != nil }, set: { if !$0 { askGitDir = nil } }),
@@ -727,6 +854,20 @@ private struct EndCardSpecView: View {
             Button("Not now", role: .cancel) { declinedGit = true }
         } message: {
             Text("\(askGitDir ?? "") has no git yet. Loft runs git init, adds a .gitignore for .DS_Store and .remember/, and commits the folder as it is. Then the Delivery starts.")
+        }
+    }
+
+    /// Starts the Designer's UI grill once; the card comes back with `sentAt` and shows the link to its chat.
+    private func startGrill() {
+        startingGrill = true
+        grillError = nil
+        Task {
+            do {
+                try await store.startUIGrill(agentId: message.agentId, messageId: message.id, entry: entry)
+                // Start delivery now waits for it.
+                store.loadDeliveries()
+            } catch { grillError = error.localizedDescription }
+            startingGrill = false
         }
     }
 
@@ -759,5 +900,61 @@ private struct EndCardSpecView: View {
                 label
             }
         }
+    }
+}
+
+/// The line `/grill-ui` left in this chat: where the UI grill went, why it didn't start, or why it runs here, with the
+/// button asking lofty for a Designer. The server sends the setup once and returns the line with `sent_at`.
+struct UIGrillRouteLine: View {
+    @Environment(LoftStore.self) private var store
+    @Environment(Router.self) private var router
+    let message: ChatMessage
+    let route: UIGrillRoute
+    @State private var sending = false
+    @State private var error: String?
+
+    var body: some View {
+        let v = route.view
+        VStack(spacing: 6) {
+            Label(message.content, systemImage: v.warn ? "exclamationmark.triangle" : "info.circle")
+                .font(.footnote)
+                .foregroundStyle(v.warn ? AnyShapeStyle(Theme.attentionInk) : AnyShapeStyle(.secondary))
+                .multilineTextAlignment(.center)
+                .accessibilityIdentifier("uiGrillRoute")
+            if let link = v.link {
+                Button { router.open(.chat(agentId: link.agentId)) } label: {
+                    Label(link.label, systemImage: "paintpalette")
+                }
+                .buttonStyle(.borderless)
+                .font(.footnote)
+                .accessibilityIdentifier("uiGrillRouteLink")
+            }
+            if v.offer, let setup = route.setup {
+                Button {
+                    sending = true
+                    error = nil
+                    Task {
+                        do { try await store.sendTeamSetup(agentId: message.agentId, messageId: message.id) }
+                        catch { self.error = error.localizedDescription }
+                        sending = false
+                    }
+                } label: {
+                    Label {
+                        Text(sending ? "Sending…" : "Ask lofty for a Designer")
+                    } icon: {
+                        if sending { ProgressView().controlSize(.mini) } else { Image(systemName: "paintpalette") }
+                    }
+                }
+                .buttonStyle(.bordered)
+                .font(.footnote)
+                .disabled(sending)
+                .accessibilityHint(setup.message)
+                .accessibilityIdentifier("uiGrillRouteSetup")
+            }
+            if let error {
+                Text("Not sent: \(error)").font(.caption2).foregroundStyle(.red)
+            }
+        }
+        .frame(maxWidth: .infinity)
     }
 }

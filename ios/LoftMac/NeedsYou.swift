@@ -111,13 +111,17 @@ struct NeedsYouRow: View {
             if let s = assist?.summary {
                 Label(s, systemImage: "sparkles").accessibilityLabel("Summary: \(s)")
             }
+            // A permission's sentence too, above its command, as on the iPhone: for a probe, what Allow remembers.
+            if let r = item.reasonAboveText(store.permissions) {
+                Text(r).foregroundStyle(WebTheme.fg2).textSelection(.enabled)
+            }
             Text(item.text.isEmpty ? item.reason : item.text)
                 .foregroundStyle(WebTheme.fg2)
                 .lineLimit(showsText ? nil : 4)
                 .font(showsText ? .body.monospaced() : nil)
                 .textSelection(.enabled)
             if item.changesWorkflows {
-                Label(WorkflowWarning.text, systemImage: "exclamationmark.triangle.fill")
+                Label(item.workflowWarning, systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(Theme.attentionInk)
                     .accessibilityIdentifier("workflowWarning")

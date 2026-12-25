@@ -28,6 +28,13 @@ public protocol LoftAPI: Sendable {
     /// on the team's Dev once and returns the card with `delivery.started` (`duplicate` when it had started).
     /// `initGit`: the user said yes to setting up git in a project folder that has none (`needsGit` came back).
     func startDelivery(agentId: String, messageId: Int64, repo: String, spec: Int, initGit: Bool) async throws -> SendMessageResponse
+    /// "UI grill" on the end-of-planning card `messageId`, for its spec `entry` (0 the top one, then `more`'s): the server
+    /// starts the Designer's UI grill once and returns the card with `ui_grill.sent_at` (`duplicate` when it had started).
+    func startUIGrill(agentId: String, messageId: Int64, entry: Int) async throws -> SendMessageResponse
+    /// `/grill-ui <topic>` (a free topic or `#N`) typed in agent `agentId`'s chat: the server starts the UI grill there or
+    /// on the team's Designer and adds the line saying which; `busy` when that Designer is in another grill. A resend with
+    /// the same `clientId` starts nothing new.
+    func startUIGrill(agentId: String, topic: String, clientId: String) async throws -> UIGrillStartResponse
     /// A standalone ticket's or a spec's Delivery, for its issue page; nil when it has none.
     func issueDelivery(taskId: String) async throws -> IssueDelivery?
     /// The issue page's Delivery card buttons: Start delivery (once), Pause on a running one, Resume on a stalled
@@ -104,8 +111,9 @@ public protocol LoftAPI: Sendable {
     /// Clean's read-only git check of one of the agent's clones or worktrees; only on the user's tap.
     func cleanCheck(agentId: String, rel: String) async throws -> GitCheck
     func clean(agentId: String?, paths: [String]) async throws -> CleanLog
-    /// The running or last clean's log, the daily sweep's included.
-    func cleanLog() async throws -> CleanLog
+    /// The running or last clean's log, the daily sweep's included. `sweep: false`: only the user's clean's, as its sheet
+    /// follows its own run; `true`: only the sweep's; nil: a run going on first, else the newer one.
+    func cleanLog(sweep: Bool?) async throws -> CleanLog
     /// What each idle agent left running, by agent id; Stop them stops one agent's.
     func leftRunning() async throws -> [String: [LeftProcess]]
     func stopLeftRunning(agentId: String) async throws
@@ -127,11 +135,17 @@ public protocol LoftAPI: Sendable {
     /// The web's home summary (Loft for Mac's Overview): the projects folder's repos and their GitHub PRs and issues.
     func repos() async throws -> [RepoSummary]
     func repoGithub() async throws -> [String: RepoGithub]
+    /// New project: makes the folder and hands it to `plannerId`, Loft's own agent (`NewProject.guideId`) or a Lead.
+    func createProject(name: String, idea: String, plannerId: String) async throws -> NewProject.Created
     func agentsTotals() async throws -> AgentsTotals
     /// `GET /api/settings` whole: `settings`, `github_token_set`, `pending_restart`, `running_agents`.
     func settingsView() async throws -> JSONValue
     /// Restarts Loft to apply restart-only settings; refused (409) while agents run.
     func restart() async throws
+    /// Loft's own auto-update (`GET /api/update`).
+    func update() async throws -> LoftUpdate
+    /// "Update to <sha>" (`POST /api/update/install`): installs the commit an update that asks offers, by its full sha.
+    func installUpdate(sha: String) async throws
     /// What's left of GitHub's hourly limit and where Loft's requests went (`GET /api/github/budget`).
     func githubBudget() async throws -> JSONValue
     /// Whether macOS lets the agents into the folders it guards (`POST /api/system/mac-access`).
@@ -340,6 +354,16 @@ public struct LiveLoftAPI: LoftAPI {
         return try decode(SendMessageResponse.self, try await send("POST", "/agents/\(agentId)/messages/\(messageId)/start-delivery", query: query))
     }
 
+    public func startUIGrill(agentId: String, messageId: Int64, entry: Int) async throws -> SendMessageResponse {
+        try decode(SendMessageResponse.self, try await send("POST", "/agents/\(agentId)/messages/\(messageId)/ui-grill",
+                                                            query: [URLQueryItem(name: "entry", value: String(entry))]))
+    }
+
+    public func startUIGrill(agentId: String, topic: String, clientId: String) async throws -> UIGrillStartResponse {
+        try decode(UIGrillStartResponse.self, try await send("POST", "/agents/\(agentId)/ui-grill",
+                                                             body: ["topic": .string(topic), "client_id": .string(clientId)]))
+    }
+
     public func issueDelivery(taskId: String) async throws -> IssueDelivery? { try await get("/issues/\(taskId)/delivery") }
 
     public func issueDeliveryAction(taskId: String, _ action: IssueDeliveryAction) async throws -> IssueDeliveryReply {
@@ -463,7 +487,9 @@ public struct LiveLoftAPI: LoftAPI {
         let body: JSONValue = .object(["agent": agentId.map { .string($0) } ?? .null, "paths": .array(paths.map { .string($0) })])
         return try decode(CleanLog.self, try await send("POST", "/workspaces/clean", body: body, timeout: 600))
     }
-    public func cleanLog() async throws -> CleanLog { try await get("/workspaces/log") }
+    public func cleanLog(sweep: Bool? = nil) async throws -> CleanLog {
+        try await get("/workspaces/log", query: sweep.map { [URLQueryItem(name: "sweep", value: String($0))] } ?? [])
+    }
     public func leftRunning() async throws -> [String: [LeftProcess]] { try await get("/workspaces/processes") }
     public func stopLeftRunning(agentId: String) async throws { _ = try await send("POST", "/workspaces/\(agentId)/stop-processes", body: .object([:]), timeout: 30) }
     public func agentDevices() async throws -> [AgentDevice] {
@@ -512,9 +538,14 @@ public struct LiveLoftAPI: LoftAPI {
 
     public func repos() async throws -> [RepoSummary] { try await get("/repos") }
     public func repoGithub() async throws -> [String: RepoGithub] { try await get("/repos/github") }
+    public func createProject(name: String, idea: String, plannerId: String) async throws -> NewProject.Created {
+        try decode(NewProject.Created.self, try await send("POST", "/projects", body: ["name": .string(name), "idea": .string(idea), "lead_id": .string(plannerId)]))
+    }
     public func agentsTotals() async throws -> AgentsTotals { try await get("/agents/summary", query: [URLQueryItem(name: "totals", value: "true")]) }
     public func settingsView() async throws -> JSONValue { try await get("/settings") }
     public func restart() async throws { _ = try await send("POST", "/restart", body: [:]) }
+    public func update() async throws -> LoftUpdate { try await get("/update") }
+    public func installUpdate(sha: String) async throws { _ = try await send("POST", "/update/install", body: ["sha": .string(sha)]) }
     public func githubBudget() async throws -> JSONValue { try await get("/github/budget") }
     public func macAccess() async throws -> JSONValue { try decode(JSONValue.self, try await send("POST", "/system/mac-access", body: [:], timeout: 60)) }
     public func repoCommits(name: String) async throws -> [RepoCommit] {
@@ -609,6 +640,8 @@ extension LoftAPI {
     public func grillPhrases() async throws -> GrillPhrases { throw APIError.unsupported("Grill mode") }
     public func sendTeamSetup(agentId: String, messageId: Int64) async throws -> SendMessageResponse { throw APIError.unsupported("Team setup") }
     public func startDelivery(agentId: String, messageId: Int64, repo: String, spec: Int, initGit: Bool) async throws -> SendMessageResponse { throw APIError.unsupported("Delivery") }
+    public func startUIGrill(agentId: String, messageId: Int64, entry: Int) async throws -> SendMessageResponse { throw APIError.unsupported("UI grill") }
+    public func startUIGrill(agentId: String, topic: String, clientId: String) async throws -> UIGrillStartResponse { throw APIError.unsupported("UI grill") }
     public func issueDelivery(taskId: String) async throws -> IssueDelivery? { nil }
     public func issueDeliveryAction(taskId: String, _ action: IssueDeliveryAction) async throws -> IssueDeliveryReply { throw APIError.unsupported("Delivery") }
     public func publishTask(id: String) async throws -> HBTask { throw APIError.unsupported("Publishing to GitHub") }
@@ -628,7 +661,7 @@ extension LoftAPI {
     public func cleanFolders(agentId: String, rel: String) async throws -> [CleanItem] { throw APIError.unsupported("Disk usage") }
     public func cleanCheck(agentId: String, rel: String) async throws -> GitCheck { throw APIError.unsupported("Disk usage") }
     public func clean(agentId: String?, paths: [String]) async throws -> CleanLog { throw APIError.unsupported("Disk usage") }
-    public func cleanLog() async throws -> CleanLog { throw APIError.unsupported("Disk usage") }
+    public func cleanLog(sweep: Bool? = nil) async throws -> CleanLog { throw APIError.unsupported("Disk usage") }
     public func leftRunning() async throws -> [String: [LeftProcess]] { throw APIError.unsupported("Disk usage") }
     public func stopLeftRunning(agentId: String) async throws { throw APIError.unsupported("Disk usage") }
     public func agentDevices() async throws -> [AgentDevice] { throw APIError.unsupported("Disk usage") }
@@ -645,9 +678,12 @@ extension LoftAPI {
     public func updateDevice(token: String, _ fields: [String: JSONValue]) async throws { throw APIError.unsupported("Push") }
     public func repos() async throws -> [RepoSummary] { throw APIError.unsupported("Repos") }
     public func repoGithub() async throws -> [String: RepoGithub] { throw APIError.unsupported("Repos") }
+    public func createProject(name: String, idea: String, plannerId: String) async throws -> NewProject.Created { throw APIError.unsupported("New project") }
     public func agentsTotals() async throws -> AgentsTotals { throw APIError.unsupported("Spend") }
     public func settingsView() async throws -> JSONValue { throw APIError.unsupported("Server settings") }
     public func restart() async throws { throw APIError.unsupported("Restart") }
+    public func update() async throws -> LoftUpdate { throw APIError.unsupported("Update status") }
+    public func installUpdate(sha: String) async throws { throw APIError.unsupported("Update to") }
     public func githubBudget() async throws -> JSONValue { throw APIError.unsupported("GitHub API") }
     public func macAccess() async throws -> JSONValue { throw APIError.unsupported("Mac access") }
     public func repoCommits(name: String) async throws -> [RepoCommit] { throw APIError.unsupported("Repos") }

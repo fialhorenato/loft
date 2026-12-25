@@ -1,5 +1,5 @@
 import { Loader2 } from "lucide-react";
-import type { ButtonHTMLAttributes, ReactNode } from "react";
+import type { ButtonHTMLAttributes, ReactNode, Ref } from "react";
 import { cx } from "../lib/format";
 
 /** A destructive button: delete, cancel, end. */
@@ -25,6 +25,7 @@ export function ActionButton({ variant = "primary", icon, pending = false, pendi
   icon?: ReactNode;
   pending?: boolean;
   pendingLabel?: ReactNode;
+  ref?: Ref<HTMLButtonElement>;
 } & ButtonHTMLAttributes<HTMLButtonElement>) {
   return (
     <button {...rest} className={cx(VARIANT[variant], pending && "disabled:opacity-100", className)} disabled={pending || disabled} aria-busy={pending}>

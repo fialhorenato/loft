@@ -89,12 +89,12 @@ struct VoiceSessionView: View {
                 .padding(.horizontal, Theme.gutter)
                 .padding(.bottom, 8)
             Group {
-                if typeSize.isAccessibilitySize {
-                    // With its choices and five actions the card is taller than the screen at these sizes:
-                    // it scrolls in its own area so the header and the conversation stay in view.
+                if typeSize.isAccessibilitySize || !q.previews.isEmpty {
+                    // With its choices and five actions the card is taller than the screen at these sizes, or with
+                    // previews: it scrolls in its own area so the header and the conversation stay in view.
                     ScrollView { card }
                         .scrollIndicators(.visible)
-                        .frame(maxHeight: 220)
+                        .frame(maxHeight: typeSize.isAccessibilitySize ? 220 : 360)
                 } else {
                     // Long questions collapse inside the card, so it stays a card's height.
                     card

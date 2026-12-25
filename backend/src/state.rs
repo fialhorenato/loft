@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
+use serde_json::Value;
 use tokio::sync::{Notify, broadcast, oneshot};
 
 use crate::db::Db;
@@ -19,6 +20,8 @@ pub enum Event {
     Message { message: serde_json::Value },
     Permission { request: serde_json::Value },
     Memory { agent_id: String },
+    /// The agent's heartbeat log changed (heartbeat.rs).
+    Heartbeat { agent_id: String },
     PullRequest { pr: serde_json::Value },
     Update { status: serde_json::Value },
     Task { task: serde_json::Value },
@@ -56,6 +59,9 @@ pub struct Config {
     pub xcrun: PathBuf,
     /// How `xcrun` finds Xcode (simulator.rs). Tests fake it.
     pub xcode: XcodeLookup,
+    /// Xcode's DerivedData folder, whose entries made from the agents' workspaces the Sweep and Clean remove
+    /// (derived_data.rs); None off the Mac. Tests point it at a temp folder.
+    pub derived_data: Option<PathBuf>,
 }
 
 /// Where Xcode is looked for when `xcode-select` points at the Command Line Tools, which have no `simctl`.
@@ -86,6 +92,9 @@ pub struct RunInfo {
     pub subagents: Vec<Subagent>,
     /// The run answers the user, so a Restart carries that over to the run it starts.
     pub for_user: bool,
+    /// A user's message was sent into the run (Send now, or handed to it while it waited): a heartbeat run that took
+    /// one never ends quietly.
+    pub took_user: bool,
     /// Tool calls (ids) whose result hasn't come back yet.
     pub tools_open: Vec<String>,
     /// Send now: the way into the run's claude (message id, prompt) while its stdin is open and takes the user's
@@ -118,6 +127,20 @@ pub struct Subagent {
 
 #[derive(Default)]
 pub struct Runtime {
+    /// Agents' pushes (repo, sha) whose workflow compare failed for now (workflow_pushes.rs): tried after the others.
+    pub push_compares_tried: std::collections::HashSet<(String, String)>,
+    /// The commit an update from another branch offers, and the one the user clicked or picked in Update from (updater.rs).
+    pub update_click: crate::updater::Click,
+    /// Agents whose memory is being consolidated now (a dream, memory.rs).
+    pub dreaming: std::collections::HashSet<String>,
+    /// agent id -> the memories automatic recall attached to the run about to start, shown in its chat once it starts.
+    pub recalled_now: HashMap<String, Value>,
+    /// agent id -> the id of its run in progress, so the memories it saves name it as their source.
+    pub run_ids: HashMap<String, String>,
+    /// Agents whose heartbeat probes are running now (heartbeat.rs).
+    pub probing: std::collections::HashSet<String>,
+    /// agent id -> the note of the silent acknowledgement its current heartbeat run gave (`heartbeat_ok`).
+    pub heartbeat_acks: HashMap<String, String>,
     /// agent id -> kill switch for the currently running claude process
     pub running: HashMap<String, Arc<Notify>>,
     /// `repo#spec` -> when Loft last read the Actions minutes of that Delivery's branch
@@ -132,6 +155,15 @@ pub struct Runtime {
     /// agents whose queued work includes the user's own message or a schedule: the run it starts counts
     /// for an Unread reply
     pub queued_for_user: std::collections::HashSet<String>,
+    /// agent id -> the heartbeat prompts Loft queued in `queued`: a queue of only these runs as a heartbeat
+    pub queued_heartbeats: HashMap<String, Vec<String>>,
+    /// A built update waits for the runs to end before it restarts: new work waits in `held`, so they drain (#1131)
+    pub update_hold: bool,
+    /// The work held for the update's restart, in the order it came (agents::hold_runs)
+    pub held: Vec<crate::agents::HeldRun>,
+    /// This process started after a restart Loft made on purpose (Restart, or into an update), not a crash: the
+    /// Delivery's automatic resumes after it aren't braked or counted (agents::take_held)
+    pub planned_restart: bool,
     /// agent id -> grill prompts waiting for the current run; run quietly after user work
     pub grill_queued: HashMap<String, Vec<String>>,
     /// agents whose Redraw waits for the current run; it runs after the rest of the queue
@@ -160,6 +192,12 @@ pub struct Runtime {
     pub push_off_since: Option<String>,
     /// The disk is almost full: Needs you shows `disk_low`, until free space is back over LOW_DISK + LOW_DISK_MARGIN
     pub disk_low: bool,
+    /// agent id -> what its workspace's `notes/` and `scratch/` take together, as sweep::measure_notes last measured:
+    /// Needs you shows `notes_big` for one past Settings → Disk's `notes_warn_mb`
+    pub notes_bytes: HashMap<String, u64>,
+    /// agent id -> the tickets ("#7") whose end queued a Sweep of its workspace, run once it is out of a run
+    /// (sweep::ticket_ended): one per agent, however many tickets ended meanwhile
+    pub sweep_queue: Vec<(String, Vec<String>)>,
     /// Why the agents' workspaces didn't move out of the checkout on start (storage.rs): Needs you shows
     /// `workspaces_not_moved` with it
     pub workspaces_not_moved: Option<String>,
@@ -177,6 +215,8 @@ pub struct Runtime {
     pub backup: crate::backup::Status,
     /// The running or last clean of agents' build output: its log (sweep.rs)
     pub clean: crate::sweep::Log,
+    /// The running or last sweep's log, apart from the user's clean so neither replaces the other (sweep.rs)
+    pub sweep: crate::sweep::Log,
     /// agent id -> its permission asks still waiting on the user, and its status text from before the first
     /// (agents::ask_permission_for), so overlapping asks restore it once the last is answered
     pub asks: HashMap<String, (usize, String)>,

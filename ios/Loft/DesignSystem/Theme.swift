@@ -15,6 +15,8 @@ struct StatusBadge: View {
     let text: String
     let symbol: String
     let color: Color
+    /// The text's colour, when it differs from the tint: a state's ink, so it reads on white.
+    var ink: Color?
     var compact = false
 
     var body: some View {
@@ -25,7 +27,7 @@ struct StatusBadge: View {
         }
         .font(compact ? .caption2.weight(.semibold) : .caption.weight(.semibold))
         .fixedSize()
-        .foregroundStyle(color)
+        .foregroundStyle(ink ?? color)
         .padding(.horizontal, compact ? 6 : 8)
         .padding(.vertical, compact ? 2 : 4)
         .background(color.opacity(0.14), in: Capsule())
@@ -35,11 +37,11 @@ struct StatusBadge: View {
 
 extension StatusBadge {
     init(_ s: AgentState, compact: Bool = false) {
-        self.init(text: compact ? s.shortLabel : s.label, symbol: s.symbol, color: s.color, compact: compact)
+        self.init(text: compact ? s.shortLabel : s.label, symbol: s.symbol, color: s.color, ink: s.ink, compact: compact)
     }
 
     init(_ s: TaskState, compact: Bool = false) {
-        self.init(text: s.label, symbol: s.symbol, color: s.color, compact: compact)
+        self.init(text: s.label, symbol: s.symbol, color: s.color, ink: s.ink, compact: compact)
     }
 }
 
@@ -335,6 +337,20 @@ private struct ReadableLineLimit: ViewModifier {
 
     func body(content: Content) -> some View {
         content.lineLimit(typeSize.isAccessibilitySize ? nil : limit)
+    }
+}
+
+extension View {
+    /// Text in `Theme.failureInk` for a destructive button while it's enabled, grey while it's disabled.
+    /// An explicit ink would keep a busy Deny red, and a List row drops back to primary text and a tint icon.
+    func failureInkWhenEnabled() -> some View { modifier(FailureInkWhenEnabled()) }
+}
+
+private struct FailureInkWhenEnabled: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func body(content: Content) -> some View {
+        content.foregroundStyle(isEnabled ? AnyShapeStyle(Theme.failureInk) : AnyShapeStyle(.secondary))
     }
 }
 

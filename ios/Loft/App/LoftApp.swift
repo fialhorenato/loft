@@ -120,12 +120,14 @@ final class Router {
         case newTask(agentId: String?, parentId: String?)
         case editTask(HBTask)
         case pickRecipient
+        case newProject
 
         var id: String {
             switch self {
             case .newTask(let a, let p): "new-\(a ?? "")-\(p ?? "")"
             case .editTask(let t): "edit-\(t.id)"
             case .pickRecipient: "recipient"
+            case .newProject: "new-project"
             }
         }
     }
@@ -172,6 +174,16 @@ final class Router {
             overviewPath.append(NeedsYouRoute())
         case .url(let u):
             UIApplication.shared.open(u)
+        }
+    }
+
+    /// Pushes `route` on the current tab's stack: Back returns to the screen it was opened from.
+    func push<R: Hashable>(_ route: R) {
+        switch tab {
+        case .overview: overviewPath.append(route)
+        case .agents: agentsPath.append(route)
+        case .tasks: tasksPath.append(route)
+        case .chat: chatPath.append(route)
         }
     }
 
@@ -250,6 +262,8 @@ struct RootView: View {
                         NavigationStack { TaskEditorView(editing: t) }
                     case .pickRecipient:
                         NavigationStack { RecipientPicker() }
+                    case .newProject:
+                        NavigationStack { NewProjectView() }
                     }
                 }
             }
@@ -262,7 +276,9 @@ extension View {
     func withRoutes() -> some View {
         navigationDestination(for: AgentRoute.self) { AgentDetailView(agentId: $0.id) }
             .navigationDestination(for: TaskRoute.self) { TaskDetailView(taskId: $0.id) }
-            .navigationDestination(for: ChatRoute.self) { ChatView(agentId: $0.agentId, draft: $0.draft, dictate: $0.dictate, message: $0.message) }
+            // One view per agent: opening another agent's chat from a chat (a link in it) replaces the route in place, and
+            // a reused view would carry its message box over.
+            .navigationDestination(for: ChatRoute.self) { ChatView(agentId: $0.agentId, draft: $0.draft, dictate: $0.dictate, message: $0.message).id($0.agentId) }
             .navigationDestination(for: ActivityRoute.self) { _ in ActivityListView() }
             .navigationDestination(for: SettingsRoute.self) { _ in SettingsView() }
             .navigationDestination(for: SavedRoute.self) { _ in SavedListView() }
@@ -296,6 +312,10 @@ private struct CreateMenu: ViewModifier {
                     Button { router.composer = .pickRecipient } label: {
                         Label("Message an agent", systemImage: "bubble.left")
                     }
+                    Button { router.composer = .newProject } label: {
+                        Label("New project", systemImage: "folder.badge.plus")
+                    }
+                    .accessibilityIdentifier("newProjectButton")
                 } label: {
                     Image(systemName: "plus.circle.fill")
                         .font(.title3)

@@ -5,6 +5,8 @@ final class AgentCommandsTests: XCTestCase {
     private let list = [
         AgentCommand(name: "/clear", description: "Clear the conversation.", tag: "loft"),
         AgentCommand(name: "/loop", description: "Repeat a prompt.", tag: "loft"),
+        AgentCommand(name: "/grill", description: "Plan with me.", tag: "loft"),
+        AgentCommand(name: "/grill-ui", description: "Design the UI.", tag: "loft"),
         AgentCommand(name: "/model", description: "Show or switch the model.", tag: "loft"),
         AgentCommand(name: "/doctor", description: "Check the install.", tag: "terminal", reason: "Only in the terminal app."),
         AgentCommand(name: "/review", description: "Review a pull request.", tag: "passthrough"),
@@ -14,6 +16,7 @@ final class AgentCommandsTests: XCTestCase {
     func testTheMenuOpensOnALeadingSlashWordOnly() {
         XCTAssertEqual(CommandQuery.query(in: "/"), "")
         XCTAssertEqual(CommandQuery.query(in: "/Rev"), "rev")
+        XCTAssertEqual(CommandQuery.query(in: "/grill-U"), "grill-u")
         XCTAssertNil(CommandQuery.query(in: "/review 12"))
         XCTAssertNil(CommandQuery.query(in: "see /review"))
         XCTAssertNil(CommandQuery.query(in: "hello"))
@@ -24,6 +27,8 @@ final class AgentCommandsTests: XCTestCase {
         XCTAssertEqual(CommandQuery.matches(list, "cl").map(\.name), ["/clear", "/ship"], "ship matches by its description")
         XCTAssertEqual(CommandQuery.matches(list, "o").map(\.name), ["/loop", "/model", "/doctor", "/clear"], "names with an o, then the description that has one")
         XCTAssertEqual(CommandQuery.matches(list, "zzz"), [])
+        XCTAssertEqual(CommandQuery.matches(list, "grill-u").map(\.name), ["/grill-ui"], "the hyphen is part of the name")
+        XCTAssertEqual(CommandQuery.matches(list, "gri").map(\.name), ["/grill", "/grill-ui"])
     }
 
     func testPickingLeavesRoomForArguments() {
@@ -35,6 +40,10 @@ final class AgentCommandsTests: XCTestCase {
         XCTAssertEqual(act("/clear"), .clear)
         XCTAssertEqual(act("/loop 10m check"), .loop("10m check"))
         XCTAssertEqual(act("/model opus"), .info(name: "model", arg: "opus"))
+        XCTAssertEqual(act("/grill-ui the PR card"), .grillUI("the PR card"))
+        XCTAssertEqual(act("/Grill-UI  #40 "), .grillUI("#40"))
+        XCTAssertEqual(act("/grill-ui"), .grillUI(""), "no topic: the hint asks for one")
+        XCTAssertEqual(act("/grill pricing"), .grill("pricing"))
         XCTAssertEqual(act("/review 12"), .chat("/review 12"))
         XCTAssertEqual(act("  /Ship "), .chat("/ship"))
         XCTAssertEqual(act("/doctor"), .terminal("/doctor can't run here. Only in the terminal app."))
@@ -42,6 +51,16 @@ final class AgentCommandsTests: XCTestCase {
         XCTAssertNil(act("/usr/bin is odd"))
         XCTAssertNil(act("hello"))
         XCTAssertNil(CommandQuery.action(for: "/clear", commands: []), "no list yet: a plain message")
+    }
+
+    /// `/grill-ui ` picked or sent alone: the composer's line says what to add, until a topic follows.
+    func testGrillUIWaitingForATopicShowsTheHint() {
+        XCTAssertTrue(UIGrillRoute.awaitsTopic("/grill-ui "))
+        XCTAssertTrue(UIGrillRoute.awaitsTopic(" /Grill-UI  "))
+        XCTAssertFalse(UIGrillRoute.awaitsTopic("/grill-ui"), "still typing the command: the menu is up")
+        XCTAssertFalse(UIGrillRoute.awaitsTopic("/grill-ui the PR card"))
+        XCTAssertFalse(UIGrillRoute.awaitsTopic("/grill "))
+        XCTAssertFalse(UIGrillRoute.awaitsTopic(""))
     }
 
     func testLoopTakesAnIntervalAndAPrompt() {
@@ -72,9 +91,6 @@ final class AgentCommandsTests: XCTestCase {
         let s = try JSONCoding.decoder.decode(AgentSchedule.self, from: Data(json.utf8))
         let utc = TimeZone(identifier: "UTC")!
         let us = Locale(identifier: "en_US"), de = Locale(identifier: "de_DE")
-        XCTAssertEqual(s.repeatLabel(locale: us), "Every weekday 8:00 AM".replacingOccurrences(of: " AM", with: "\u{202F}AM"))
-        XCTAssertEqual(s.repeatLabel(locale: de), "Every weekday 08:00")
-        XCTAssertEqual(AgentSchedule(id: "o", prompt: "p", nextAt: s.nextAt).repeatLabel, "Once")
         XCTAssertEqual(AgentSchedule.nextLabel(s.nextAt, locale: us, timeZone: utc), "Mon Nov 16 8:00\u{202F}AM", "month first in en_US, no comma, no \"at\"")
         let germanNext = AgentSchedule.nextLabel(s.nextAt, locale: de, timeZone: utc)
         XCTAssertTrue(germanNext.hasPrefix("Mo") && germanNext.contains("16") && germanNext.hasSuffix("08:00"), germanNext)
@@ -108,7 +124,6 @@ final class AgentCommandsTests: XCTestCase {
         let json = #"{"id":"s1","prompt":"p","every":"day","next_at":"2026-11-16T08:00:00Z"}"#
         let s = try JSONCoding.decoder.decode(AgentSchedule.self, from: Data(json.utf8))
         let us = Locale(identifier: "en_US"), utc = TimeZone(identifier: "UTC")!
-        XCTAssertEqual(s.repeatLabel(locale: us), "Every day")
         XCTAssertEqual(s.rowLabel(locale: us, timeZone: utc), "Every day · next Mon Nov 16 8:00\u{202F}AM")
     }
 }

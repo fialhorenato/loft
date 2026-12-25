@@ -28,8 +28,12 @@ public struct DeliverySummary: Codable, Hashable {
     public var checksUrl: String? = nil
     /// When its earliest ticket waiting for CI started waiting (RFC 3339); nil when none is, or from an older backend.
     public var ciSince: String? = nil
+    /// The spec's UI grill while it runs, before the Delivery started; nil otherwise or from an older backend.
+    public var uiGrill: IssueDelivery.UIGrillRunning? = nil
 
     public var isStandalone: Bool { standalone == true }
+    /// What holds Start delivery, or nil when it can start.
+    public var uiGrillHold: IssueDelivery.UIGrillRunning? { IssueDelivery.UIGrillRunning.hold(uiGrill, started: state != "planned") }
 
     public struct Current: Codable, Hashable { public var number: Int; public var title: String }
     public struct Ticket: Codable, Hashable {

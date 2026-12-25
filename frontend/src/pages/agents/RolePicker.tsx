@@ -112,9 +112,13 @@ function RolePanel({ form, current, team, solo, error, onClose, onPick }: { form
     <Dialog title="Choose a role" size="lg" top onClose={onClose} onKeyDown={onKey} className="flex flex-col">
       <div ref={list} role="listbox" aria-label="Roles" className="min-h-0 flex-1 overflow-y-auto">
         {section("Team", team, 0)}
+        {team.length === 0 && !error && (
+          <div className="space-y-2 px-4 pb-3" aria-busy="true" aria-label="Loading the team's templates">
+            {[0, 1, 2].map((i) => <div key={i} className="skeleton h-[52px] rounded-md" />)}
+          </div>
+        )}
         <div className="border-t border-line" />
         {section("On their own", solo, team.length)}
-        {team.length === 0 && !error && <p className="px-4 pb-3 text-[12px] text-fg-3">Loading the team's templates…</p>}
         {error && <div className="px-4 pb-3"><ErrorLine error={error} /></div>}
       </div>
       {/* Outside the list, and a fixed height, so the line under the mouse never moves as the highlight does. Four lines on

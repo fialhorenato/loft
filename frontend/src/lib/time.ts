@@ -5,19 +5,33 @@ type At = string | number | Date;
 
 const ms = (at: At) => (typeof at === "number" ? at * 1000 : new Date(at).getTime());
 
-/** "5m ago", "in 2h", "just now" (under 45 s either way), "never" for no time. Numbers are epoch seconds. */
-export function relTime(input: At | null | undefined, now = Date.now()): string {
-  if (input === null || input === undefined || input === "") return "never";
-  const s = Math.round((now - ms(input)) / 1000);
-  const a = Math.abs(s);
-  const unit =
+/** "5m", "3h", "2mo" for a span of `a` seconds; "" under 45 s. */
+function span(a: number): string {
+  return (
     a < 45 ? ""
     : a < 3600 ? `${Math.round(a / 60)}m`
     : a < 86400 ? `${Math.round(a / 3600)}h`
     : a < 86400 * 30 ? `${Math.round(a / 86400)}d`
     : a < 86400 * 365 ? `${Math.round(a / (86400 * 30))}mo`
-    : `${Math.round(a / (86400 * 365))}y`;
+    : `${Math.round(a / (86400 * 365))}y`
+  );
+}
+
+/** "5m ago", "in 2h", "just now" (under 45 s either way), "never" for no time. Numbers are epoch seconds. */
+export function relTime(input: At | null | undefined, now = Date.now()): string {
+  if (input === null || input === undefined || input === "") return "never";
+  const s = Math.round((now - ms(input)) / 1000);
+  const unit = span(Math.abs(s));
   return !unit ? "just now" : s < 0 ? `in ${unit}` : `${unit} ago`;
+}
+
+/** relTime short, for dense rows: "now", "12m", "3h", "5d", "2mo"; a time ahead of `now` (clock skew) is "now", and
+ *  no time or one that can't be read is "". Numbers are epoch seconds. */
+export function relTimeShort(input: At | null | undefined, now = Date.now()): string {
+  if (input === null || input === undefined || input === "") return "";
+  const t = ms(input);
+  if (Number.isNaN(t)) return "";
+  return span(Math.max(0, Math.round((now - t) / 1000))) || "now";
 }
 
 /** When a check-in is next: "next in 5m", or "next: any moment" once it is due, overdue or under 45 s away. */
